@@ -20,3 +20,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "debuginfo"
+
+[patch.crates-io]
+# Keep negotiated WebRTC data-channel stream IDs reserved before SCTP reads begin.
+webrtc = { path = "vendor/webrtc" }
+webrtc-sctp = { path = "vendor/webrtc-sctp" }
