@@ -243,6 +243,7 @@ impl AnthropicCuaClient {
         let mut sse_buffer = Vec::<u8>::with_capacity(4096);
         let mut accumulated = String::with_capacity(256);
         let mut saw_done = false;
+        let mut saw_stop_reason = false;
 
         while !saw_done {
             let next_chunk = tokio::select! {
@@ -281,7 +282,15 @@ impl AnthropicCuaClient {
                 if data_str.is_empty() {
                     continue;
                 }
-                if process_anthropic_sse_payload(
+                // One network chunk can hold several events, so check before each of them.
+                if cancel.is_cancelled() {
+                    telemetry.total_ms = elapsed_ms(started_at);
+                    return Ok(CuaStreamOutcome::Cancelled {
+                        partial_content: accumulated,
+                        telemetry,
+                    });
+                }
+                match process_anthropic_sse_payload(
                     data_str,
                     started_at,
                     &mut telemetry,
@@ -290,10 +299,26 @@ impl AnthropicCuaClient {
                 )
                 .await?
                 {
-                    saw_done = true;
-                    break;
+                    SseProgress::Continue => {}
+                    SseProgress::StopReason => saw_stop_reason = true,
+                    SseProgress::Stopped => {
+                        saw_done = true;
+                        break;
+                    }
                 }
             }
+        }
+
+        if !saw_done && cancel.is_cancelled() {
+            telemetry.total_ms = elapsed_ms(started_at);
+            return Ok(CuaStreamOutcome::Cancelled {
+                partial_content: accumulated,
+                telemetry,
+            });
+        }
+        // Without either marker the stream was cut short and must not flush a partial command.
+        if !saw_done && !saw_stop_reason {
+            anyhow::bail!("Anthropic CUA SSE stream ended without message_stop or stop_reason");
         }
 
         telemetry.total_ms = elapsed_ms(started_at);
@@ -366,14 +391,21 @@ fn parse_data_url(url: &str) -> Option<(&str, &str)> {
     Some((media_type, data))
 }
 
-/// Returns `Ok(true)` when `message_stop` is reached.
+enum SseProgress {
+    Continue,
+    /// `message_delta` carried a `stop_reason`: no more content follows.
+    StopReason,
+    /// `message_stop` was received.
+    Stopped,
+}
+
 async fn process_anthropic_sse_payload<S>(
     data_str: &str,
     started_at: Instant,
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
     sink: &mut S,
-) -> Result<bool>
+) -> Result<SseProgress>
 where
     S: CuaDeltaSink + ?Sized,
 {
@@ -419,8 +451,14 @@ where
             {
                 telemetry.completion_tokens = ot as u32;
             }
+            if payload
+                .pointer("/delta/stop_reason")
+                .is_some_and(|reason| !reason.is_null())
+            {
+                return Ok(SseProgress::StopReason);
+            }
         }
-        "message_stop" => return Ok(true),
+        "message_stop" => return Ok(SseProgress::Stopped),
         "error" => {
             let msg = payload
                 .pointer("/error/message")
@@ -430,7 +468,7 @@ where
         }
         _ => {}
     }
-    Ok(false)
+    Ok(SseProgress::Continue)
 }
 
 fn elapsed_ms(started_at: Instant) -> f64 {
@@ -476,6 +514,65 @@ mod tests {
         );
         assert_eq!(body["messages"][0]["content"][1]["type"], "text");
         assert_eq!(body["messages"][0]["content"][1]["text"], "Click button");
+    }
+
+    #[tokio::test]
+    async fn classifies_stream_endings_and_buffered_cancellation() {
+        const A: &str = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}\n\n";
+        const B: &str = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"b\"}}\n\n";
+        const REASON: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+        const STOP: &str = "data: {\"type\":\"message_stop\"}\n\n";
+        for (body, cancel_on_delta, expected) in [
+            (format!("{A}{STOP}"), false, "completed:a"),
+            (format!("{A}{REASON}"), false, "completed:a"),
+            (A.to_owned(), false, "error"),
+            (format!("{A}{B}{STOP}"), true, "cancelled:a"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = vec![0u8; 8192];
+                let _ = socket.read(&mut req_buf).await.unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let client = AnthropicCuaClient::with_params(
+                format!("http://{addr}/v1/messages"),
+                SecretApiKey::default(),
+                "fixture".into(),
+            )
+            .unwrap();
+            let frame = CuaFrameInput {
+                width: 640,
+                height: 360,
+                capture_ntp_ms: 1,
+                jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            };
+            let cancel = CancellationToken::new();
+            let on_delta = cancel.clone();
+            let mut sink = FnDeltaSink(move |_: &str| {
+                if cancel_on_delta {
+                    on_delta.cancel();
+                }
+                Ok(())
+            });
+            let messages = vec![json!({"role": "user", "content": "click"})];
+            let outcome = match client.stream_turn(1, &frame, messages, cancel, &mut sink).await {
+                Ok(CuaStreamOutcome::Completed { raw_content, .. }) => {
+                    format!("completed:{raw_content}")
+                }
+                Ok(CuaStreamOutcome::Cancelled {
+                    partial_content, ..
+                }) => format!("cancelled:{partial_content}"),
+                Err(_) => "error".to_owned(),
+            };
+            assert_eq!(outcome, expected);
+        }
     }
 
     #[tokio::test]
