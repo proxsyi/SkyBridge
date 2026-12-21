@@ -584,6 +584,20 @@ pub fn build_webrtc_api_for_offer_with_mode(
     is_reservation: bool,
     udp_mux: Option<Arc<UDPMuxDefault>>,
 ) -> Result<webrtc::api::API> {
+    build_webrtc_api_inner(offer_sdp, is_reservation, udp_mux, false)
+}
+
+/// Client API that gathers only `127.0.0.1`, for a simulator on the server's machine.
+pub(crate) fn build_loopback_webrtc_api() -> Result<webrtc::api::API> {
+    build_webrtc_api_inner("", false, None, true)
+}
+
+fn build_webrtc_api_inner(
+    offer_sdp: &str,
+    is_reservation: bool,
+    udp_mux: Option<Arc<UDPMuxDefault>>,
+    loopback_only: bool,
+) -> Result<webrtc::api::API> {
     let mut m = MediaEngine::default();
 
     let mut rtpmaps: Vec<(u8, String)> = Vec::new();
@@ -741,6 +755,8 @@ pub fn build_webrtc_api_for_offer_with_mode(
     if let Some(mux) = udp_mux {
         setting_engine.set_udp_network(UDPNetwork::Muxed(mux));
         // Restrict gathered host candidates to 127.0.0.1 so SSH-tunneled clients connect straight to the loopback mux port.
+        setting_engine.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    } else if loopback_only {
         setting_engine.set_ip_filter(Box::new(|ip| ip == IpAddr::V4(Ipv4Addr::LOCALHOST)));
     } else {
         setting_engine.set_ip_filter(Box::new(|ip| match ip {

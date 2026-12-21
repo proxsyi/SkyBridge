@@ -40,7 +40,7 @@ use crate::events::{
     TimingExtensions, CommandExtensions,
 };
 use crate::h264_sei::{H264FrameEncoder, current_ntp_q32_32, unix_ns_to_ntp_q32_32};
-use crate::webrtc_peer::build_webrtc_api;
+use crate::webrtc_peer::{build_loopback_webrtc_api, build_webrtc_api};
 
 /// Callback invoked by `SkyBridgeSimClient` for every incoming `begin` / `delta` / `ready` / `cancelled` command update.
 #[async_trait]
@@ -291,6 +291,38 @@ impl Default for SimConnectOptions {
     }
 }
 
+impl SimConnectOptions {
+    /// Whether signaling goes to this machine. The ICE agent nominates one pair and never
+    /// replaces it, and pairs mixing loopback with another interface can stop working after
+    /// nomination, so same-host simulator sessions use loopback only.
+    fn is_same_host(&self) -> bool {
+        if let Some(proxy) = self.socks5_proxy {
+            return proxy.ip().is_loopback();
+        }
+        if let Some((_, addr)) = &self.resolve_override {
+            return addr.ip().is_loopback();
+        }
+        reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+            matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        })
+    }
+}
+
+/// Drop non-loopback candidates. Keeps the answer unchanged if it offers no loopback one.
+fn keep_loopback_candidates(sdp: &str) -> String {
+    let address = |line: &str| {
+        line.strip_prefix("a=candidate:")
+            .and_then(|candidate| candidate.split_whitespace().nth(4))
+            .map(|address| address == "127.0.0.1")
+    };
+    if !sdp.lines().any(|line| address(line) == Some(true)) {
+        return sdp.to_owned();
+    }
+    sdp.split_inclusive('\n')
+        .filter(|line| address(line) != Some(false))
+        .collect()
+}
+
 impl SkyBridgeSimClient {
     /// Connect to `POST {base_url}/realtime/sd?dcid=0`, verify `HTTP 201 Created` + inline ICE + Opus/H.264 SDP,
     /// wait for DataChannel `id=0` `"skydive-events"` + `session.created`, and return the live client simulator.
@@ -299,7 +331,12 @@ impl SkyBridgeSimClient {
         executor: Arc<dyn ActionExecutor>,
     ) -> Result<Self> {
         let t0 = Instant::now();
-        let api = build_webrtc_api()?;
+        let same_host = opts.is_same_host();
+        let api = if same_host {
+            build_loopback_webrtc_api()?
+        } else {
+            build_webrtc_api()?
+        };
         let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
 
         // 1. Pre-negotiated DataChannel `"skydive-events"` (`negotiated = true, id = 0`).
@@ -529,7 +566,12 @@ impl SkyBridgeSimClient {
             }));
         }
 
-        pc.set_remote_description(RTCSessionDescription::answer(answer_env.transport.sdp)?)
+        let answer_sdp = if same_host {
+            keep_loopback_candidates(&answer_env.transport.sdp)
+        } else {
+            answer_env.transport.sdp
+        };
+        pc.set_remote_description(RTCSessionDescription::answer(answer_sdp)?)
             .await?;
 
         // Wait for `session.created` over DataChannel `id=0`.
