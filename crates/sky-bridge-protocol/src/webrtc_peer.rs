@@ -245,7 +245,7 @@ impl SessionInner {
         trace!(
             session_id = %self.session_id,
             batch_seq,
-            raw = %json,
+            bytes = json.len(),
             "Outbound skydive-events computer.commands"
         );
         dump_datachannel_wire(&self.session_id, "server_to_client", &json);
@@ -976,8 +976,8 @@ pub async fn accept_webrtc_session(
             let inner_m = Arc::clone(&inner_msg);
             let handler_m = Arc::clone(&handler_msg);
             Box::pin(async move {
-                if let Err(e) = handle_datachannel_message(&inner_m, &handler_m, msg).await {
-                    warn!(session_id = %inner_m.session_id, error = %e, "Error handling client DataChannel event");
+                if handle_datachannel_message(&inner_m, &handler_m, msg).await.is_err() {
+                    warn!(session_id = %inner_m.session_id, "Error handling client DataChannel event");
                 }
             })
         }));
@@ -1032,12 +1032,10 @@ async fn handle_datachannel_message(
         bail!("client DataChannel frame exceeded 64 KiB ({} B)", msg.data.len());
     }
     let text = std::str::from_utf8(&msg.data)?;
-    trace!(session_id = %inner.session_id, raw = %text, "Inbound skydive-events frame");
+    trace!(session_id = %inner.session_id, bytes = text.len(), "Inbound skydive-events frame");
     dump_datachannel_wire(&inner.session_id, "client_to_server", text);
-    let wire: ClientWireEvent = serde_json::from_str(text).map_err(|e| {
-        let preview: String = text.chars().take(320).collect();
-        anyhow!("{e} (raw={preview})")
-    })?;
+    let wire: ClientWireEvent = serde_json::from_str(text)
+        .map_err(|_| anyhow!("invalid client DataChannel event"))?;
 
     match wire {
         ClientWireEvent::InputTextAppend {
@@ -1188,9 +1186,6 @@ async fn handle_datachannel_message(
         } => {
             warn!(
                 session_id = %inner.session_id,
-                %code,
-                ?command_id,
-                ?message,
                 "Skydive client reported protocol error"
             );
             handler
@@ -1203,19 +1198,17 @@ async fn handle_datachannel_message(
                 })
                 .await?;
         }
-        ClientWireEvent::SessionClose { event_id } => {
+        ClientWireEvent::SessionClose { .. } => {
             info!(
                 session_id = %inner.session_id,
-                %event_id,
                 "Skydive client sent graceful session.close"
             );
             let _ = close_session_inner(inner, SessionCloseReason::ClientClosed).await;
             let _ = handler.on_closed("client_closed".to_string()).await;
         }
-        ClientWireEvent::ComputerInspectStarted { event_id } => {
+        ClientWireEvent::ComputerInspectStarted { .. } => {
             debug!(
                 session_id = %inner.session_id,
-                ?event_id,
                 "Skydive client started screen inspection"
             );
             inner.send_rtcp_pli().await;
@@ -1243,42 +1236,97 @@ async fn handle_datachannel_message(
     Ok(())
 }
 
-fn dump_datachannel_wire(session_id: &str, direction: &str, raw_json: &str) {
-    let Ok(dir) = std::env::var("SKY_BRIDGE_WIRE_CAPTURE_DIR") else {
-        return;
+fn channel_metadata(ts_us: u64, direction: &'static str, raw_json: &str) -> serde_json::Value {
+    // Only canonical event names may leave the process; unknown names are untrusted too.
+    const CLIENT: &[&str] = &[
+        "input.text.append",
+        "computer.command.results",
+        "computer.input.nack",
+        "computer.inspect.started",
+        "audio_clear",
+        "tool.result.submit",
+        "telemetry.report",
+        "memory.updated",
+        "memory.history.page",
+        "memory.attachment.chunk",
+        "memory.attachment.unavailable",
+        "client.error",
+        "session.close",
+    ];
+    const SERVER: &[&str] = &[
+        "session.created",
+        "input.accepted",
+        "computer.commands",
+        "computer.label.updated",
+        "computer.safety.started",
+        "computer.safety.finished",
+        "computer.inspect.started",
+        "tool.call",
+        "memory.update",
+        "memory.history.request",
+        "memory.attachment.request",
+        "memory.attachment.chunk",
+        "memory.attachment.unavailable",
+        "telemetry.frame",
+        "session.closed",
+        "client.error",
+    ];
+    let names = match direction {
+        "client_to_server" => CLIENT,
+        "server_to_client" => SERVER,
+        _ => &[],
     };
-    let dir = dir.trim();
-    if dir.is_empty() {
-        return;
-    }
-    let _ = std::fs::create_dir_all(dir);
-    let ts_us = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0);
-    let parsed = serde_json::from_str::<serde_json::Value>(raw_json)
-        .unwrap_or_else(|_| serde_json::Value::String(raw_json.to_string()));
-    let entry = serde_json::json!({
+    let parsed = serde_json::from_str::<serde_json::Value>(raw_json).ok();
+    let kind = parsed
+        .as_ref()
+        .and_then(|value| value.get("type"))
+        .and_then(|name| name.as_str())
+        .and_then(|name| names.iter().copied().find(|&known| known == name))
+        .unwrap_or("unknown");
+    serde_json::json!({
         "ts_unix_us": ts_us,
-        "session_id": session_id,
         "direction": direction,
         "bytes": raw_json.len(),
-        "event": parsed,
-    });
-    if let Ok(line) = serde_json::to_string(&entry) {
-        use std::io::Write;
-        for fname in [
-            "datachannel_all.jsonl".to_string(),
-            format!("datachannel_{session_id}.jsonl"),
-        ] {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::path::Path::new(dir).join(fname))
-            {
-                let _ = writeln!(f, "{line}");
-            }
-        }
+        "event": {"type": kind},
+    })
+}
+
+fn dump_datachannel_wire(session_id: &str, direction: &'static str, raw_json: &str) {
+    use std::io::Write;
+    let Ok(dir) = std::env::var("SKY_BRIDGE_CHANNEL_METADATA_DIR") else {
+        return;
+    };
+    if dir.trim().is_empty() {
+        return;
+    }
+    let ts_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64;
+    let Ok(mut line) = serde_json::to_vec(&channel_metadata(ts_us, direction, raw_json)) else {
+        return;
+    };
+    line.push(b'\n');
+    let dir = std::path::Path::new(&dir);
+    if std::fs::create_dir_all(dir).is_err() {
+        warn!("Cannot create channel metadata directory");
+        return;
+    }
+    // Session IDs are locally generated, not taken from the peer's offer.
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if options
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("channel_metadata_{session_id}.jsonl")))
+        .and_then(|mut file| file.write_all(&line))
+        .is_err()
+    {
+        warn!("Cannot append channel metadata");
     }
 }
 
@@ -1436,4 +1484,33 @@ pub(crate) async fn close_session_inner(
     inner.dc_open_notify.notify_waiters();
     let _ = inner.pc.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod channel_capture_tests {
+    use super::*;
+
+    #[test]
+    fn typed_input_is_metadata_only() {
+        let raw = r#"{"type":"input.text.append","text":"private","event_id":"secret"}"#;
+        assert_eq!(
+            channel_metadata(42, "client_to_server", raw),
+            serde_json::json!({
+                "ts_unix_us": 42, "direction": "client_to_server", "bytes": raw.len(),
+                "event": {"type": "input.text.append"}
+            })
+        );
+    }
+
+    #[test]
+    fn unrecognized_event_never_echoes_its_name() {
+        let row = channel_metadata(1, "client_to_server", r#"{"type":"private"}"#);
+        assert_eq!(row["event"], serde_json::json!({"type": "unknown"}));
+    }
+
+    #[test]
+    fn malformed_frame_never_falls_back_to_raw_data() {
+        let row = channel_metadata(1, "client_to_server", "private");
+        assert_eq!(row["event"], serde_json::json!({"type": "unknown"}));
+    }
 }
