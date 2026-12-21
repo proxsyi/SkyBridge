@@ -5,7 +5,7 @@
 //! streams `content_block_delta` (`text_delta`) tokens directly into `CuaDeltaSink`, and
 //! tracks prompt/cache/output token telemetry.
 
-use crate::config::{redact_secrets, AgentServerConfig, SecretApiKey};
+use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -73,6 +73,21 @@ impl AnthropicCuaClient {
 
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_endpoint_secrets(text, self.api_key.expose(), &self.endpoint_url)
+    }
+
+    /// Redact provider error events. Other errors keep their original type and context.
+    fn redact_error(&self, err: anyhow::Error) -> anyhow::Error {
+        let text = err.to_string();
+        let scrubbed = self.redact(&text);
+        if scrubbed == text {
+            err
+        } else {
+            anyhow::anyhow!(scrubbed)
+        }
     }
 
     /// Convert OpenAI-format `messages` into an Anthropic `/v1/messages` streaming request body.
@@ -178,7 +193,7 @@ impl AnthropicCuaClient {
                             break 'retry resp;
                         }
                         let err_body = resp.text().await.unwrap_or_default();
-                        let scrubbed = redact_secrets(&err_body, self.api_key.expose());
+                        let scrubbed = self.redact(&err_body);
                         let code = status.as_u16();
                         let is_retryable =
                             code == 429 || code == 408 || code == 529 || status.is_server_error();
@@ -210,8 +225,8 @@ impl AnthropicCuaClient {
                     }
                     Err(transport_err) => {
                         let scrubbed =
-                            redact_secrets(&transport_err.without_url().to_string(), self.api_key.expose());
-                        let err = anyhow::anyhow!("Anthropic CUA HTTP request failed: {scrubbed}");
+                            self.redact(&transport_err.without_url().to_string());
+                        let err = anyhow::anyhow!("Anthropic CUA HTTP request to {} failed: {scrubbed}", loggable_url(&self.endpoint_url));
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -263,7 +278,7 @@ impl AnthropicCuaClient {
                 break;
             };
             let chunk = chunk_res.map_err(|err| {
-                let scrubbed = redact_secrets(&err.without_url().to_string(), self.api_key.expose());
+                let scrubbed = self.redact(&err.without_url().to_string());
                 anyhow::anyhow!("Anthropic CUA SSE stream read error: {scrubbed}")
             })?;
             sse_buffer.extend_from_slice(&chunk);
@@ -299,7 +314,8 @@ impl AnthropicCuaClient {
                     &mut accumulated,
                     sink,
                 )
-                .await?
+                .await
+                .map_err(|err| self.redact_error(err))?
                 {
                     SseProgress::Continue => {}
                     SseProgress::StopReason => saw_stop_reason = true,

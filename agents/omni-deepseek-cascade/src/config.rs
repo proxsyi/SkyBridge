@@ -100,19 +100,19 @@ pub struct CliArgs {
     pub dashscope_api_key: Option<String>,
 
     /// Optional custom CUA HTTP endpoint override (`SKY_BRIDGE_CUA_BASE_URL`).
-    #[arg(long, env = "SKY_BRIDGE_CUA_BASE_URL")]
+    #[arg(long, env = "SKY_BRIDGE_CUA_BASE_URL", hide_env_values = true)]
     pub cua_base_url: Option<String>,
 
     /// DashScope OpenAI-compatible HTTP chat completions endpoint (legacy override).
-    #[arg(long, env = "DASHSCOPE_HTTP_URL")]
+    #[arg(long, env = "DASHSCOPE_HTTP_URL", hide_env_values = true)]
     pub dashscope_http_url: Option<String>,
 
     /// Optional custom Voice Realtime WebSocket endpoint override (`SKY_BRIDGE_VOICE_WS_URL`).
-    #[arg(long, env = "SKY_BRIDGE_VOICE_WS_URL")]
+    #[arg(long, env = "SKY_BRIDGE_VOICE_WS_URL", hide_env_values = true)]
     pub voice_ws_url: Option<String>,
 
     /// DashScope Realtime WebSocket endpoint (legacy override).
-    #[arg(long, env = "DASHSCOPE_REALTIME_WS_URL")]
+    #[arg(long, env = "DASHSCOPE_REALTIME_WS_URL", hide_env_values = true)]
     pub dashscope_realtime_ws_url: Option<String>,
 
     /// Optional voice/realtime model override (`SKY_BRIDGE_VOICE_MODEL`; `"none"` disables voice).
@@ -569,6 +569,9 @@ pub fn loggable_url(raw: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw) else {
         return "[invalid URL]".to_owned();
     };
+    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+        return "[invalid URL]".to_owned();
+    }
     url.set_query(None);
     url.set_fragment(None);
     let _ = url.set_username("");
@@ -665,6 +668,34 @@ pub fn parse_dotenv_str(content: &str) -> HashMap<String, String> {
         map.insert(key.to_owned(), val.to_owned());
     }
     map
+}
+
+/// `redact_secrets`, plus the endpoint's query string and its parts, which a server may echo.
+/// Parts under six bytes, such as version numbers, are only removed with the whole query.
+pub fn redact_endpoint_secrets(input: &str, api_key: &str, endpoint_url: &str) -> String {
+    let mut secrets = vec![api_key.to_owned()];
+    if let Ok(url) = reqwest::Url::parse(endpoint_url) {
+        let raw = url.query().unwrap_or_default();
+        if raw.len() >= 6 || raw.contains('=') {
+            secrets.push(raw.to_owned());
+        }
+        let raw_parts = raw
+            .split('&')
+            .map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value).to_owned());
+        let decoded_parts = url.query_pairs().map(|(name, value)| {
+            // A part without `=` parses as a name with no value.
+            if value.is_empty() { name } else { value }.into_owned()
+        });
+        secrets.extend(raw_parts.chain(decoded_parts).filter(|part| part.len() >= 6));
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    // Longest first, so a secret contained in another cannot leave part of it behind.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut out = input.to_owned();
+    for secret in &secrets {
+        out = out.replace(secret.as_str(), "[REDACTED]");
+    }
+    redact_secrets(&out, api_key)
 }
 
 pub fn redact_secrets(input: &str, api_key: &str) -> String {
@@ -836,6 +867,33 @@ mod tests {
             .expect("legacy model must not satisfy the requirement");
         assert!(error.to_string().contains("no model set"), "{error}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redacts_endpoint_query_values_echoed_by_a_server() {
+        let url = "https://host.example/v1/chat/completions?api-key=hid%2Fden1&v=1";
+        for echoed in [
+            "Cannot POST /v1/chat/completions?api-key=hid%2Fden1&v=1",
+            "bad key hid%2Fden1",
+            "bad key hid/den1, step 1 of 1",
+        ] {
+            let out = redact_endpoint_secrets(echoed, "", url);
+            assert!(!out.contains("den1"), "{out}");
+            assert!(out.contains("[REDACTED]"), "{out}");
+        }
+        // A key inside a query value, or the reverse, must not leave part of either behind.
+        for (key, query, echoed) in [
+            ("acme-corp-9f8e7d", "tenant=acme-corp", "acme-corp-9f8e7d"),
+            ("9f8e7d", "token=acme-9f8e7d-corp", "acme-9f8e7d-corp"),
+            ("", "acme-9f8e7d&v=1", "acme-9f8e7d"),
+        ] {
+            let url = format!("https://host.example/v1?{query}");
+            assert_eq!(redact_endpoint_secrets(echoed, key, &url), "[REDACTED]");
+        }
+        let plain = "step 1 of 1";
+        assert_eq!(redact_endpoint_secrets(plain, "", url), plain);
+        assert_eq!(redact_endpoint_secrets(plain, "", "https://host.example/v1"), plain);
+        assert_eq!(loggable_url("user:hidden@host/v1"), "[invalid URL]");
     }
 
     #[test]
