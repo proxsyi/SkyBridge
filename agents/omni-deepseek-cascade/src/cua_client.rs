@@ -271,6 +271,9 @@ pub struct CuaTurnTelemetry {
     pub image_tokens: u32,
     pub reasoning_tokens: u32,
     pub chunk_count: usize,
+    /// The provider stopped at its output limit, so the last line may be incomplete.
+    #[serde(default)]
+    pub hit_output_limit: bool,
 }
 
 /// Result of streaming a single CUA turn.

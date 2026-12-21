@@ -1119,6 +1119,108 @@ mod tests {
         server_task.abort();
     }
 
+    /// A reply cut at the output limit runs its complete lines but never the unfinished one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_output_limit_drops_unfinished_last_line() {
+        use sky_bridge_protocol::{CommandPayload, CommandUpdate};
+        for partial in ["press f1", "text unfinished words"] {
+            let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_addr = mock.local_addr().unwrap();
+            let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+            let seen = bodies.clone();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |body: axum::body::Bytes| {
+                    let seen = seen.clone();
+                    async move {
+                        let mut seen = seen.lock().await;
+                        seen.push(String::from_utf8_lossy(&body).into_owned());
+                        let (content, reason) = if seen.len() == 1 {
+                            (format!("press a\n{partial}"), "length")
+                        } else {
+                            ("finish\n".to_owned(), "stop")
+                        };
+                        let event = serde_json::json!({"choices": [{
+                            "delta": {"content": content}, "finish_reason": reason
+                        }]});
+                        format!("data: {event}\n\ndata: [DONE]\n\n")
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(mock, app).await;
+            });
+            let cfg = AgentServerConfig {
+                host: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                tls_cert: None,
+                tls_key: None,
+                provider: ProviderId::Local,
+                voice_protocol: VoiceProtocol::None,
+                coordinate_space: CoordinateSpace::Auto,
+                dashscope_api_key: SecretApiKey::default(),
+                dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+                dashscope_realtime_ws_url: String::new(),
+                omni_model: String::new(),
+                omni_voice: String::new(),
+                cua_model: "fixture".to_owned(),
+                frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+                max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+                fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+                sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+                jpeg_quality: DEFAULT_JPEG_QUALITY,
+                omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+                max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+                json_logs: false,
+                bridge_sidecar_url: None,
+                trace_dir: None,
+                trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+            };
+            let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+            let executor = Arc::new(RecordingActionExecutor::default());
+            let sim = SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{addr}"),
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap();
+            let rgb = vec![64u8; 640 * 360 * 3];
+            sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            sim.send_text_prompt("Click then type").await.unwrap();
+
+            for i in 0..100 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+                if bodies.lock().await.len() >= 2 {
+                    break;
+                }
+            }
+            let bodies = bodies.lock().await;
+            assert!(bodies.len() >= 2, "no follow-up turn for {partial:?}");
+            assert!(bodies[1].contains("output limit"), "{partial:?}");
+            assert!(!bodies[1].contains(partial), "{partial:?} stayed in history");
+            let presses = executor
+                .updates
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, u)| {
+                    matches!(u, CommandUpdate::Ready { command, .. }
+                        if matches!(command, CommandPayload::Press { .. }))
+                })
+                .count();
+            assert_eq!(presses, 1, "{partial:?}");
+            assert!(executor.typed_text.lock().unwrap().is_empty());
+            let _ = sim.close().await;
+            server_task.abort();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
         // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)

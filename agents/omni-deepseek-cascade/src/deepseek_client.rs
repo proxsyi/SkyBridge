@@ -581,6 +581,10 @@ where
         .and_then(Value::as_str)
     {
         Some("error") => anyhow::bail!("CUA SSE provider reported finish_reason=error"),
+        Some("length") => {
+            telemetry.hit_output_limit = true;
+            Ok(true)
+        }
         reason => Ok(reason.is_some()),
     }
 }

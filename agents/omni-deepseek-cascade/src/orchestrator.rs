@@ -1007,7 +1007,17 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
-            if let Err(err) = delta_sink.flush().await {
+            let mut raw_content = raw_content;
+            let mut flushed = Ok(());
+            if telemetry.hit_output_limit {
+                // Keep the model's history in line with what actually ran.
+                raw_content.truncate(raw_content.rfind('\n').map_or(0, |end| end + 1));
+                flushed = delta_sink.discard_partial_line().await;
+            }
+            if flushed.is_ok() {
+                flushed = delta_sink.flush().await;
+            }
+            if let Err(err) = flushed {
                 self.clean_up_failed_turn().await;
                 return Err(err);
             }
@@ -2808,6 +2818,22 @@ impl ResilientOgDeltaFilter {
         out
     }
 
+    /// Forget the unfinished last line and tell the model about it on the next turn.
+    fn discard_partial_line(&mut self) {
+        let pending = self.sanitizer.finish();
+        if self.live_typing_active
+            || !self.current_line.trim().is_empty()
+            || !pending.trim().is_empty()
+        {
+            self.parse_errors.push(
+                "your reply hit the output limit, so its unfinished last line was not run; send shorter replies"
+                    .to_owned(),
+            );
+        }
+        self.current_line.clear();
+        self.live_typing_active = false;
+    }
+
     fn take_parse_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.parse_errors)
     }
@@ -2904,6 +2930,11 @@ impl<'a> LiveOgStreamerSink<'a> {
             pre_ttft_guard,
             filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
         }
+    }
+
+    async fn discard_partial_line(&mut self) -> Result<()> {
+        self.filter.discard_partial_line();
+        self.streamer.discard_partial_line().await
     }
 
     async fn flush(&mut self) -> Result<()> {
