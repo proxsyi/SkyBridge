@@ -344,9 +344,29 @@ fn summarize_json_keys(body: &[u8]) -> String {
     }
 }
 
+/// Advisory only: never select a decoder or authorize a client from User-Agent.
+fn event_version(headers: &HeaderMap) -> &'static str {
+    let mut agents = headers.get_all(axum::http::header::USER_AGENT).iter();
+    let Some(agent) = agents.next().and_then(|value| value.to_str().ok()) else {
+        return "unknown";
+    };
+    if agents.next().is_some() {
+        return "unknown";
+    }
+    let mut versions = agent
+        .split_ascii_whitespace()
+        .filter_map(|part| part.strip_prefix("SkydiveEvents/"));
+    match (versions.next(), versions.next()) {
+        (Some("1"), None) => "v1",
+        (Some(v), None) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => "other",
+        _ => "unknown",
+    }
+}
+
 async fn handle_webrtc_signaling(
     State(state): State<GatewayState>,
     uri: Uri,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
@@ -464,6 +484,7 @@ async fn handle_webrtc_signaling(
         ?snapshot_rev,
         has_initial_input,
         has_submission_id,
+        advertised_events = event_version(&headers),
         reasoning_effort = %offer_meta.reasoning_effort,
         "Accepted Skydive bootstrap offer; negotiating WebRTC SDP"
     );
@@ -531,5 +552,33 @@ mod capture_tests {
                 "response_status": 201, "response_bytes": 456
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use axum::http::header::USER_AGENT;
+
+    #[test]
+    fn detects_simulator_event_version_not_app_version() {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("Skydive/1.0 (macOS) SkydiveEvents/1"));
+        assert_eq!(event_version(&headers), "v1");
+    }
+
+    #[test]
+    fn newer_version_is_not_a_v1_prefix_match() {
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("Skydive/1 SkydiveEvents/10"));
+        assert_eq!(event_version(&headers), "other");
+    }
+
+    #[test]
+    fn ambiguous_version_is_unknown() {
+        let mut headers = HeaderMap::new();
+        headers.append(USER_AGENT, HeaderValue::from_static("SkydiveEvents/1"));
+        headers.append(USER_AGENT, HeaderValue::from_static("SkydiveEvents/2"));
+        assert_eq!(event_version(&headers), "unknown");
     }
 }
