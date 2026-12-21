@@ -444,3 +444,37 @@ impl SessionHandle {
         close_session_inner(&self.inner, reason).await
     }
 }
+
+async fn wait_for_handshake<T>(
+    changed: &tokio::sync::Notify,
+    mut state: impl FnMut() -> Option<T>,
+) -> T {
+    loop {
+        // A broadcast stores no permit for future waiters. Subscribe before reading state.
+        let notified = changed.notified();
+        if let Some(outcome) = state() {
+            return outcome;
+        }
+        notified.await;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn handshake_wakeup_during_state_check_is_not_lost() {
+    use futures_util::FutureExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let changed = tokio::sync::Notify::new();
+    let ready = AtomicBool::new(false);
+    let wait = wait_for_handshake(&changed, || {
+        let observed = ready.load(Ordering::Acquire);
+        if !observed {
+            // Publish after the stale read but before the waiter can suspend.
+            ready.store(true, Ordering::Release);
+            changed.notify_waiters();
+        }
+        observed.then_some(())
+    });
+    assert_eq!(wait.now_or_never(), Some(()), "lost handshake broadcast");
+}

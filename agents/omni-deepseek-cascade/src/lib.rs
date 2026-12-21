@@ -1009,6 +1009,96 @@ mod tests {
         let _ = std::fs::remove_dir_all(&trace_root);
     }
 
+    /// A stream cut mid-turn must not leave a key held or partial text typed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_truncated_stream_releases_hold_and_cancels_typing() {
+        use sky_bridge_protocol::{CommandPayload, CommandUpdate};
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|_body: axum::body::Bytes| async {
+                let items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"hold command\\ntext unfinished words\"}}]}\n\n")];
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(async_stream_chunks(items)))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::default(),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            dashscope_realtime_ws_url: String::new(),
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+        let rgb = vec![64u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("Hold then type").await.unwrap();
+
+        let (mut held, mut released, mut cancelled) = (false, false, false);
+        for i in 0..80 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+            for (_, update) in executor.updates.lock().await.iter() {
+                if let CommandUpdate::Ready { command, .. } = update {
+                    held |= matches!(command, CommandPayload::Hold { .. });
+                    released |= held && matches!(command, CommandPayload::Release {});
+                }
+            }
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Ok(ev) = rx.try_recv() {
+                if let ServerWireEvent::ComputerCommands { updates, .. } = ev {
+                    cancelled |= updates
+                        .iter()
+                        .any(|u| matches!(u, CommandUpdate::Cancelled { .. }));
+                }
+            }
+            if held && released && cancelled {
+                break;
+            }
+        }
+        assert_eq!((held, released, cancelled), (true, true, true));
+        assert!(executor.typed_text.lock().unwrap().is_empty());
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
         // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)
