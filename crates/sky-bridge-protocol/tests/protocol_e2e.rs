@@ -873,7 +873,15 @@ async fn test_real_skydive_app_bootstrap_offer_history_checkpoint_and_session_cr
     let backend = Arc::new(InspectOfferBackend {
         captured_offers: Arc::clone(&captured_offers),
     });
-    let app = axum_router(backend, GatewayConfig::default());
+    // Test checkpoint restoration on this host. The full WebRTC test above
+    // separately exercises default ICE gathering across host interfaces.
+    let app = axum_router(
+        backend,
+        GatewayConfig {
+            udp_mux_port: Some(0),
+            ..GatewayConfig::default()
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let base_url = format!("http://{addr}");
@@ -1015,6 +1023,12 @@ async fn test_real_skydive_app_bootstrap_offer_history_checkpoint_and_session_cr
     assert_eq!(resp.status().as_u16(), 201, "Real Skydive.app Offer MUST return HTTP 201");
     let ans: sky_bridge_protocol::BootstrapAnswerEnvelope = resp.json().await?;
     assert!(ans.transport.sdp.contains("\r\na=candidate:"));
+    for candidate in ans.transport.sdp.lines().filter(|l| l.starts_with("a=candidate:")) {
+        assert!(
+            candidate.split_whitespace().nth(4) == Some("127.0.0.1"),
+            "restore fixture advertised a non-loopback ICE candidate"
+        );
+    }
     assert_eq!(
         ans.transport
             .sdp
@@ -1045,7 +1059,8 @@ async fn test_real_skydive_app_bootstrap_offer_history_checkpoint_and_session_cr
     // Verify `session.created` echoes exact `state_revision: 14` and verbatim `history`,
     // and first `memory.update` uses `base_revision: 14`!
     let created_raw = tokio::time::timeout(Duration::from_secs(5), dc_rx.recv())
-        .await?
+        .await
+        .map_err(|_| anyhow::anyhow!("restore timed out waiting for session.created"))?
         .expect("expected session.created frame");
     let created_val: serde_json::Value = serde_json::from_str(&created_raw)?;
     assert_eq!(created_val["type"], "session.created");
@@ -1059,7 +1074,8 @@ async fn test_real_skydive_app_bootstrap_offer_history_checkpoint_and_session_cr
     );
 
     let mem_raw = tokio::time::timeout(Duration::from_secs(5), dc_rx.recv())
-        .await?
+        .await
+        .map_err(|_| anyhow::anyhow!("restore timed out waiting for memory.update"))?
         .expect("expected memory.update frame");
     let mem_val: serde_json::Value = serde_json::from_str(&mem_raw)?;
     assert_eq!(mem_val["type"], "memory.update");
