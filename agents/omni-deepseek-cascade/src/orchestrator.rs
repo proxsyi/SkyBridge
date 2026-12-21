@@ -1009,7 +1009,7 @@ impl SessionOrchestrator {
 
             let mut raw_content = raw_content;
             let mut flushed = Ok(());
-            if telemetry.hit_output_limit {
+            if telemetry.reply_cut_off {
                 // Keep the model's history in line with what actually ran.
                 raw_content.truncate(raw_content.rfind('\n').map_or(0, |end| end + 1));
                 flushed = delta_sink.discard_partial_line().await;
@@ -1021,7 +1021,7 @@ impl SessionOrchestrator {
                 self.clean_up_failed_turn().await;
                 return Err(err);
             }
-            let og_parse_errors = delta_sink.take_parse_errors();
+            let mut og_parse_errors = delta_sink.take_parse_errors();
             let summary = match streamer.finish_with_timeout(Duration::from_secs(10)).await {
                 Ok(summary) => summary,
                 Err(err) => {
@@ -1029,6 +1029,14 @@ impl SessionOrchestrator {
                     return Err(err);
                 }
             };
+            if telemetry.reply_cut_off
+                && summary.emitted_commands == 0
+                && !summary.model_signaled_finish
+                && og_parse_errors.is_empty()
+            {
+                // The limit went on reasoning. An empty turn would count toward completion.
+                og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
+            }
             let mut turn_peer_errors = {
                 let mut st = self.state.lock().await;
                 std::mem::take(&mut st.turn_peer_errors)
@@ -1233,14 +1241,16 @@ impl SessionOrchestrator {
                     }
                     consecutive_parse_error_turns += 1;
                     if consecutive_parse_error_turns >= 3 {
-                        self.fail_task_if_current(
-                            epoch,
-                            &format!(
+                        let reason = if telemetry.reply_cut_off {
+                            "the model's replies kept being cut off before a complete command"
+                                .to_owned()
+                        } else {
+                            format!(
                                 "repeated invalid og command output ({})",
                                 og_parse_errors.join(" | ")
-                            ),
-                        )
-                        .await;
+                            )
+                        };
+                        self.fail_task_if_current(epoch, &reason).await;
                         return Ok(());
                     }
                     continue;
@@ -2573,6 +2583,9 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
+/// Shown to the model on the turn after a cut-off reply.
+const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
+
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
 /// commands to `sky-bridge-protocol`'s `OgTurnStreamer`.
@@ -2825,10 +2838,7 @@ impl ResilientOgDeltaFilter {
             || !self.current_line.trim().is_empty()
             || !pending.trim().is_empty()
         {
-            self.parse_errors.push(
-                "your reply hit the output limit, so its unfinished last line was not run; send shorter replies"
-                    .to_owned(),
-            );
+            self.parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
         }
         self.current_line.clear();
         self.live_typing_active = false;

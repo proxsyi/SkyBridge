@@ -457,8 +457,8 @@ where
                 .pointer("/delta/stop_reason")
                 .and_then(Value::as_str)
             {
-                telemetry.hit_output_limit =
-                    matches!(reason, "max_tokens" | "model_context_window_exceeded");
+                telemetry.reply_cut_off =
+                    matches!(reason, "max_tokens" | "model_context_window_exceeded" | "refusal");
                 return Ok(SseProgress::StopReason);
             }
         }
@@ -573,7 +573,7 @@ mod tests {
                 Ok(CuaStreamOutcome::Completed {
                     raw_content,
                     telemetry,
-                }) if telemetry.hit_output_limit => format!("limit:{raw_content}"),
+                }) if telemetry.reply_cut_off => format!("limit:{raw_content}"),
                 Ok(CuaStreamOutcome::Completed { raw_content, .. }) => {
                     format!("completed:{raw_content}")
                 }

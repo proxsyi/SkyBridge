@@ -1119,11 +1119,14 @@ mod tests {
         server_task.abort();
     }
 
-    /// A reply cut at the output limit runs its complete lines but never the unfinished one.
+    /// A cut-off reply runs its complete lines but never the unfinished one, and a reply cut off
+    /// before any text is retried with feedback instead of counting as done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn webrtc_e2e_output_limit_drops_unfinished_last_line() {
+    async fn webrtc_e2e_cut_off_replies_drop_unfinished_line_and_are_retried() {
         use sky_bridge_protocol::{CommandPayload, CommandUpdate};
-        for partial in ["press f1", "text unfinished words"] {
+        for (complete, partial, expected_presses) in
+            [("press a\n", "press f1", 1), ("", "text unfinished words", 0)]
+        {
             let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mock_addr = mock.local_addr().unwrap();
             let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
@@ -1135,10 +1138,10 @@ mod tests {
                     async move {
                         let mut seen = seen.lock().await;
                         seen.push(String::from_utf8_lossy(&body).into_owned());
-                        let (content, reason) = if seen.len() == 1 {
-                            (format!("press a\n{partial}"), "length")
-                        } else {
-                            ("finish\n".to_owned(), "stop")
+                        let (content, reason) = match seen.len() {
+                            1 => (format!("{complete}{partial}"), "length"),
+                            2 => (String::new(), "length"),
+                            _ => ("finish\n".to_owned(), "stop"),
                         };
                         let event = serde_json::json!({"choices": [{
                             "delta": {"content": content}, "finish_reason": reason
@@ -1196,14 +1199,17 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
                 let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
-                if bodies.lock().await.len() >= 2 {
+                if bodies.lock().await.len() >= 3 {
                     break;
                 }
             }
             let bodies = bodies.lock().await;
-            assert!(bodies.len() >= 2, "no follow-up turn for {partial:?}");
-            assert!(bodies[1].contains("output limit"), "{partial:?}");
+            assert!(bodies.len() >= 3, "no follow-up turn for {partial:?}");
+            let notices = |body: &str| body.matches("was cut off").count();
+            assert!(notices(&bodies[1]) > 0, "{partial:?}");
+            assert!(notices(&bodies[2]) > notices(&bodies[1]), "{partial:?}");
             assert!(!bodies[1].contains(partial), "{partial:?} stayed in history");
+            assert!(!bodies[1].contains(r#""content":"""#), "{partial:?}");
             let presses = executor
                 .updates
                 .lock()
@@ -1214,7 +1220,7 @@ mod tests {
                         if matches!(command, CommandPayload::Press { .. }))
                 })
                 .count();
-            assert_eq!(presses, 1, "{partial:?}");
+            assert_eq!(presses, expected_presses, "{partial:?}");
             assert!(executor.typed_text.lock().unwrap().is_empty());
             let _ = sim.close().await;
             server_task.abort();
