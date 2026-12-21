@@ -922,6 +922,30 @@ impl SessionOrchestrator {
                             peer_errors: Vec::new(),
                         });
                     }
+                    // Commands already sent stay live on the client, so undo open state here.
+                    // The press may not be acknowledged yet, so abort alone can miss it.
+                    let release_input = delta_sink.filter.input_may_be_held;
+                    // Spawned because cancelling a send midway would skip a batch number and
+                    // lose the release. The limit applies only to waiting for the cleanup.
+                    let handle = self.handle.clone();
+                    let session_id = self.session_id.clone();
+                    let capture_ntp_ms = sampled.frame.capture_ntp_ms;
+                    let cleanup = tokio::spawn(async move {
+                        let _ = handle.abort_in_flight().await;
+                        if release_input {
+                            let mut streamer = handle.new_og_turn_streamer(capture_ntp_ms);
+                            if let Err(release_err) = streamer.push_delta("release\n").await {
+                                warn!(%session_id, %release_err, "failed to release held input after stream error");
+                            }
+                        }
+                    });
+                    // A stalled peer must not keep the failed task marked as running.
+                    if tokio::time::timeout(Duration::from_secs(2), cleanup)
+                        .await
+                        .is_err()
+                    {
+                        warn!(session_id = %self.session_id, "still releasing held input after stream error");
+                    }
                     return Err(err);
                 }
             };
@@ -2735,6 +2759,8 @@ struct ResilientOgDeltaFilter {
     current_line: String,
     live_typing_active: bool,
     held_modifier_open: bool,
+    /// A key or mouse button was pressed this turn and not yet released.
+    input_may_be_held: bool,
     parse_errors: Vec<String>,
 }
 
@@ -2748,6 +2774,7 @@ impl ResilientOgDeltaFilter {
             current_line: String::new(),
             live_typing_active: false,
             held_modifier_open: false,
+            input_may_be_held: false,
             parse_errors: Vec::new(),
         }
     }
@@ -2818,6 +2845,11 @@ impl ResilientOgDeltaFilter {
                                 self.held_modifier_open = true;
                             } else if first_kw == "release" {
                                 self.held_modifier_open = false;
+                            }
+                            match first_kw.as_str() {
+                                "hold" | "drag" => self.input_may_be_held = true,
+                                "release" => self.input_may_be_held = false,
+                                _ => {}
                             }
                             out.push_str(&raw_line);
                             out.push('\n');

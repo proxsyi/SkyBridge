@@ -369,6 +369,7 @@ impl DeepSeekCuaClient {
         let mut sse_buffer = Vec::<u8>::with_capacity(4096);
         let mut accumulated = String::with_capacity(256);
         let mut saw_done = false;
+        let mut saw_finish_reason = false;
 
         while !saw_done {
             let next_chunk = tokio::select! {
@@ -412,32 +413,70 @@ impl DeepSeekCuaClient {
                     saw_done = true;
                     break;
                 }
-                process_sse_json_payload(
+                // Re-check cancellation per *parsed SSE event*, not just per network chunk:
+                // a server/proxy that coalesces several events into one buffered chunk must
+                // not be able to defeat cancellation for every event after the first.
+                if cancel.is_cancelled() {
+                    telemetry.total_ms = elapsed_ms(started_at);
+                    return Ok(CuaStreamOutcome::Cancelled {
+                        partial_content: accumulated,
+                        telemetry,
+                    });
+                }
+                saw_finish_reason |= process_sse_json_payload(
                     data_str,
                     started_at,
                     &mut telemetry,
                     &mut accumulated,
                     sink,
                 )
-                .await?;
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "CUA SSE stream read error: {}",
+                        redact_secrets(&err.to_string(), self.api_key.expose())
+                    )
+                })?;
             }
         }
 
         // Process any trailing unterminated SSE data line if the server closed without `\n`.
-        if !saw_done && !sse_buffer.is_empty() {
+        if !saw_done && !sse_buffer.is_empty() && !cancel.is_cancelled() {
             let line = String::from_utf8_lossy(&sse_buffer);
             if let Some(data_str) = line.trim().strip_prefix("data:").map(str::trim) {
-                if data_str != "[DONE]" && !data_str.is_empty() {
-                    process_sse_json_payload(
+                if data_str == "[DONE]" {
+                    saw_done = true;
+                } else if !data_str.is_empty() {
+                    saw_finish_reason |= process_sse_json_payload(
                         data_str,
                         started_at,
                         &mut telemetry,
                         &mut accumulated,
                         sink,
                     )
-                    .await?;
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "CUA SSE stream read error: {}",
+                            redact_secrets(&err.to_string(), self.api_key.expose())
+                        )
+                    })?;
                 }
             }
+        }
+
+        if !saw_done && cancel.is_cancelled() {
+            telemetry.total_ms = elapsed_ms(started_at);
+            return Ok(CuaStreamOutcome::Cancelled {
+                partial_content: accumulated,
+                telemetry,
+            });
+        }
+
+        // Some compatible servers close after `finish_reason` without sending `[DONE]`.
+        // With neither, the stream was cut short and must not flush a partial command.
+        if !saw_done && !saw_finish_reason {
+            anyhow::bail!("CUA SSE stream ended without a [DONE] terminator or finish_reason");
         }
 
         telemetry.total_ms = elapsed_ms(started_at);
@@ -471,12 +510,23 @@ async fn process_sse_json_payload<S>(
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
     sink: &mut S,
-) -> Result<()>
+) -> Result<bool>
 where
     S: CuaDeltaSink + ?Sized,
 {
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in CUA SSE stream")?;
+
+    // An error event is a failed turn even when the provider still sends `[DONE]`.
+    // Some compatible servers include `"error": null` on healthy chunks.
+    if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        anyhow::bail!("CUA SSE provider error event: {message}");
+    }
 
     if let Some(usage) = payload.get("usage") {
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
@@ -524,7 +574,13 @@ where
         }
     }
 
-    Ok(())
+    match payload
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+    {
+        Some("error") => anyhow::bail!("CUA SSE provider reported finish_reason=error"),
+        reason => Ok(reason.is_some()),
+    }
 }
 
 fn elapsed_ms(started_at: Instant) -> f64 {
@@ -670,6 +726,76 @@ mod tests {
             }
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancellation"),
         }
+    }
+
+    async fn run_sse_fixture(body: &'static str, cancel_on_delta: bool) -> Result<CuaStreamOutcome> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 8192];
+            let _ = socket.read(&mut req_buf).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = DeepSeekCuaClient::with_vendor(
+            format!("http://{addr}/v1/chat/completions"),
+            SecretApiKey::default(),
+            "fixture".into(),
+            OpenAiCompatVendor::Generic,
+        )?;
+        let frame = CuaFrameInput {
+            width: 1056,
+            height: 612,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let cancel = CancellationToken::new();
+        let on_delta = cancel.clone();
+        let mut sink = FnDeltaSink(move |_: &str| {
+            if cancel_on_delta {
+                on_delta.cancel();
+            }
+            Ok(())
+        });
+        let messages = vec![json!({"role": "user", "content": "click"})];
+        client.stream_turn(1, &frame, messages, cancel, &mut sink).await
+    }
+
+    #[tokio::test]
+    async fn classifies_stream_endings() {
+        for body in [
+            "data: {\"error\":null,\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ] {
+            let outcome = run_sse_fixture(body, false).await.unwrap();
+            assert!(matches!(outcome, CuaStreamOutcome::Completed { raw_content, .. } if raw_content == "a"));
+        }
+        for (body, expected) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":null}]}\n\n",
+                "without a [DONE]",
+            ),
+            (
+                "data: {\"error\":{\"message\":\"fixture failure\"}}\n\ndata: [DONE]\n\n",
+                "fixture failure",
+            ),
+        ] {
+            let Err(err) = run_sse_fixture(body, false).await else {
+                panic!("invalid stream reported success");
+            };
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_remaining_buffered_events() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n";
+        let outcome = run_sse_fixture(body, true).await.unwrap();
+        assert!(matches!(outcome, CuaStreamOutcome::Cancelled { partial_content, .. } if partial_content == "a"));
     }
 
     #[tokio::test]
