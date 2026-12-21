@@ -87,7 +87,7 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_ENV_FILE")]
     pub env_file: Option<PathBuf>,
 
-    /// Active provider preset (`dashscope | openai | gemini | openrouter | anthropic | deepseek | local`).
+    /// Active provider preset (`dashscope | openai | openai-compatible | gemini | openrouter | anthropic | deepseek | local`).
     #[arg(long, env = "SKY_BRIDGE_PROVIDER")]
     pub provider: Option<String>,
 
@@ -127,12 +127,16 @@ pub struct CliArgs {
     #[arg(long, env = "OMNI_VOICE")]
     pub omni_voice: Option<String>,
 
-    /// Optional CUA vision model override (`SKY_BRIDGE_CUA_MODEL`).
-    #[arg(long, env = "SKY_BRIDGE_CUA_MODEL")]
+    /// CUA vision model (`SKY_BRIDGE_CUA_MODEL`).
+    #[arg(
+        long = "cua-model",
+        alias = "sky-bridge-cua-model",
+        env = "SKY_BRIDGE_CUA_MODEL"
+    )]
     pub sky_bridge_cua_model: Option<String>,
 
-    /// Streaming Computer-Use Agent (CUA) vision model identifier (legacy override).
-    #[arg(long, env = "CUA_MODEL")]
+    /// Legacy `CUA_MODEL` setting. Lower priority, and ignored by `openai-compatible`.
+    #[arg(long = "legacy-cua-model", env = "CUA_MODEL", hide = true)]
     pub cua_model: Option<String>,
 
     /// Coordinate space override (`auto | pixels | norm1000`).
@@ -306,7 +310,7 @@ impl AgentServerConfig {
             .unwrap_or_else(|| ProviderId::Dashscope.as_str().to_owned());
         let provider = ProviderId::parse_str(&raw_provider).with_context(|| {
             format!(
-                "unsupported SKY_BRIDGE_PROVIDER '{raw_provider}' (expected one of: dashscope, openai, gemini, openrouter, anthropic, deepseek, local)"
+                "unsupported SKY_BRIDGE_PROVIDER '{raw_provider}' (expected one of: dashscope, openai, openai-compatible, gemini, openrouter, anthropic, deepseek, local)"
             )
         })?;
 
@@ -338,11 +342,25 @@ impl AgentServerConfig {
                 }
             })
             .unwrap_or_else(|| provider.default_cua_http_url().to_owned());
+        let cua_http_url = if provider == ProviderId::OpenAiCompatible && !cua_http_url.is_empty()
+        {
+            chat_completions_url(&cua_http_url)?
+        } else {
+            cua_http_url
+        };
 
         let cua_model = non_empty(args.sky_bridge_cua_model)
             .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_CUA_MODEL", &dotenv_vars))
-            .or_else(|| non_empty(args.cua_model))
-            .or_else(|| lookup_env_or_dotenv("CUA_MODEL", &dotenv_vars))
+            .or_else(|| {
+                // This variable usually holds a DashScope model, so a custom server must not
+                // pick it up by accident.
+                if provider == ProviderId::OpenAiCompatible {
+                    None
+                } else {
+                    non_empty(args.cua_model)
+                        .or_else(|| lookup_env_or_dotenv("CUA_MODEL", &dotenv_vars))
+                }
+            })
             .unwrap_or_else(|| provider.default_cua_model().to_owned());
 
         let raw_voice_model = non_empty(args.voice_model)
@@ -484,10 +502,16 @@ impl AgentServerConfig {
             );
         }
         if self.cua_model.trim().is_empty() {
-            bail!("CUA model cannot be empty");
+            bail!(
+                "no model set for provider '{}'; use --cua-model or SKY_BRIDGE_CUA_MODEL",
+                self.provider.as_str()
+            );
         }
         if self.dashscope_http_url.trim().is_empty() {
-            bail!("CUA HTTP endpoint URL cannot be empty");
+            bail!(
+                "no endpoint set for provider '{}'; use --cua-base-url or SKY_BRIDGE_CUA_BASE_URL",
+                self.provider.as_str()
+            );
         }
         if self.voice_protocol == VoiceProtocol::DashScopeRealtime {
             if self.omni_voice.eq_ignore_ascii_case("Cherry") {
@@ -538,6 +562,40 @@ impl AgentServerConfig {
 
 fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// URL without its query, fragment or credentials, for logs and traces.
+pub fn loggable_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return "[invalid URL]".to_owned();
+    };
+    url.set_query(None);
+    url.set_fragment(None);
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
+}
+
+/// Accept either a base URL (`https://host/v1`) or a full Chat Completions URL.
+/// A bare host gets the conventional `/v1` prefix. Any query string is kept.
+fn chat_completions_url(raw: &str) -> Result<String> {
+    // The input is left out of errors because it may contain credentials.
+    let mut url = reqwest::Url::parse(raw)
+        .context("SKY_BRIDGE_CUA_BASE_URL is not a valid URL, for example https://host/v1")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("SKY_BRIDGE_CUA_BASE_URL must start with http:// or https://");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("SKY_BRIDGE_CUA_BASE_URL must not contain credentials; set the API key separately");
+    }
+    let path = url.path().trim_end_matches('/').to_owned();
+    if !path.ends_with("/chat/completions") {
+        let base = if path.is_empty() { "/v1" } else { &path };
+        url.set_path(&format!("{base}/chat/completions"));
+    } else {
+        url.set_path(&path);
+    }
+    Ok(url.into())
 }
 
 fn is_voice_disabled_sentinel(v: &str) -> bool {
@@ -726,6 +784,74 @@ mod tests {
         cfg.dashscope_http_url = ProviderId::Local.default_cua_http_url().to_owned();
         cfg.cua_model = ProviderId::Local.default_cua_model().to_owned();
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn openai_compatible_requires_endpoint_and_model_but_not_a_key() {
+        let mut cfg = base_test_config();
+        cfg.provider = ProviderId::OpenAiCompatible;
+        cfg.voice_protocol = VoiceProtocol::None;
+        cfg.dashscope_api_key = SecretApiKey::default();
+        cfg.dashscope_http_url = cfg.provider.default_cua_http_url().to_owned();
+        cfg.cua_model = "vision-model".to_owned();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("SKY_BRIDGE_CUA_BASE_URL"), "{error}");
+
+        cfg.dashscope_http_url = "http://127.0.0.1:8000/v1/chat/completions".to_owned();
+        assert!(cfg.validate().is_ok());
+
+        cfg.cua_model = cfg.provider.default_cua_model().to_owned();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("SKY_BRIDGE_CUA_MODEL"), "{error}");
+    }
+
+    #[test]
+    fn openai_compatible_model_flag_wins_and_legacy_model_is_ignored() {
+        let path = std::env::temp_dir().join(format!("sb-compat-{}.env", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "SKY_BRIDGE_CUA_MODEL=from-file\nCUA_MODEL=legacy\n").unwrap();
+        let load = |file: &Path, extra: &[&str]| {
+            let mut args = vec![
+                "omni-deepseek-cascade",
+                "--provider",
+                "openai-compatible",
+                "--cua-base-url",
+                "https://host.example/v1?api-key=hidden",
+                "--env-file",
+                file.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            AgentServerConfig::from_cli(CliArgs::parse_from(args))
+        };
+        let cfg = load(&path, &["--cua-model", "from-flag"]).unwrap();
+        assert_eq!(cfg.cua_model, "from-flag");
+        assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
+        assert_eq!(
+            loggable_url(cfg.cua_http_url()),
+            "https://host.example/v1/chat/completions"
+        );
+
+        std::fs::write(&path, "CUA_MODEL=legacy\n").unwrap();
+        let error = load(&path, &["--legacy-cua-model", "legacy"])
+            .err()
+            .expect("legacy model must not satisfy the requirement");
+        assert!(error.to_string().contains("no model set"), "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn chat_completions_url_accepts_base_or_full_urls() {
+        for (input, expected) in [
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000/v1/chat/completions"),
+            ("https://host.example/v1/", "https://host.example/v1/chat/completions"),
+            ("https://host.example/api/chat/completions/", "https://host.example/api/chat/completions"),
+            ("https://host.example/x?api-version=1", "https://host.example/x/chat/completions?api-version=1"),
+        ] {
+            assert_eq!(chat_completions_url(input).unwrap(), expected);
+        }
+        for bad in ["host.example/v1", "ftp://host.example", "https://user:hidden@host.example/v1"] {
+            let error = format!("{:#}", chat_completions_url(bad).unwrap_err());
+            assert!(!error.contains("hidden"), "{error}");
+        }
     }
 
     #[test]

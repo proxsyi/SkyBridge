@@ -2,7 +2,7 @@
 //! `SessionTracer` (`session_meta.json`, `cua_turns.jsonl`, `voice_events.jsonl`, `cua_frames.mp4`,
 //! `voice_frames.mp4`, `voice_mic.m4a`, `voice_tts.m4a`).
 
-use crate::config::AgentServerConfig;
+use crate::config::{loggable_url, AgentServerConfig};
 use crate::cua_client::{CuaFrameInput, DeepSeekTurnTelemetry};
 use serde_json::Value;
 use sky_bridge_protocol::BootstrapSessionOffer;
@@ -115,7 +115,7 @@ impl SessionModelTracer {
             turn_index: rec.turn_index,
             subgoal: rec.subgoal,
             is_verification: rec.is_verification,
-            endpoint_url: rec.endpoint_url,
+            endpoint_url: loggable_url(&rec.endpoint_url),
             frame: TraceFrameInput {
                 width: rec.frame.width,
                 height: rec.frame.height,

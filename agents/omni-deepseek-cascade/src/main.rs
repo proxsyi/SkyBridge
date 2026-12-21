@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use sky_bridge_agent_server::config::{AgentServerConfig, CliArgs};
+use sky_bridge_agent_server::config::{loggable_url, AgentServerConfig, CliArgs};
 use sky_bridge_agent_server::run_server;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
         omni_model = %config.omni_model,
         omni_voice = %config.omni_voice,
         cua_model = %config.cua_model,
-        cua_http_url = %config.cua_http_url(),
+        cua_http_url = %loggable_url(config.cua_http_url()),
         sliding_window_images = config.sliding_window_images,
         max_settle_ms = config.max_settle_ms,
         frame_settle_threshold = config.frame_settle_threshold,

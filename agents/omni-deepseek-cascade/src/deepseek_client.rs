@@ -46,7 +46,7 @@ impl OpenAiCompatVendor {
             ProviderId::Gemini => Self::Gemini,
             ProviderId::Openrouter => Self::OpenRouter,
             ProviderId::Deepseek => Self::DeepSeek,
-            ProviderId::Local => {
+            ProviderId::Local | ProviderId::OpenAiCompatible => {
                 let lower = endpoint_url.to_ascii_lowercase();
                 if lower.contains(":11434") || lower.contains("ollama") {
                     Self::Ollama
@@ -100,6 +100,8 @@ impl DeepSeekCuaClient {
             .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            // A redirect would resend the screenshots to a server the user did not choose.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build rustls reqwest client for CUA")?;
         Ok(Self {
@@ -333,7 +335,7 @@ impl DeepSeekCuaClient {
                     }
                     Err(transport_err) => {
                         let scrubbed =
-                            redact_secrets(&transport_err.to_string(), self.api_key.expose());
+                            redact_secrets(&transport_err.without_url().to_string(), self.api_key.expose());
                         let err = anyhow::anyhow!("CUA HTTP request failed: {scrubbed}");
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
@@ -388,7 +390,7 @@ impl DeepSeekCuaClient {
                 break;
             };
             let chunk = chunk_res.map_err(|err| {
-                let scrubbed = redact_secrets(&err.to_string(), self.api_key.expose());
+                let scrubbed = redact_secrets(&err.without_url().to_string(), self.api_key.expose());
                 anyhow::anyhow!("CUA SSE stream read error: {scrubbed}")
             })?;
             sse_buffer.extend_from_slice(&chunk);

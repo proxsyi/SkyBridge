@@ -29,6 +29,9 @@ pub enum ProviderId {
     #[default]
     Dashscope,
     Openai,
+    /// Any Chat Completions server, selected by base URL and model.
+    #[serde(rename = "openai-compatible", alias = "openai_compatible")]
+    OpenAiCompatible,
     Gemini,
     Openrouter,
     Anthropic,
@@ -37,9 +40,10 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Dashscope,
         Self::Openai,
+        Self::OpenAiCompatible,
         Self::Gemini,
         Self::Openrouter,
         Self::Anthropic,
@@ -51,6 +55,7 @@ impl ProviderId {
         match self {
             Self::Dashscope => "dashscope",
             Self::Openai => "openai",
+            Self::OpenAiCompatible => "openai-compatible",
             Self::Gemini => "gemini",
             Self::Openrouter => "openrouter",
             Self::Anthropic => "anthropic",
@@ -67,9 +72,8 @@ impl ProviderId {
             "openrouter" => Some(Self::Openrouter),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "deepseek" => Some(Self::Deepseek),
-            "local" | "ollama" | "lmstudio" | "vllm" | "openai-compatible" | "custom" => {
-                Some(Self::Local)
-            }
+            "openai-compatible" | "openai_compatible" => Some(Self::OpenAiCompatible),
+            "local" | "ollama" | "lmstudio" | "vllm" | "custom" => Some(Self::Local),
             _ => None,
         }
     }
@@ -82,7 +86,8 @@ impl ProviderId {
             Self::Openrouter => "OpenRouter (Claude / Gemini / Qwen / GPT)",
             Self::Anthropic => "Anthropic Claude",
             Self::Deepseek => "DeepSeek Direct",
-            Self::Local => "Local / OpenAI-Compatible (Ollama, LM Studio, vLLM)",
+            Self::OpenAiCompatible => "OpenAI-compatible server (base URL and model)",
+            Self::Local => "Local (Ollama, LM Studio, vLLM)",
         }
     }
 
@@ -94,7 +99,7 @@ impl ProviderId {
             Self::Openrouter => "OPENROUTER_API_KEY",
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Deepseek => "DEEPSEEK_API_KEY",
-            Self::Local => "OPENAI_COMPATIBLE_API_KEY",
+            Self::Local | Self::OpenAiCompatible => "OPENAI_COMPATIBLE_API_KEY",
         }
     }
 
@@ -109,7 +114,7 @@ impl ProviderId {
     }
 
     pub fn key_required(self) -> bool {
-        !matches!(self, Self::Local)
+        !matches!(self, Self::Local | Self::OpenAiCompatible)
     }
 
     pub fn key_help_url(self) -> Option<&'static str> {
@@ -120,7 +125,7 @@ impl ProviderId {
             Self::Openrouter => Some("https://openrouter.ai/keys"),
             Self::Anthropic => Some("https://console.anthropic.com/settings/keys"),
             Self::Deepseek => Some("https://platform.deepseek.com/api_keys"),
-            Self::Local => None,
+            Self::Local | Self::OpenAiCompatible => None,
         }
     }
 
@@ -133,9 +138,11 @@ impl ProviderId {
             Self::Dashscope => VoiceProtocol::DashScopeRealtime,
             Self::Openai => VoiceProtocol::OpenAiRealtime,
             Self::Gemini => VoiceProtocol::GeminiLive,
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => {
-                VoiceProtocol::None
-            }
+            Self::Openrouter
+            | Self::Anthropic
+            | Self::Deepseek
+            | Self::Local
+            | Self::OpenAiCompatible => VoiceProtocol::None,
         }
     }
 
@@ -144,7 +151,11 @@ impl ProviderId {
             Self::Dashscope => Some("qwen3.8-omni-flash-realtime"),
             Self::Openai => Some("gpt-realtime"),
             Self::Gemini => Some("gemini-2.5-flash-native-audio-preview"),
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => None,
+            Self::Openrouter
+            | Self::Anthropic
+            | Self::Deepseek
+            | Self::Local
+            | Self::OpenAiCompatible => None,
         }
     }
 
@@ -153,12 +164,18 @@ impl ProviderId {
             Self::Dashscope => Some(DEFAULT_DASHSCOPE_REALTIME_WS_URL),
             Self::Openai => Some(DEFAULT_OPENAI_REALTIME_WS_URL),
             Self::Gemini => Some(DEFAULT_GEMINI_LIVE_WS_URL),
-            Self::Openrouter | Self::Anthropic | Self::Deepseek | Self::Local => None,
+            Self::Openrouter
+            | Self::Anthropic
+            | Self::Deepseek
+            | Self::Local
+            | Self::OpenAiCompatible => None,
         }
     }
 
+    /// Empty when the user must choose, so requests never go to a guessed service.
     pub fn default_cua_model(self) -> &'static str {
         match self {
+            Self::OpenAiCompatible => "",
             Self::Dashscope => "deepseek-v4.1-flash-1214",
             Self::Openai => "gpt-4o",
             Self::Gemini => "gemini-2.5-flash",
@@ -169,8 +186,10 @@ impl ProviderId {
         }
     }
 
+    /// Empty when the user must choose, so requests never go to a guessed service.
     pub fn default_cua_http_url(self) -> &'static str {
         match self {
+            Self::OpenAiCompatible => "",
             Self::Dashscope => DEFAULT_DASHSCOPE_HTTP_URL,
             Self::Openai => DEFAULT_OPENAI_HTTP_URL,
             Self::Gemini => DEFAULT_GEMINI_HTTP_URL,
