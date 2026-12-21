@@ -1125,7 +1125,7 @@ mod tests {
     async fn webrtc_e2e_cut_off_replies_drop_unfinished_line_and_are_retried() {
         use sky_bridge_protocol::{CommandPayload, CommandUpdate};
         for (complete, partial, expected_presses) in
-            [("press a\n", "press f1", 1), ("", "text unfinished words", 0)]
+            [("press a\n", "press f1", 1), ("", "text unfinished words", 0), ("press a\n", "", 1)]
         {
             let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mock_addr = mock.local_addr().unwrap();
@@ -1208,7 +1208,10 @@ mod tests {
             let notices = |body: &str| body.matches("was cut off").count();
             assert!(notices(&bodies[1]) > 0, "{partial:?}");
             assert!(notices(&bodies[2]) > notices(&bodies[1]), "{partial:?}");
-            assert!(!bodies[1].contains(partial), "{partial:?} stayed in history");
+            assert!(
+                partial.is_empty() || !bodies[1].contains(partial),
+                "{partial:?} stayed in history"
+            );
             assert!(!bodies[1].contains(r#""content":"""#), "{partial:?}");
             let presses = executor
                 .updates

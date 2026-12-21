@@ -725,6 +725,7 @@ impl SessionOrchestrator {
         let mut consecutive_parse_error_turns = 0usize;
         let mut consecutive_interrupted_turns = 0usize;
         let mut subgoal_turn_count = 0usize;
+        let mut last_reply_cut_off = false;
 
         for _step in 0..max_turns {
             if cancel.is_cancelled() {
@@ -789,7 +790,10 @@ impl SessionOrchestrator {
                     // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
                     // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
                     // on the fresh settled post-action frame (verifying once at the end of the task)!
-                    if subgoal_turn_count > 0 && !task.pending_subgoals.is_empty() {
+                    if subgoal_turn_count > 0
+                        && !last_reply_cut_off
+                        && !task.pending_subgoals.is_empty()
+                    {
                         let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
                         info!(
                             stage = "cua_subgoal_dequeued",
@@ -1029,12 +1033,14 @@ impl SessionOrchestrator {
                     return Err(err);
                 }
             };
+            // A step whose reply was cut off still needs its own check before the next step starts.
+            last_reply_cut_off = telemetry.reply_cut_off;
             if telemetry.reply_cut_off
-                && summary.emitted_commands == 0
                 && !summary.model_signaled_finish
                 && og_parse_errors.is_empty()
             {
-                // The limit went on reasoning. An empty turn would count toward completion.
+                // Nothing was discarded, but the reply is still incomplete. Without this, an empty
+                // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
             let mut turn_peer_errors = {
@@ -1239,6 +1245,7 @@ impl SessionOrchestrator {
                             );
                         }
                     }
+                    consecutive_empty_turns = 0;
                     consecutive_parse_error_turns += 1;
                     if consecutive_parse_error_turns >= 3 {
                         let reason = if telemetry.reply_cut_off {
