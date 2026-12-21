@@ -1012,7 +1012,27 @@ mod tests {
     /// A stream cut mid-turn must not leave a key held or partial text typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_truncated_stream_releases_hold_and_cancels_typing() {
-        use sky_bridge_protocol::{CommandPayload, CommandUpdate};
+        use sky_bridge_protocol::sim_client::ActionExecutor;
+        use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
+        /// Reports the hold late, so cleanup starts before the client confirms it.
+        struct SlowHold(Arc<RecordingActionExecutor>);
+        #[async_trait::async_trait]
+        impl ActionExecutor for SlowHold {
+            async fn on_preview_or_delta(&self, update: &CommandUpdate) {
+                self.0.on_preview_or_delta(update).await;
+            }
+            async fn execute_ready(
+                &self,
+                id: &str,
+                ntp: Option<i64>,
+                command: &CommandPayload,
+            ) -> CommandResultItem {
+                if matches!(command, CommandPayload::Hold { .. }) {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                self.0.execute_ready(id, ntp, command).await
+            }
+        }
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock.local_addr().unwrap();
         let app = Router::new().route(
@@ -1061,7 +1081,7 @@ mod tests {
                 base_url: format!("http://{addr}"),
                 ..SimConnectOptions::default()
             },
-            executor.clone(),
+            Arc::new(SlowHold(executor.clone())),
         )
         .await
         .unwrap();

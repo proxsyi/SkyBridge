@@ -66,6 +66,9 @@ pub(crate) struct SessionInner {
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
     pub(crate) last_held_modifiers: Mutex<Vec<String>>,
+    /// Latest `hold` or `drag` command sent without a later `release`. Kept after the client
+    /// confirms it, because `held_modifiers` may not list mouse buttons or ordinary keys.
+    pub(crate) open_press: StdMutex<Option<String>>,
     pub(crate) tasks: Mutex<TaskStateStore>,
     pub(crate) tts_pcm48k_stereo: Arc<StdMutex<VecDeque<i16>>>,
     pub(crate) tts_resampler: StdMutex<Mono24kToStereo48kResampler>,
@@ -219,6 +222,26 @@ impl SessionInner {
         // ALWAYS hit SCTP stream 0 in strictly consecutive 1-indexed order (1, 2, 3, ...).
         let _guard = self.dc_send_lock.lock().await;
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
+        {
+            // Recorded before sending, so an abort during the send still releases the press.
+            let mut press = self.open_press.lock().unwrap();
+            for update in &updates {
+                if let CommandUpdate::Ready {
+                    command_id,
+                    command,
+                    ..
+                } = update
+                {
+                    match command {
+                        CommandPayload::Hold { .. } | CommandPayload::Drag { .. } => {
+                            *press = Some(command_id.clone());
+                        }
+                        CommandPayload::Release {} => *press = None,
+                        _ => {}
+                    }
+                }
+            }
+        }
 
         let rx = if has_terminal && wait_for_results {
             let (tx, rx) = oneshot::channel();
@@ -328,7 +351,8 @@ impl SessionInner {
             let mut held = self.last_held_modifiers.lock().await;
             let non_empty = !held.is_empty();
             held.clear();
-            non_empty
+            let open_press = self.open_press.lock().unwrap().is_some();
+            non_empty || open_press
         };
 
         let mut updates = Vec::new();
@@ -349,7 +373,13 @@ impl SessionInner {
         self.pending_batches.lock().await.clear();
 
         if !updates.is_empty() && self.dc_open.load(Ordering::Acquire) {
-            let _ = self.send_command_updates(updates, false).await;
+            if let Err(err) = self.send_command_updates(updates, false).await {
+                if need_release {
+                    // The release did not go out, so let a later abort try again.
+                    *self.open_press.lock().unwrap() = Some(String::new());
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -875,6 +905,7 @@ pub async fn accept_webrtc_session(
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
         last_held_modifiers: Mutex::new(Vec::new()),
+        open_press: StdMutex::new(None),
         tasks: Mutex::new(task_store),
         tts_pcm48k_stereo: Arc::clone(&tts_queue),
         tts_resampler: StdMutex::new(Mono24kToStereo48kResampler::new()),
@@ -1091,6 +1122,7 @@ async fn handle_datachannel_message(
             held_modifiers,
         } => {
             *inner.last_held_modifiers.lock().await = held_modifiers.clone();
+            forget_skipped_press(&mut inner.open_press.lock().unwrap(), &results);
             let mut effective_batch_seq = batch_seq;
             {
                 let mut pending = inner.pending_batches.lock().await;
@@ -1310,6 +1342,34 @@ fn channel_metadata(ts_us: u64, direction: &'static str, raw_json: &str) -> serd
         "bytes": raw_json.len(),
         "event": {"type": kind},
     })
+}
+
+/// A skipped press never ran, so nothing needs releasing.
+fn forget_skipped_press(open_press: &mut Option<String>, results: &[CommandResultItem]) {
+    if results
+        .iter()
+        .any(|r| r.status == "skipped" && open_press.as_ref() == Some(&r.command_id))
+    {
+        *open_press = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn confirmed_press_stays_open_until_skipped_or_released() {
+    let result = |id: &str, status: &str| CommandResultItem {
+        command_id: id.to_owned(),
+        status: status.to_owned(),
+        timestamp: 0.0,
+        code: None,
+        output: None,
+    };
+    let mut press = Some("drag".to_owned());
+    forget_skipped_press(&mut press, &[result("drag", "succeeded")]);
+    forget_skipped_press(&mut press, &[result("other", "skipped")]);
+    assert_eq!(press.as_deref(), Some("drag"));
+    forget_skipped_press(&mut press, &[result("drag", "skipped")]);
+    assert_eq!(press, None);
 }
 
 fn dump_datachannel_wire(session_id: &str, direction: &'static str, raw_json: &str) {
