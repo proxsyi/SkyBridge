@@ -64,7 +64,7 @@ impl fmt::Display for SecretApiKey {
 #[derive(Parser, Clone)]
 #[command(
     name = "omni-deepseek-cascade",
-    about = "Multi-provider SkyBridge Demo Agent Server built on sky-bridge-server-kit"
+    about = "Multi-provider SkyBridge Agent Server built on sky-bridge-server-kit"
 )]
 pub struct CliArgs {
     /// Bind host address for HTTP/HTTPS WebRTC signaling endpoints.
@@ -251,7 +251,7 @@ impl fmt::Debug for CliArgs {
     }
 }
 
-/// Validated runtime configuration shared across all sessions of the SkyBridge Demo Server.
+/// Validated runtime configuration shared across all sessions of the SkyBridge reference agent.
 #[derive(Clone, Debug)]
 pub struct AgentServerConfig {
     pub host: IpAddr,

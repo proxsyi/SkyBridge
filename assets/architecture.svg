@@ -175,9 +175,9 @@
   <text x="646" y="601" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EEF2FF">CoreAudio (:8766) &amp; Inspector (⌘H)</text>
   <text x="646" y="620" text-anchor="middle" class="mono" font-size="10" fill="#C7D2FE">Physical TTS speaker · Range 206 replay</text>
 
-  <!-- ===== COLUMN 3: Custom / Demo Agent Server ===== -->
+  <!-- ===== COLUMN 3: Custom Agent Server ===== -->
   <rect x="838" y="308" width="314" height="342" rx="12" fill="#101520" stroke="#263042"/>
-  <text x="995" y="333" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#F8FAFC">Custom / Demo Agent Server</text>
+  <text x="995" y="333" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#F8FAFC">Custom Agent Server</text>
   <text x="995" y="350" text-anchor="middle" class="mono" font-size="10.5" fill="#94A3B8">sky-bridge-protocol · sky-bridge-server-kit</text>
 
   <rect x="852" y="362" width="286" height="58" rx="8" fill="#163059" stroke="#2F64B5"/>
@@ -190,7 +190,7 @@
 
   <rect x="852" y="506" width="286" height="58" rx="8" fill="url(#actionGrad)"/>
   <text x="995" y="530" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#081224">▸ Pluggable Computer-Use Agent</text>
-  <text x="995" y="549" text-anchor="middle" class="mono" font-size="10.2" fill="#0F2342">Demo Cascade or Your Own Model · og</text>
+  <text x="995" y="549" text-anchor="middle" class="mono" font-size="10.2" fill="#0F2342">Reference Agent or Your Own Model · og</text>
 
   <rect x="852" y="578" width="286" height="58" rx="8" fill="#192130" stroke="#4F46E5" stroke-opacity="0.65"/>
   <text x="995" y="602" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#EEF2FF">v2 Video-Backed Trace Archive</text>
