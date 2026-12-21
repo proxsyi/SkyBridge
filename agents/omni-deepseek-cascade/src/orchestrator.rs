@@ -169,6 +169,8 @@ struct TrackedTask {
     pending_subgoals: VecDeque<QueuedSubGoal>,
     trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
+    /// A command was sent for the active sub-goal. Kept across pauses and interrupted turns.
+    commands_sent: bool,
     lifecycle: TrackedTaskLifecycle,
     emitted_custom_annotations: bool,
     extracted_note_lines: Vec<String>,
@@ -547,6 +549,7 @@ impl SessionOrchestrator {
                 pending_subgoals: VecDeque::new(),
                 trailing_readout_note: None,
                 last_turn_ntp_ms: None,
+                commands_sent: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 emitted_custom_annotations: false,
                 extracted_note_lines: Vec::new(),
@@ -807,6 +810,7 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
+                        task.commands_sent = false;
                         task.last_turn_ntp_ms = None;
                         subgoal_turn_count = 0;
                         asked_to_confirm_finish = false;
@@ -1045,9 +1049,16 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let mut turn_peer_errors = {
+            let (mut turn_peer_errors, commands_sent) = {
                 let mut st = self.state.lock().await;
-                std::mem::take(&mut st.turn_peer_errors)
+                if st.generation_epoch != epoch {
+                    return Ok(());
+                }
+                let commands_sent = st.current_task.as_mut().is_some_and(|task| {
+                    task.commands_sent |= summary.emitted_commands > 0;
+                    task.commands_sent
+                });
+                (std::mem::take(&mut st.turn_peer_errors), commands_sent)
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -1163,10 +1174,11 @@ impl SessionOrchestrator {
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
-                && subgoal_turn_count == 0
+                && !commands_sent
                 && !asked_to_confirm_finish
             {
                 asked_to_confirm_finish = true;
+                consecutive_empty_turns = 0;
                 if let (Some(tracer), Some(req_body)) =
                     (self.tracer.as_ref(), trace_req_body.clone())
                 {
@@ -1231,6 +1243,13 @@ impl SessionOrchestrator {
                         client_execution_outcome: "subgoal verified (finish)".to_owned(),
                         peer_errors: turn_peer_errors,
                     });
+                }
+                if asked_to_confirm_finish {
+                    // The request for a second look is settled, so it must not reach the next task.
+                    let mut st = self.state.lock().await;
+                    if let Some(history) = st.cua_history.as_mut() {
+                        history.replace_outcome(UNACTED_FINISH_NOTICE, "finish checked again");
+                    }
                 }
                 match self
                     .advance_subgoal_or_wait_utterance(epoch, &cua_frame, user_prompt, data_url, &cancel)
@@ -1335,21 +1354,31 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
-                if subgoal_turn_count == 0 {
-                    let voice_triggered = {
-                        let st = self.state.lock().await;
-                        st.current_task.as_ref().is_some_and(|t| t.voice_triggered)
-                    };
+                if !commands_sent {
+                    let mut st = self.state.lock().await;
+                    if st.generation_epoch != epoch {
+                        return Ok(());
+                    }
                     // Silence before any command is not success. A spoken request may still be
-                    // unfinished, so those keep waiting below.
-                    if !voice_triggered {
+                    // unfinished, so those keep the behaviour below.
+                    if !st.current_task.as_ref().is_some_and(|t| t.voice_triggered) {
                         if consecutive_empty_turns >= 3 {
+                            drop(st);
                             self.fail_task_if_current(
                                 epoch,
                                 "the model did not run any command for this goal",
                             )
                             .await;
                             return Ok(());
+                        }
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.record_completed_turn(
+                                &cua_frame,
+                                user_prompt,
+                                data_url,
+                                raw_content,
+                                EMPTY_REPLY_NOTICE.to_owned(),
+                            );
                         }
                         continue;
                     }
@@ -1622,6 +1651,7 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
+                        task.commands_sent = false;
                         task.last_turn_ntp_ms = None;
                         coalesced
                     };
@@ -2661,6 +2691,9 @@ enum OgLineSanitizeMode {
     /// Wrapper-only line (e.g. ```` ```og ```` or `<tool_call>`): drop until `\n`.
     DropUntilNewline,
 }
+
+/// Shown to the model after a reply with no command, before any command has run.
+const EMPTY_REPLY_NOTICE: &str = "your reply contained no command, so nothing happened. Reply with at least one command";
 
 /// Shown to the model when it reports success before running any command.
 const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has been run for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";

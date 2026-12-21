@@ -579,6 +579,15 @@ impl CuaConversationHistory {
         (current_prompt, current_data_url, messages)
     }
 
+    /// Replace the outcome of turns whose instruction no longer applies.
+    pub fn replace_outcome(&mut self, from: &str, to: &str) {
+        for turn in &mut self.turns {
+            if turn.execution_outcome == from {
+                turn.execution_outcome = to.to_owned();
+            }
+        }
+    }
+
     /// Record a completed turn and evict JPEG payloads outside the `K`-image sliding window.
     pub fn record_completed_turn(
         &mut self,

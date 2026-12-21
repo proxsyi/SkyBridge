@@ -1245,6 +1245,7 @@ mod tests {
                     let mut seen = seen.lock().await;
                     seen.push(String::from_utf8_lossy(&body).into_owned());
                     let content = match seen.len() {
+                        6.. => "",
                         2 => "move300,200\nclick left\n",
                         _ => "finish\n",
                     };
@@ -1309,10 +1310,37 @@ mod tests {
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let bodies = bodies.lock().await;
-        assert_eq!(bodies.len(), 3, "the finish after a click must be accepted");
-        assert!(bodies[1].contains("finish not accepted yet"));
+        {
+            let bodies = bodies.lock().await;
+            assert_eq!(bodies.len(), 3, "the finish after a click must be accepted");
+            assert!(bodies[1].contains("finish not accepted yet"));
+        }
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
+
+        // An already finished goal is accepted on the second look, and then silence fails.
+        for (prompt, requests) in [("Already done", 5), ("Say nothing", 8)] {
+            sim.send_text_prompt(prompt).await.unwrap();
+            for i in 0..100 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let next = vec![(90 + (i % 8)) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+                if bodies.lock().await.len() >= requests {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(bodies.lock().await.len(), requests, "{prompt}");
+        }
+        let bodies = bodies.lock().await;
+        assert!(!bodies[5].contains("finish not accepted yet"), "notice leaked");
+        assert!(bodies[7].contains("contained no command"));
+        let mut events = sim.server_events_rx.lock().await;
+        let mut failed = false;
+        while let Ok(event) = events.try_recv() {
+            failed |= format!("{event:?}").contains("did not run any command");
+        }
+        drop(events);
+        assert!(failed, "silence must fail the task");
         let _ = sim.close().await;
         server_task.abort();
     }
