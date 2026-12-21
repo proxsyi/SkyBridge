@@ -533,11 +533,12 @@ impl SkyBridgeSimClient {
             .await?;
 
         // Wait for `session.created` over DataChannel `id=0`.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !inner.session_created.load(Ordering::Acquire) {
-                inner.session_created_notify.notified().await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            crate::wait_for_handshake(&inner.session_created_notify, || {
+                inner.session_created.load(Ordering::Acquire).then_some(())
+            }),
+        )
         .await
         .map_err(|_| anyhow!("timed out waiting for `session.created` on DataChannel id=0"))?;
 

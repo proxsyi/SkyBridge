@@ -130,15 +130,20 @@ impl SessionInner {
         if self.dc_open.load(Ordering::Acquire) {
             return Ok(());
         }
-        tokio::time::timeout(Duration::from_secs(15), async {
-            while !self.dc_open.load(Ordering::Acquire) {
-                if self.closed.load(Ordering::Acquire) {
-                    bail!("WebRTC session closed before DataChannel id=0 opened");
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            crate::wait_for_handshake(&self.dc_open_notify, || {
+                if self.dc_open.load(Ordering::Acquire) {
+                    Some(Ok(()))
+                } else if self.closed.load(Ordering::Acquire) {
+                    Some(Err(anyhow!(
+                        "WebRTC session closed before DataChannel id=0 opened"
+                    )))
+                } else {
+                    None
                 }
-                self.dc_open_notify.notified().await;
-            }
-            Ok(())
-        })
+            }),
+        )
         .await
         .map_err(|_| anyhow!("timed out waiting for skydive-events DataChannel id=0 to open"))?
     }
