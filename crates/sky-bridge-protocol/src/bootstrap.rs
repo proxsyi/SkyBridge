@@ -86,13 +86,14 @@ async fn handle_healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "ok": true, "protocol": "skydive-v1" })))
 }
 
-async fn handle_robots(method: Method, uri: Uri, headers: HeaderMap) -> impl IntoResponse {
+async fn handle_robots(method: Method, uri: Uri) -> impl IntoResponse {
     info!(%method, path = "/robots.txt", status = 200, "Skydive online connectivity preflight");
-    dump_http_wire(method.as_str(), &uri.to_string(), &headers, b"", 200, b"", None);
+    let verb = if method == Method::HEAD { "HEAD" } else { "GET" };
+    capture_http(verb, &uri, 0, 200, None::<&()>);
     (StatusCode::OK, "")
 }
 
-async fn handle_primary_dot(uri: Uri, headers: HeaderMap) -> impl IntoResponse {
+async fn handle_primary_dot(uri: Uri) -> impl IntoResponse {
     info!(method = "GET", path = "/backend-api/tbo/primary", status = 200, "Skydive primary dot selection");
     let resp = json!({
         "selection": {
@@ -100,12 +101,11 @@ async fn handle_primary_dot(uri: Uri, headers: HeaderMap) -> impl IntoResponse {
             "aeon_id": "dot_local_01"
         }
     });
-    let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
-    dump_http_wire("GET", &uri.to_string(), &headers, b"", 200, &resp_bytes, None);
+    capture_http("GET", &uri, 0, 200, Some(&resp));
     (StatusCode::OK, Json(resp))
 }
 
-async fn handle_wham_usage(uri: Uri, headers: HeaderMap) -> impl IntoResponse {
+async fn handle_wham_usage(uri: Uri) -> impl IntoResponse {
     info!(method = "GET", path = "/backend-api/wham/usage", status = 200, "Skydive account usage check");
     let resp = json!({
         "plan_type": "pro",
@@ -114,90 +114,80 @@ async fn handle_wham_usage(uri: Uri, headers: HeaderMap) -> impl IntoResponse {
             "limit_reached": false
         }
     });
-    let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
-    dump_http_wire("GET", &uri.to_string(), &headers, b"", 200, &resp_bytes, None);
+    capture_http("GET", &uri, 0, 200, Some(&resp));
     (StatusCode::OK, Json(resp))
 }
 
-async fn handle_ces_telemetry(uri: Uri, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
+async fn handle_ces_telemetry(uri: Uri, body: Bytes) -> impl IntoResponse {
     info!(method = "POST", path = "/ces/v1/rgstr", body_bytes = body.len(), status = 200, "Skydive telemetry batch acked");
-    dump_http_wire("POST", &uri.to_string(), &headers, &body, 200, b"{}", None);
+    capture_http("POST", &uri, body.len(), 200, Some(&json!({})));
     (StatusCode::OK, Json(json!({})))
 }
 
-fn dump_http_wire(
-    method: &str,
-    uri: &str,
-    headers: &HeaderMap,
-    req_body: &[u8],
+// Keep raw headers, session IDs and bodies out of the capture writer entirely.
+fn capture_http(
+    method: &'static str,
+    uri: &Uri,
+    request_bytes: usize,
     status: u16,
-    resp_body: &[u8],
-    session_id: Option<&str>,
+    response: Option<&impl serde::Serialize>,
 ) {
-    let Ok(dir) = std::env::var("SKY_BRIDGE_WIRE_CAPTURE_DIR") else {
+    let Ok(dir) = std::env::var("SKY_BRIDGE_HTTP_METADATA_DIR") else {
         return;
     };
-    let dir = dir.trim();
-    if dir.is_empty() {
+    if dir.trim().is_empty() {
         return;
     }
-    let _ = std::fs::create_dir_all(dir);
+    let response_bytes = match response.map(serde_json::to_vec).transpose() {
+        Ok(Some(bytes)) => bytes.len(),
+        Ok(None) => 0,
+        Err(_) => return,
+    };
+    let dir = std::path::Path::new(&dir);
+    if write_http_metadata(dir, method, uri, request_bytes, status, response_bytes).is_err() {
+        warn!("Could not record HTTP metadata");
+    }
+}
+
+fn write_http_metadata(
+    dir: &std::path::Path,
+    method: &'static str,
+    uri: &Uri,
+    request_bytes: usize,
+    status: u16,
+    response_bytes: usize,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = match uri.path() {
+        "/realtime/sd" | "/v1/connect" | "/robots.txt" | "/backend-api/tbo/primary"
+        | "/backend-api/wham/usage" | "/ces/v1/rgstr" => uri.path(),
+        _ => "unknown",
+    };
     let ts_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let mut hdr_map = serde_json::Map::new();
-    for (k, v) in headers {
-        let name = k.as_str();
-        let val = if name.eq_ignore_ascii_case("authorization")
-            || name.eq_ignore_ascii_case("x-openai-authorization")
-        {
-            "<REDACTED>".to_string()
-        } else {
-            v.to_str().unwrap_or("<non-utf8>").to_string()
-        };
-        hdr_map.insert(name.to_string(), serde_json::Value::String(val));
-    }
-    let req_json = serde_json::from_slice::<serde_json::Value>(req_body)
-        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(req_body).into_owned()));
-    let resp_json = serde_json::from_slice::<serde_json::Value>(resp_body)
-        .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(resp_body).into_owned()));
-    let entry = json!({
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let mut line = serde_json::to_vec(&json!({
         "ts_unix_ms": ts_ms,
         "method": method,
-        "uri": uri,
-        "session_id": session_id,
-        "request_headers": hdr_map,
-        "request_bytes": req_body.len(),
-        "request_body": req_json,
+        "path": path,
+        "request_bytes": request_bytes,
         "response_status": status,
-        "response_bytes": resp_body.len(),
-        "response_body": resp_json,
-    });
-    if let Ok(line) = serde_json::to_string(&entry) {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::path::Path::new(dir).join("http_requests.jsonl"))
-        {
-            let _ = writeln!(f, "{line}");
-        }
+        "response_bytes": response_bytes,
+    }))?;
+    line.push(b'\n');
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    if let Some(sid) = session_id {
-        if let Ok(pretty_req) = serde_json::to_vec_pretty(&req_json) {
-            let _ = std::fs::write(
-                std::path::Path::new(dir).join(format!("offer_{sid}.json")),
-                pretty_req,
-            );
-        }
-        if let Ok(pretty_resp) = serde_json::to_vec_pretty(&resp_json) {
-            let _ = std::fs::write(
-                std::path::Path::new(dir).join(format!("answer_{sid}.json")),
-                pretty_resp,
-            );
-        }
-    }
+    options
+        .create(true)
+        .append(true)
+        .open(dir.join("http_metadata.jsonl"))?
+        .write_all(&line)
 }
 
 /// Forward any unknown HTTP paths called by `Skydive.app` on `https://chatgpt.com` transparently
@@ -357,7 +347,6 @@ fn summarize_json_keys(body: &[u8]) -> String {
 async fn handle_webrtc_signaling(
     State(state): State<GatewayState>,
     uri: Uri,
-    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
@@ -497,7 +486,7 @@ async fn handle_webrtc_signaling(
             );
             let answer = BootstrapAnswerEnvelope {
                 session: BootstrapAnswerSessionWire {
-                    id: session_id.clone(),
+                    id: session_id,
                     ..Default::default()
                 },
                 transport: BootstrapAnswerTransportWire {
@@ -505,17 +494,7 @@ async fn handle_webrtc_signaling(
                     sdp: answer_sdp,
                 },
             };
-            if let Ok(resp_bytes) = serde_json::to_vec(&answer) {
-                dump_http_wire(
-                    "POST",
-                    &uri.to_string(),
-                    &headers,
-                    &body,
-                    201,
-                    &resp_bytes,
-                    Some(&session_id),
-                );
-            }
+            capture_http("POST", &uri, body.len(), 201, Some(&answer));
             // CRITICAL: MUST return HTTP 201 Created (`StatusCode::CREATED`), never 200 OK!
             (StatusCode::CREATED, Json(answer)).into_response()
         }
@@ -527,5 +506,30 @@ async fn handle_webrtc_signaling(
                 format!("WebRTC negotiation failed: {e}"),
             )
         }
+    }
+}
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_file_contains_only_allowlisted_fields() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let uri: Uri = "/realtime/sd?token=private".parse().unwrap();
+        write_http_metadata(&dir, "POST", &uri, 123, 201, 456).unwrap();
+        let bytes = std::fs::read(dir.join("http_metadata.jsonl")).unwrap();
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(files, 1);
+        let mut row: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(row["ts_unix_ms"].is_u64());
+        row.as_object_mut().unwrap().remove("ts_unix_ms");
+        assert_eq!(
+            row,
+            json!({
+                "method": "POST", "path": "/realtime/sd", "request_bytes": 123,
+                "response_status": 201, "response_bytes": 456
+            })
+        );
     }
 }
