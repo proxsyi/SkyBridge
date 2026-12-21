@@ -55,6 +55,8 @@ impl AnthropicCuaClient {
             .pool_max_idle_per_host(8)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            // A redirect would resend the screenshots to a server the user did not choose.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build rustls reqwest client for Anthropic CUA")?;
         Ok(Self {
@@ -208,7 +210,7 @@ impl AnthropicCuaClient {
                     }
                     Err(transport_err) => {
                         let scrubbed =
-                            redact_secrets(&transport_err.to_string(), self.api_key.expose());
+                            redact_secrets(&transport_err.without_url().to_string(), self.api_key.expose());
                         let err = anyhow::anyhow!("Anthropic CUA HTTP request failed: {scrubbed}");
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
@@ -261,7 +263,7 @@ impl AnthropicCuaClient {
                 break;
             };
             let chunk = chunk_res.map_err(|err| {
-                let scrubbed = redact_secrets(&err.to_string(), self.api_key.expose());
+                let scrubbed = redact_secrets(&err.without_url().to_string(), self.api_key.expose());
                 anyhow::anyhow!("Anthropic CUA SSE stream read error: {scrubbed}")
             })?;
             sse_buffer.extend_from_slice(&chunk);
