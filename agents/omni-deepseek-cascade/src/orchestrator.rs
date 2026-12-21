@@ -726,6 +726,7 @@ impl SessionOrchestrator {
         let mut consecutive_interrupted_turns = 0usize;
         let mut subgoal_turn_count = 0usize;
         let mut last_reply_cut_off = false;
+        let mut asked_to_confirm_finish = false;
 
         for _step in 0..max_turns {
             if cancel.is_cancelled() {
@@ -808,6 +809,7 @@ impl SessionOrchestrator {
                         task.active_subgoal = coalesced.goal.clone();
                         task.last_turn_ntp_ms = None;
                         subgoal_turn_count = 0;
+                        asked_to_confirm_finish = false;
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
                         coalesced_next = Some(coalesced);
@@ -1156,6 +1158,55 @@ impl SessionOrchestrator {
             }
             consecutive_interrupted_turns = 0;
 
+            // Models sometimes answer `finish` before doing anything. Ask once for a second look
+            // before accepting a goal that no command has worked on.
+            if summary.model_signaled_finish
+                && summary.emitted_commands == 0
+                && og_parse_errors.is_empty()
+                && subgoal_turn_count == 0
+                && !asked_to_confirm_finish
+            {
+                asked_to_confirm_finish = true;
+                if let (Some(tracer), Some(req_body)) =
+                    (self.tracer.as_ref(), trace_req_body.clone())
+                {
+                    tracer.record_cua_turn(CuaTurnTraceRecord {
+                        unix_ms: turn_started_unix_ms,
+                        task_id,
+                        turn_index,
+                        subgoal: current_subgoal.clone(),
+                        is_verification,
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
+                        frame: cua_frame.clone(),
+                        current_data_url: data_url.clone(),
+                        request_body: req_body,
+                        status: "completed".to_owned(),
+                        raw_response_content: raw_content.clone(),
+                        telemetry: Some(telemetry.clone()),
+                        client_execution_outcome: UNACTED_FINISH_NOTICE.to_owned(),
+                        peer_errors: turn_peer_errors,
+                    });
+                }
+                let mut st = self.state.lock().await;
+                if st.generation_epoch != epoch {
+                    return Ok(());
+                }
+                if let Some(task) = st.current_task.as_mut() {
+                    // The screen may not change, so do not wait for a newer frame.
+                    task.last_turn_ntp_ms = None;
+                }
+                if let Some(history) = st.cua_history.as_mut() {
+                    history.record_completed_turn(
+                        &cua_frame,
+                        user_prompt,
+                        data_url,
+                        raw_content,
+                        UNACTED_FINISH_NOTICE.to_owned(),
+                    );
+                }
+                continue;
+            }
+
             // Current sub-goal visually verified on post-action (or already-complete) screenshot!
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
@@ -1189,6 +1240,7 @@ impl SessionOrchestrator {
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
                         subgoal_turn_count = 0;
+                        asked_to_confirm_finish = false;
                         continue;
                     }
                     SubGoalTransition::AllDone => {
@@ -1283,6 +1335,25 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
+                if subgoal_turn_count == 0 {
+                    let voice_triggered = {
+                        let st = self.state.lock().await;
+                        st.current_task.as_ref().is_some_and(|t| t.voice_triggered)
+                    };
+                    // Silence before any command is not success. A spoken request may still be
+                    // unfinished, so those keep waiting below.
+                    if !voice_triggered {
+                        if consecutive_empty_turns >= 3 {
+                            self.fail_task_if_current(
+                                epoch,
+                                "the model did not run any command for this goal",
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
                 if consecutive_empty_turns >= 2 {
                     match self
                         .advance_subgoal_or_wait_utterance(
@@ -1298,6 +1369,7 @@ impl SessionOrchestrator {
                             consecutive_empty_turns = 0;
                             consecutive_parse_error_turns = 0;
                             subgoal_turn_count = 0;
+                            asked_to_confirm_finish = false;
                             continue;
                         }
                         SubGoalTransition::AllDone => {
@@ -2589,6 +2661,9 @@ enum OgLineSanitizeMode {
     /// Wrapper-only line (e.g. ```` ```og ```` or `<tool_call>`): drop until `\n`.
     DropUntilNewline,
 }
+
+/// Shown to the model when it reports success before running any command.
+const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has been run for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
 
 /// Shown to the model on the turn after a cut-off reply.
 const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
