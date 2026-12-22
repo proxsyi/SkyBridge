@@ -24,6 +24,6 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 `auto` recognizes only some model families. If clicks land in the wrong place, set `pixels` or `norm1000` to match the model.
 
-**Changed:** `--provider openai-compatible` used to be another name for `local`, which defaults to Ollama. It is now a separate provider and needs an endpoint and a model. `local`, `ollama`, `lmstudio`, `vllm` and `custom` are unchanged. The menu bar app still treats `openai-compatible` as `local`; this page covers the command-line server only. `--cua-model` now sets `SKY_BRIDGE_CUA_MODEL` for every provider and wins over it.
+**Changed:** `--provider openai-compatible` used to be another name for `local`, which defaults to Ollama. It is now a separate provider and needs an endpoint and a model. `local`, `ollama`, `lmstudio`, `vllm` and `custom` are unchanged. `--cua-model` now sets `SKY_BRIDGE_CUA_MODEL` for every provider and wins over it.
 
 For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.

@@ -706,8 +706,10 @@ async fn test_full_webrtc_e2e_http201_dcid0_opus_h264_livetyping_and_nack_recove
     let mic16k: Vec<i16> = (0..1280)
         .map(|i| ((i as f64 * 0.2).sin() * 9_000.0) as i16)
         .collect();
+    // Register before streaming: `notify_waiters` has no stored permit for a later waiter.
+    let audio_ready_notification = audio_ready.notified();
     client.stream_audio_pcm16k_mono(&mic16k, false).await?;
-    tokio::time::timeout(Duration::from_secs(5), audio_ready.notified()).await?;
+    tokio::time::timeout(Duration::from_secs(5), audio_ready_notification).await?;
 
     // 5. Send `input.text.append` and await `input.accepted` + 3-phase LiveTyping + `memory.update` (`done`)!
     let (ev_id, sub_id) = client

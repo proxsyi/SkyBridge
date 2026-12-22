@@ -66,7 +66,7 @@ The reference agent is a separate program. The app does not include or manage it
 ```bash
 cargo build --release -p omni-deepseek-cascade
 
-# Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local
+# Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local | openai-compatible
 OPENAI_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
   --provider openai --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
 
@@ -79,7 +79,7 @@ Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:876
 
 The agent uses one main vision model and takes typed instructions. To speak instead, turn on [on-device speech](docs/local-speech.md) with `--voice-model local`. **Breaking change:** cloud voice models and spoken replies were removed; [see what to change](docs/local-speech.md).
 
-To keep an agent's history in the app's Trajectory Inspector when it runs on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
+To keep an agent's history in the Trajectory Inspector of an app installed in `/Applications` on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
 
 </details>
 
@@ -137,12 +137,12 @@ Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deep
 | **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, and SQLite vault isolation. |
 | **Protocol Layer** | [`crates/sky-bridge-protocol/`](crates/sky-bridge-protocol/) | Native `HTTP + WebRTC` signaling, H.264/Opus media pipeline, and streaming `og` action compiler. |
 | **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 MP4/M4A trace API. |
-| **Reference Agent** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Standalone multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, and Local Ollama / LM Studio / vLLM). |
+| **Reference Agent** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Standalone multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, Local Ollama / LM Studio / vLLM, and any [OpenAI-compatible server](docs/openai-compatible.md)). |
 
 ## 🛡️ Safety & Cleanup
 
 - **Zero stale routes**: Route Watchdog restores `/etc/hosts` and `pf` automatically on switch-off, quit, or crash.
-- **Private keys stay local**: TLS private keys use `0600` permissions, and API keys are redacted from recorded traces.
+- **Private keys stay local**: TLS private keys use `0600` permissions, and the reference agent removes its provider API key from text traces. Recorded screen video and audio are not redacted.
 - **Clean uninstall**: Click `⋯ → Full Uninstall (Remove Local CA)…` in the menu bar, then trash `SkyBridge.app`.
 
 <a name="license"></a>
