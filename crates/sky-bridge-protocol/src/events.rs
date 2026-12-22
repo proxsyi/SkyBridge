@@ -1540,6 +1540,47 @@ pub enum ServerWireEvent {
     Error { error: ServerErrorBody },
 }
 
+/// Event names that may be written to or shown from channel metadata, for `"client_to_server"` or
+/// `"server_to_client"`. Any other direction returns `None`. Report a name not listed as `unknown`.
+pub fn known_event_names(direction: &str) -> Option<&'static [&'static str]> {
+    match direction {
+        "client_to_server" => Some(&[
+            "input.text.append",
+            "computer.command.results",
+            "computer.input.nack",
+            "computer.inspect.started",
+            "audio_clear",
+            "tool.result.submit",
+            "telemetry.report",
+            "memory.updated",
+            "memory.history.page",
+            "memory.attachment.chunk",
+            "memory.attachment.unavailable",
+            "client.error",
+            "session.close",
+        ]),
+        "server_to_client" => Some(&[
+            "session.created",
+            "input.accepted",
+            "computer.commands",
+            "computer.label.updated",
+            "computer.safety.started",
+            "computer.safety.finished",
+            "computer.inspect.started",
+            "tool.call",
+            "memory.update",
+            "memory.history.request",
+            "memory.attachment.request",
+            "memory.attachment.chunk",
+            "memory.attachment.unavailable",
+            "telemetry.frame",
+            "session.closed",
+            "client.error",
+        ]),
+        _ => None,
+    }
+}
+
 /// Decoded high-level session event delivered to `SkyBridgeSessionHandler::on_event`.
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
