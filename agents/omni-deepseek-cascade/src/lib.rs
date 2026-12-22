@@ -2,6 +2,7 @@ pub mod anthropic_client;
 pub mod config;
 pub mod cua_client;
 pub mod deepseek_client;
+pub mod local_speech;
 pub mod model_trace;
 pub mod omni_client;
 pub mod orchestrator;
@@ -134,6 +135,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -307,6 +309,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -463,6 +466,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -584,6 +588,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -721,6 +726,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -881,6 +887,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
@@ -1055,6 +1062,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Local,
             voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
@@ -1160,6 +1168,7 @@ mod tests {
                 tls_key: None,
                 provider: ProviderId::Local,
                 voice_protocol: VoiceProtocol::None,
+                speech_helper: None,
                 coordinate_space: CoordinateSpace::Auto,
                 dashscope_api_key: SecretApiKey::default(),
                 dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
@@ -1227,6 +1236,131 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
+        use std::os::unix::fs::PermissionsExt;
+        // Stands in for the recognizer: the first speech is an instruction, the second is "Stop."
+        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &helper,
+            r#"#!/usr/bin/perl
+$| = 1;
+my @say = ("Click the center", "Stop.");
+while (read(STDIN, my $head, 9) == 9) {
+    my ($tag, $id, $len) = unpack("a V V", $head);
+    read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
+}
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                async move {
+                    let items = vec![
+                        (30, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\nclick left\\n\"}}]}\n\n"),
+                        (0, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+                    ];
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::LocalSpeech,
+            speech_helper: Some(helper.clone()),
+            coordinate_space: CoordinateSpace::Pixels,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{addr}/v1/chat/completions"),
+            dashscope_realtime_ws_url: String::new(),
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "test".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: 500,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{server_addr}"),
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let camera = sim.clone();
+        let video = tokio::spawn(async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+        // 0.5 s of sound, then enough silence to end the speech.
+        let speech: Vec<i16> = (0..24_000)
+            .map(|i| {
+                let level = if i < 8_000 { 8_000.0 } else { 0.0 };
+                ((i as f32 * 0.3).sin() * level) as i16
+            })
+            .collect();
+
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        for _ in 0..200 {
+            if executor.clicks.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(executor.clicks.lock().unwrap().len() >= 2);
+        assert!(bodies.lock().unwrap()[0].contains("Click the center"));
+
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let requests = bodies.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(bodies.lock().unwrap().len(), requests, "stop ends the task");
+        assert!(!bodies.lock().unwrap().iter().any(|b| b.contains("Stop.")));
+
+        video.abort();
+        let _ = sim.close().await;
+        server_task.abort();
+        let _ = std::fs::remove_file(helper);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
         // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)
@@ -1270,6 +1404,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Anthropic,
             voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("sk-ant-test-key"),
             dashscope_http_url: format!("http://{ant_addr}/v1/messages"),
@@ -1373,6 +1508,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Local,
             voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{local_addr}/v1/chat/completions"),

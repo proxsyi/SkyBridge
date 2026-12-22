@@ -248,7 +248,7 @@ pub(crate) async fn run_openai_realtime_actor(
                     match cmd {
                         ActorCommand::Shutdown => break,
                         ActorCommand::EnsureConnected => {}
-                        ActorCommand::PushAudio16k(samples) => {
+                        ActorCommand::PushAudio16k(samples, _) => {
                             pending_audio.extend_from_slice(&samples);
                             if pending_audio.len() >= 320 {
                                 let pcm24k = resample_pcm16k_to_24k_mono(&pending_audio);
@@ -360,10 +360,10 @@ pub(crate) async fn run_openai_realtime_actor(
             match cmd {
                 ActorCommand::Shutdown => break,
                 ActorCommand::EnsureConnected
-                | ActorCommand::PushAudio16k(_)
+                | ActorCommand::PushAudio16k(..)
                 | ActorCommand::AnnounceSystemUpdate(_) => {
                     let (initial_audio, initial_announce) = match cmd {
-                        ActorCommand::PushAudio16k(s) => (Some(s), None),
+                        ActorCommand::PushAudio16k(s, _) => (Some(s), None),
                         ActorCommand::AnnounceSystemUpdate(t) => (None, Some(t)),
                         _ => (None, None),
                     };
@@ -581,7 +581,7 @@ pub(crate) async fn run_gemini_live_actor(
                     match cmd {
                         ActorCommand::Shutdown => break,
                         ActorCommand::EnsureConnected => {}
-                        ActorCommand::PushAudio16k(samples) => {
+                        ActorCommand::PushAudio16k(samples, _) => {
                             let b64 = base64::engine::general_purpose::STANDARD
                                 .encode(pcm_i16_to_le_bytes(&samples));
                             let msg = json!({
@@ -682,7 +682,7 @@ pub(crate) async fn run_gemini_live_actor(
             match cmd {
                 ActorCommand::Shutdown => break,
                 ActorCommand::EnsureConnected
-                | ActorCommand::PushAudio16k(_)
+                | ActorCommand::PushAudio16k(..)
                 | ActorCommand::AnnounceSystemUpdate(_) => {
                     let initial_announce = match cmd {
                         ActorCommand::AnnounceSystemUpdate(t) => Some(t),
