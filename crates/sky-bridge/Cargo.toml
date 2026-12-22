@@ -14,6 +14,8 @@ name = "sky-bridge"
 path = "src/main.rs"
 
 [dependencies]
+sky_bridge_agent_server = { package = "omni-deepseek-cascade", path = "../../agents/omni-deepseek-cascade" }
+tower = { version = "0.5", features = ["util"] }
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
