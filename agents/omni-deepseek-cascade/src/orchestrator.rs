@@ -96,7 +96,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
 enum PreemptReason {
     AudioClear,
     InputNack,
-    CommandInterrupted,
+    CommandInterrupted(u64),
     NewTypedPrompt,
     SpokenInstruction,
     SessionClosed,
@@ -107,7 +107,7 @@ impl PreemptReason {
         match self {
             Self::AudioClear => "audio_clear",
             Self::InputNack => "computer.input.nack",
-            Self::CommandInterrupted => "command_interrupted",
+            Self::CommandInterrupted(_) => "command_interrupted",
             Self::NewTypedPrompt => "new_text_prompt",
             Self::SpokenInstruction => "spoken_instruction",
             Self::SessionClosed => "session_closed",
@@ -302,6 +302,13 @@ impl SessionOrchestrator {
         let started = Instant::now();
         let (was_running, should_fence, task_id, stopped, ended) = {
             let mut st = self.state.lock().await;
+            if matches!(reason, PreemptReason::CommandInterrupted(epoch) if epoch != st.generation_epoch)
+            {
+                return Preempted {
+                    was_running: false,
+                    task_id: None,
+                };
+            }
             let had_active_run = if let Some(active) = st.active_run.take() {
                 active.cancel.cancel();
                 true
@@ -366,7 +373,8 @@ impl SessionOrchestrator {
                 "advanced +51 ms post-interruption frame freshness fence"
             );
         }
-        if was_running || matches!(reason, PreemptReason::CommandInterrupted) {
+        // Interrupted turns already ran their own scoped cleanup.
+        if was_running && !matches!(reason, PreemptReason::CommandInterrupted(_)) {
             if let Err(err) = self.handle.abort_in_flight().await {
                 debug!(%err, "abort_in_flight during preemption returned benign error");
             }
@@ -712,6 +720,10 @@ impl SessionOrchestrator {
             let mut streamer = self
                 .handle
                 .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let cleanup = streamer.abort_on_failure();
             turn_log.commands = Some(streamer.command_times());
             turn_log.requested = Some(Instant::now());
             let mut delta_sink = LiveOgStreamerSink::new(
@@ -796,7 +808,7 @@ impl SessionOrchestrator {
                         continue;
                     }
                     turn_log.outcome = "failed";
-                    self.clean_up_failed_turn().await;
+                    self.clean_up_failed_turn(cleanup).await;
                     return Err(("model_turn_failed", err));
                 }
             };
@@ -835,7 +847,7 @@ impl SessionOrchestrator {
                         elapsed_ms = telemetry.total_ms,
                         "CUA stream preempted cleanly"
                     );
-                    let _ = self.handle.abort_in_flight().await;
+                    let _ = cleanup.await;
                     return Ok(());
                 }
                 CuaStreamOutcome::Completed {
@@ -854,7 +866,7 @@ impl SessionOrchestrator {
             };
 
             if cancel.is_cancelled() {
-                let _ = self.handle.abort_in_flight().await;
+                let _ = cleanup.await;
                 return Ok(());
             }
 
@@ -870,7 +882,7 @@ impl SessionOrchestrator {
             }
             if let Err(err) = flushed {
                 turn_log.outcome = "failed";
-                self.clean_up_failed_turn().await;
+                self.clean_up_failed_turn(cleanup).await;
                 return Err(("command_send_failed", err));
             }
             let mut og_parse_errors = delta_sink.take_parse_errors();
@@ -878,7 +890,7 @@ impl SessionOrchestrator {
                 Ok(summary) => summary,
                 Err(err) => {
                     turn_log.outcome = "failed";
-                    self.clean_up_failed_turn().await;
+                    self.clean_up_failed_turn(cleanup).await;
                     return Err(("command_send_failed", err));
                 }
             };
@@ -948,14 +960,18 @@ impl SessionOrchestrator {
                 }
                 consecutive_interrupted_turns += 1;
                 let _ = self.handle.mark_nack_fence();
-                let _ = self.handle.abort_in_flight().await;
+                let _ = cleanup.await;
                 if consecutive_interrupted_turns >= 2 {
-                    self.preempt_immediately(
-                        PreemptReason::CommandInterrupted,
-                        true,
-                        Some(TrackedTaskLifecycle::Paused),
-                    )
-                    .await;
+                    let stopped = self
+                        .preempt_immediately(
+                            PreemptReason::CommandInterrupted(epoch),
+                            true,
+                            Some(TrackedTaskLifecycle::Paused),
+                        )
+                        .await;
+                    if !stopped.was_running {
+                        return Ok(());
+                    }
                     let _ = self
                         .handle
                         .update_cursor_label(HUD_STATUS_LABEL_ID, None)
@@ -1165,7 +1181,7 @@ impl SessionOrchestrator {
                 if !commands_ran {
                     if consecutive_empty_turns >= 3 {
                         // A command without a result may still hold a key or button.
-                        self.clean_up_failed_turn().await;
+                        self.clean_up_failed_turn(cleanup).await;
                         self.fail_task_if_current(epoch, "no_command_ran", NOTHING_RAN_REASON)
                             .await;
                         return Ok(());
@@ -1369,11 +1385,13 @@ impl SessionOrchestrator {
 
     /// Commands already sent stay live on the client after a turn fails, so cancel unfinished
     /// typing and release any held key or button.
-    async fn clean_up_failed_turn(&self) {
+    async fn clean_up_failed_turn(
+        &self,
+        cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) {
         // Spawned because cancelling a send midway would skip a batch number and lose the
         // release. The limit applies only to waiting for the cleanup.
-        let handle = self.handle.clone();
-        let cleanup = tokio::spawn(async move { handle.abort_in_flight().await });
+        let cleanup = tokio::spawn(cleanup);
         // A stalled peer must not keep the failed task marked as running.
         match tokio::time::timeout(Duration::from_secs(2), cleanup).await {
             Ok(Ok(Ok(()))) => {}
