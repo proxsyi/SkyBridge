@@ -10,6 +10,7 @@ async fn main() -> Result<()> {
     let cli = CliArgs::parse();
     init_tracing(cli.json_logs);
 
+    let resource_log_seconds = cli.resource_log_seconds;
     let config = AgentServerConfig::from_cli(cli)?;
     info!(
         bind_addr = %config.bind_addr(),
@@ -27,7 +28,7 @@ async fn main() -> Result<()> {
         "starting SkyBridge multi-provider agent server"
     );
 
-    run_server(config).await
+    run_server(config, resource_log_seconds).await
 }
 
 fn init_tracing(json_logs: bool) {

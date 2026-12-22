@@ -912,6 +912,7 @@ fn load_live_config() -> Result<AgentServerConfig> {
         trace_dir: PathBuf::from("logs/model_traces"),
         no_model_trace: true,
         trace_max_sessions: 30,
+        resource_log_seconds: None,
     };
     AgentServerConfig::from_cli(cli)
 }

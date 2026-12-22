@@ -8,11 +8,13 @@
 
 pub mod capabilities;
 pub mod frame_sampler;
+pub mod resources;
 pub mod session_ctx;
 pub mod trace;
 
 pub use capabilities::{expand_tilde_path, parse_offer_notes_config, HostCapabilities};
 pub use frame_sampler::{AdaptiveFrameSampler, SampledTurnFrame};
+pub use resources::{ResourceSample, ResourceSampler};
 pub use session_ctx::{
     format_execution_outcome, ActiveTurnExecution, AgentInputEvent, AgentKitBackend,
     AgentSessionContext, SkyBridgeAgent, TurnReceipt,

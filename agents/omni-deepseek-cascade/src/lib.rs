@@ -6,17 +6,20 @@ pub mod local_speech;
 pub mod model_trace;
 pub mod orchestrator;
 pub mod providers;
+mod resource_log;
 
 use crate::config::AgentServerConfig;
 use crate::orchestrator::CascadeOrchestratorBackend;
+use crate::resource_log::{log_resource_usage, SessionTracker};
 use anyhow::Result;
 use axum::Router;
 use sky_bridge_protocol::{axum_router, serve_router, GatewayConfig};
 use sky_bridge_server_kit::build_trace_api_router;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 /// Convert `AgentServerConfig` into `sky_bridge_protocol::GatewayConfig`.
 pub fn build_gateway_config(config: &AgentServerConfig) -> GatewayConfig {
@@ -35,22 +38,46 @@ pub fn build_gateway_config(config: &AgentServerConfig) -> GatewayConfig {
 pub fn build_agent_router(
     config: AgentServerConfig,
 ) -> Result<(Router, Arc<CascadeOrchestratorBackend>)> {
+    let (router, backend, _) = build_router(config, false)?;
+    Ok((router, backend))
+}
+
+type RouterParts = (
+    Router,
+    Arc<CascadeOrchestratorBackend>,
+    Option<Arc<SessionTracker>>,
+);
+
+fn build_router(config: AgentServerConfig, track_sessions: bool) -> Result<RouterParts> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let gw_cfg = build_gateway_config(&config);
     let trace_dir = config.trace_dir.clone();
     let backend = Arc::new(CascadeOrchestratorBackend::new(config)?);
-    let mut router = axum_router(backend.clone(), gw_cfg);
+    let tracker = track_sessions.then(|| Arc::new(SessionTracker::new(backend.clone())));
+    let mut router = match &tracker {
+        Some(tracker) => axum_router(tracker.clone(), gw_cfg),
+        None => axum_router(backend.clone(), gw_cfg),
+    };
     if let Some(dir) = trace_dir {
         router = router.merge(build_trace_api_router(dir));
     }
-    Ok((router, backend))
+    Ok((router, backend, tracker))
 }
 
 /// Run the pure Agent Server HTTP/HTTPS + WebRTC signaling endpoint (and standard trajectory API) until shutdown.
-pub async fn run_server(config: AgentServerConfig) -> Result<()> {
+/// `resource_log_seconds` turns on the resource usage log.
+pub async fn run_server(
+    config: AgentServerConfig,
+    resource_log_seconds: Option<u64>,
+) -> Result<()> {
     let gw_cfg = build_gateway_config(&config);
-    let (router, _backend) = build_agent_router(config)?;
+    let (router, _backend, tracker) = build_router(config, resource_log_seconds.is_some())?;
+    // Dropping the set stops the task when the server stops.
+    let mut background = JoinSet::new();
+    if let (Some(seconds), Some(tracker)) = (resource_log_seconds, tracker) {
+        background.spawn(log_resource_usage(Duration::from_secs(seconds), tracker));
+    }
     serve_router(gw_cfg, router).await
 }
 
