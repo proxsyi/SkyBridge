@@ -1133,7 +1133,7 @@ mod tests {
     async fn webrtc_e2e_cut_off_replies_drop_unfinished_line_and_are_retried() {
         use sky_bridge_protocol::{CommandPayload, CommandUpdate};
         for (complete, partial, expected_presses) in
-            [("press a\n", "press f1", 1), ("", "text unfinished words", 0)]
+            [("press a\n", "press f1", 1), ("", "text unfinished words", 0), ("press a\n", "", 1)]
         {
             let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mock_addr = mock.local_addr().unwrap();
@@ -1217,7 +1217,10 @@ mod tests {
             let notices = |body: &str| body.matches("was cut off").count();
             assert!(notices(&bodies[1]) > 0, "{partial:?}");
             assert!(notices(&bodies[2]) > notices(&bodies[1]), "{partial:?}");
-            assert!(!bodies[1].contains(partial), "{partial:?} stayed in history");
+            assert!(
+                partial.is_empty() || !bodies[1].contains(partial),
+                "{partial:?} stayed in history"
+            );
             assert!(!bodies[1].contains(r#""content":"""#), "{partial:?}");
             let presses = executor
                 .updates
@@ -1234,6 +1237,147 @@ mod tests {
             let _ = sim.close().await;
             server_task.abort();
         }
+    }
+
+    /// `finish` before any command has run gets one second look. A skipped command does not count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_finish_before_any_command_is_checked_again() {
+        use sky_bridge_protocol::sim_client::ActionExecutor;
+        use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
+        /// Skips keys but runs `release`, as the client does when a batch is based on an old screen.
+        struct SkipPress(Arc<RecordingActionExecutor>);
+        #[async_trait::async_trait]
+        impl ActionExecutor for SkipPress {
+            async fn on_preview_or_delta(&self, update: &CommandUpdate) {
+                self.0.on_preview_or_delta(update).await;
+            }
+            async fn execute_ready(
+                &self,
+                id: &str,
+                ntp: Option<i64>,
+                command: &CommandPayload,
+            ) -> CommandResultItem {
+                let mut result = self.0.execute_ready(id, ntp, command).await;
+                if matches!(command, CommandPayload::Press { .. } | CommandPayload::Hold { .. }) {
+                    result.status = "skipped".to_owned();
+                    result.code = Some("stale_context".to_owned());
+                }
+                result
+            }
+        }
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                let seen = seen.clone();
+                async move {
+                    let mut seen = seen.lock().await;
+                    seen.push(String::from_utf8_lossy(&body).into_owned());
+                    let content = match seen.len() {
+                        7.. => "",
+                        1 => "hold command\npress f1\nrelease\n",
+                        3 => "move300,200\nclick left\n",
+                        _ => "finish\n",
+                    };
+                    let event = serde_json::json!({"choices": [{
+                        "delta": {"content": content}, "finish_reason": "stop"
+                    }]});
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::default(),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            dashscope_realtime_ws_url: String::new(),
+            omni_model: String::new(),
+            omni_voice: String::new(),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            bridge_sidecar_url: None,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(SkipPress(executor.clone())),
+        )
+        .await
+        .unwrap();
+        let rgb = vec![64u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        sim.send_text_prompt("Click the button").await.unwrap();
+
+        for i in 0..100 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+            if bodies.lock().await.len() >= 4 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let bodies = bodies.lock().await;
+            assert_eq!(bodies.len(), 4, "the finish after a click must be accepted");
+            assert!(bodies[2].contains("finish not accepted yet"));
+        }
+        assert_eq!(executor.clicks.lock().unwrap().len(), 1);
+
+        // An already finished goal is accepted on the second look, and then silence fails.
+        for (prompt, requests) in [("Already done", 6), ("Say nothing", 9), ("Next goal", 12)] {
+            sim.send_text_prompt(prompt).await.unwrap();
+            for i in 0..100 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let next = vec![(90 + (i % 8)) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+                if bodies.lock().await.len() >= requests {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(bodies.lock().await.len(), requests, "{prompt}");
+        }
+        let bodies = bodies.lock().await;
+        assert!(!bodies[6].contains("finish not accepted yet"), "notice leaked");
+        assert!(bodies[8].contains("contained no command"));
+        assert!(!bodies[9].contains("contained no command"), "notice leaked");
+        let mut events = sim.server_events_rx.lock().await;
+        let mut failed = false;
+        while let Ok(event) = events.try_recv() {
+            failed |= format!("{event:?}").contains("no command ran for this goal");
+        }
+        drop(events);
+        assert!(failed, "silence must fail the task");
+        let _ = sim.close().await;
+        server_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -302,6 +302,15 @@ struct CompletedCuaTurn {
     execution_outcome: String,
 }
 
+/// Shown to the model after a reply with no command, before any command has run.
+pub(crate) const EMPTY_REPLY_NOTICE: &str = "your reply contained no command, so nothing happened. Reply with at least one command";
+
+/// Shown to the model when it reports success before any command has run.
+pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has completed for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
+
+/// Shown to the model on the turn after a cut-off reply.
+pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
+
 /// KV-cache-friendly conversation history for one active GUI task.
 ///
 /// Keeps the system prompt 100% immutable, compacts older turns (`< N + 1 - K`) into
@@ -389,6 +398,7 @@ impl CuaConversationHistory {
         exact_text: Vec<String>,
         authoritative_transcript: Option<String>,
     ) {
+        self.settle_notices();
         self.goal = new_subgoal.into();
         self.completion_criteria = completion_criteria.filter(|s| !s.trim().is_empty());
         self.exact_text = exact_text
@@ -408,6 +418,7 @@ impl CuaConversationHistory {
         authoritative_transcript: Option<String>,
         previous_task_outcome: &str,
     ) {
+        self.settle_notices();
         let prev_goal = self.goal.clone();
         self.goal = new_goal.into();
         self.completion_criteria = completion_criteria.filter(|s| !s.trim().is_empty());
@@ -577,6 +588,24 @@ impl CuaConversationHistory {
         }));
 
         (current_prompt, current_data_url, messages)
+    }
+
+    /// Notices ask for something on the next turn of one goal, so they must not reach another goal.
+    fn settle_notices(&mut self) {
+        for turn in &mut self.turns {
+            for (notice, settled) in [
+                (UNACTED_FINISH_NOTICE, "finish checked again"),
+                (EMPTY_REPLY_NOTICE, "no command was given"),
+                (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
+            ] {
+                // The next turn's saved prompt repeats the notice.
+                for text in [&mut turn.execution_outcome, &mut turn.user_prompt_text] {
+                    if text.contains(notice) {
+                        *text = text.replace(notice, settled);
+                    }
+                }
+            }
+        }
     }
 
     /// Record a completed turn and evict JPEG payloads outside the `K`-image sliding window.

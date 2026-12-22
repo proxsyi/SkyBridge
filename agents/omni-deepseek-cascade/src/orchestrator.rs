@@ -1,7 +1,8 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, REPLY_CUT_OFF_NOTICE,
+    UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
@@ -169,6 +170,8 @@ struct TrackedTask {
     pending_subgoals: VecDeque<QueuedSubGoal>,
     trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
+    /// The client ran an action for the active sub-goal. Kept across pauses and interrupted turns.
+    commands_ran: bool,
     lifecycle: TrackedTaskLifecycle,
     emitted_custom_annotations: bool,
     extracted_note_lines: Vec<String>,
@@ -547,6 +550,7 @@ impl SessionOrchestrator {
                 pending_subgoals: VecDeque::new(),
                 trailing_readout_note: None,
                 last_turn_ntp_ms: None,
+                commands_ran: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 emitted_custom_annotations: false,
                 extracted_note_lines: Vec::new(),
@@ -725,6 +729,8 @@ impl SessionOrchestrator {
         let mut consecutive_parse_error_turns = 0usize;
         let mut consecutive_interrupted_turns = 0usize;
         let mut subgoal_turn_count = 0usize;
+        let mut last_reply_cut_off = false;
+        let mut asked_to_confirm_finish = false;
 
         for _step in 0..max_turns {
             if cancel.is_cancelled() {
@@ -789,7 +795,11 @@ impl SessionOrchestrator {
                     // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
                     // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
                     // on the fresh settled post-action frame (verifying once at the end of the task)!
-                    if subgoal_turn_count > 0 && !task.pending_subgoals.is_empty() {
+                    if subgoal_turn_count > 0
+                        && task.commands_ran
+                        && !last_reply_cut_off
+                        && !task.pending_subgoals.is_empty()
+                    {
                         let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
                         info!(
                             stage = "cua_subgoal_dequeued",
@@ -802,8 +812,10 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
+                        task.commands_ran = false;
                         task.last_turn_ntp_ms = None;
                         subgoal_turn_count = 0;
+                        asked_to_confirm_finish = false;
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
                         coalesced_next = Some(coalesced);
@@ -1029,17 +1041,26 @@ impl SessionOrchestrator {
                     return Err(err);
                 }
             };
+            // A step whose reply was cut off still needs its own check before the next step starts.
+            last_reply_cut_off = telemetry.reply_cut_off;
             if telemetry.reply_cut_off
-                && summary.emitted_commands == 0
                 && !summary.model_signaled_finish
                 && og_parse_errors.is_empty()
             {
-                // The limit went on reasoning. An empty turn would count toward completion.
+                // Nothing was discarded, but the reply is still incomplete. Without this, an empty
+                // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let mut turn_peer_errors = {
+            let (mut turn_peer_errors, commands_ran) = {
                 let mut st = self.state.lock().await;
-                std::mem::take(&mut st.turn_peer_errors)
+                if st.generation_epoch != epoch {
+                    return Ok(());
+                }
+                let commands_ran = st.current_task.as_mut().is_some_and(|task| {
+                    task.commands_ran |= summary.ran_action;
+                    task.commands_ran
+                });
+                (std::mem::take(&mut st.turn_peer_errors), commands_ran)
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -1150,6 +1171,56 @@ impl SessionOrchestrator {
             }
             consecutive_interrupted_turns = 0;
 
+            // Models sometimes answer `finish` before doing anything. Ask once for a second look
+            // before accepting a goal that no command has worked on.
+            if summary.model_signaled_finish
+                && summary.emitted_commands == 0
+                && og_parse_errors.is_empty()
+                && !commands_ran
+                && !asked_to_confirm_finish
+            {
+                asked_to_confirm_finish = true;
+                consecutive_empty_turns = 0;
+                if let (Some(tracer), Some(req_body)) =
+                    (self.tracer.as_ref(), trace_req_body.clone())
+                {
+                    tracer.record_cua_turn(CuaTurnTraceRecord {
+                        unix_ms: turn_started_unix_ms,
+                        task_id,
+                        turn_index,
+                        subgoal: current_subgoal.clone(),
+                        is_verification,
+                        endpoint_url: self.cua.endpoint_url().to_owned(),
+                        frame: cua_frame.clone(),
+                        current_data_url: data_url.clone(),
+                        request_body: req_body,
+                        status: "completed".to_owned(),
+                        raw_response_content: raw_content.clone(),
+                        telemetry: Some(telemetry.clone()),
+                        client_execution_outcome: UNACTED_FINISH_NOTICE.to_owned(),
+                        peer_errors: turn_peer_errors,
+                    });
+                }
+                let mut st = self.state.lock().await;
+                if st.generation_epoch != epoch {
+                    return Ok(());
+                }
+                if let Some(task) = st.current_task.as_mut() {
+                    // The screen may not change, so do not wait for a newer frame.
+                    task.last_turn_ntp_ms = None;
+                }
+                if let Some(history) = st.cua_history.as_mut() {
+                    history.record_completed_turn(
+                        &cua_frame,
+                        user_prompt,
+                        data_url,
+                        raw_content,
+                        UNACTED_FINISH_NOTICE.to_owned(),
+                    );
+                }
+                continue;
+            }
+
             // Current sub-goal visually verified on post-action (or already-complete) screenshot!
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
@@ -1183,6 +1254,7 @@ impl SessionOrchestrator {
                         consecutive_empty_turns = 0;
                         consecutive_parse_error_turns = 0;
                         subgoal_turn_count = 0;
+                        asked_to_confirm_finish = false;
                         continue;
                     }
                     SubGoalTransition::AllDone => {
@@ -1239,6 +1311,7 @@ impl SessionOrchestrator {
                             );
                         }
                     }
+                    consecutive_empty_turns = 0;
                     consecutive_parse_error_turns += 1;
                     if consecutive_parse_error_turns >= 3 {
                         let reason = if telemetry.reply_cut_off {
@@ -1276,6 +1349,35 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
+                // Silence before any command has run is not success.
+                if !commands_ran {
+                    if consecutive_empty_turns >= 3 {
+                        // A command without a result may still hold a key or button.
+                        self.clean_up_failed_turn().await;
+                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                        return Ok(());
+                    }
+                    {
+                        let mut st = self.state.lock().await;
+                        if st.generation_epoch != epoch {
+                            return Ok(());
+                        }
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.record_completed_turn(
+                                &cua_frame,
+                                user_prompt,
+                                data_url,
+                                raw_content,
+                                EMPTY_REPLY_NOTICE.to_owned(),
+                            );
+                        }
+                    }
+                    // Let a spoken request finish before asking again.
+                    if !self.park_if_voice_utterance_still_ongoing(epoch, &cancel).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if consecutive_empty_turns >= 2 {
                     match self
                         .advance_subgoal_or_wait_utterance(
@@ -1291,6 +1393,7 @@ impl SessionOrchestrator {
                             consecutive_empty_turns = 0;
                             consecutive_parse_error_turns = 0;
                             subgoal_turn_count = 0;
+                            asked_to_confirm_finish = false;
                             continue;
                         }
                         SubGoalTransition::AllDone => {
@@ -1543,6 +1646,7 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
+                        task.commands_ran = false;
                         task.last_turn_ntp_ms = None;
                         coalesced
                     };
@@ -2610,8 +2714,7 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
-/// Shown to the model on the turn after a cut-off reply.
-const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
+const NOTHING_RAN_REASON: &str = "no command ran for this goal";
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
