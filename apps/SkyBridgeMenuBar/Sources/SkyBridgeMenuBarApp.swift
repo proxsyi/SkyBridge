@@ -7,6 +7,17 @@ struct BridgePreset: Codable, Identifiable, Equatable {
     var id: String { url }
     let name: String
     let url: String
+    let kind: String?
+
+    /// Short label shown next to the preset's name. Blank for "unknown" so a
+    /// preset saved before auto-detection existed doesn't show a false claim.
+    var kindLabel: String {
+        switch kind {
+        case "native": return "Native"
+        case "openai-compatible": return "OpenAI-Compatible"
+        default: return ""
+        }
+    }
 }
 
 struct BridgeStatusResponse: Codable {
@@ -1193,7 +1204,7 @@ struct BridgePopoverView: View {
         return MenuControlCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(l10n.text("Custom Agent Server", "自定义 Agent Server"))
+                    Text(l10n.text("Custom Connection (Auto-Detected)", "自定义连接（自动检测）"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1249,10 +1260,20 @@ struct BridgePopoverView: View {
                                             .font(.subheadline)
 
                                         VStack(alignment: .leading, spacing: 1) {
-                                            Text(preset.name)
-                                                .font(.caption.weight(isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
+                                            HStack(spacing: 5) {
+                                                Text(preset.name)
+                                                    .font(.caption.weight(isCurrent ? .semibold : .regular))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                if !preset.kindLabel.isEmpty {
+                                                    Text(preset.kindLabel)
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 5)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                                                }
+                                            }
                                             Text(preset.url)
                                                 .font(.caption2.monospaced())
                                                 .foregroundStyle(.secondary)

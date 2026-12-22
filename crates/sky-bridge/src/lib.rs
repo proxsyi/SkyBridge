@@ -1,7 +1,6 @@
 //! # `sky-bridge`
 //!
-//! 100% Agent-Server-Independent macOS Skydive Bridge daemon.
-//! Zero LLM credentials, zero model prompts, zero vendor coupling:
+//! macOS Skydive bridge with native forwarding and an embedded loopback profile adapter.
 //! - Darwin `libproc` per-process Split-TLS (`:8443`) & `SOCKS5` (`:1086`) with `rcgen` local CA
 //! - Passwordless runtime toggling between **Official OpenAI** (clean system routing) and
 //!   **Custom Agent Server** (`http(s)://` WebRTC signaling forwarder) backed by a connection-bound
@@ -10,6 +9,7 @@
 //! - Local control API for the macOS Menu Bar App (`:8766`)
 
 pub mod admin_api;
+mod profile_adapter;
 pub mod profile_vault;
 pub mod route_watchdog;
 pub mod trajectories;
@@ -176,10 +176,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
     }
     persisted.save(&config_path);
 
-    let target = Arc::new(RwLock::new(DynamicUpstreamTarget {
-        mode: persisted.mode,
-        upstream_url: persisted.upstream_url.clone(),
-    }));
+    let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(persisted.mode, persisted.upstream_url.clone())));
 
     let trace_dir_abs = crate::trajectories::resolve_trace_root(&cli.trace_dir);
     let gateway_router = build_bridge_gateway_router(Arc::clone(&target));
