@@ -29,6 +29,9 @@ pub struct OgTurnSummary {
     pub model_signaled_finish: bool,
     pub had_stale_context: bool,
     pub was_interrupted: bool,
+    /// The client ran at least one command that acts on the goal. Skipped, interrupted and
+    /// unreported commands do not count, and neither does one that only waits or cleans up.
+    pub ran_action: bool,
 }
 
 /// Incremental `"og"` SSE chunk -> `computer.commands` (`begin` / `delta` / `ready` / `cancelled`) streamer.
@@ -46,6 +49,8 @@ pub struct OgTurnStreamer {
     active_typing_id: Option<String>,
     active_typing_sent_bytes: usize,
     emitted_commands: usize,
+    /// Sent commands that cannot count as acting on the goal.
+    passive_ids: Vec<String>,
     model_signaled_finish: bool,
     pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
     next_local_idx: u64,
@@ -62,6 +67,7 @@ impl OgTurnStreamer {
             active_typing_id: None,
             active_typing_sent_bytes: 0,
             emitted_commands: 0,
+            passive_ids: Vec::new(),
             model_signaled_finish: false,
             pending_outcomes: Vec::new(),
             next_local_idx: 1,
@@ -205,6 +211,9 @@ impl OgTurnStreamer {
                 let mut updates = Vec::with_capacity(payloads.len());
                 for payload in payloads {
                     let command_id = self.alloc_command_id();
+                    if is_passive(&payload) {
+                        self.passive_ids.push(command_id.clone());
+                    }
                     updates.push(CommandUpdate::Ready {
                         command_id,
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
@@ -294,6 +303,10 @@ impl OgTurnStreamer {
                     if item.status == "interrupted" {
                         summary.was_interrupted = true;
                     }
+                    // The same success words `computer.command.results` handling accepts.
+                    summary.ran_action |=
+                        matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
+                            && !self.passive_ids.contains(&item.command_id);
                     summary.results.push(item);
                 }
             }
@@ -301,6 +314,22 @@ impl OgTurnStreamer {
 
         Ok(summary)
     }
+}
+
+/// Commands that only wait or clean up, or that the client runs even when it skips the rest of a
+/// batch for being based on an old screen.
+fn is_passive(command: &CommandPayload) -> bool {
+    matches!(
+        command,
+        CommandPayload::Release {}
+            | CommandPayload::Inspect {}
+            | CommandPayload::Sleep { .. }
+            | CommandPayload::Wait { .. }
+            | CommandPayload::Stop {}
+            | CommandPayload::Hangup {}
+            | CommandPayload::AnnotationsClear {}
+            | CommandPayload::CanvasList {}
+    )
 }
 
 /// Sanitize arbitrary UTF-8 note text into clean single-line `text1` entries

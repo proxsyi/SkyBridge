@@ -1,7 +1,8 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, UNACTED_FINISH_NOTICE,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, REPLY_CUT_OFF_NOTICE,
+    UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{is_stop_instruction, LocalSpeechClient, SpokenInstructionHandler};
@@ -133,8 +134,8 @@ struct TrackedTask {
     goal: String,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
-    /// A command was sent for this task, including in interrupted turns.
-    commands_sent: bool,
+    /// The client ran an action for this task. Kept across interrupted turns.
+    commands_ran: bool,
     lifecycle: TrackedTaskLifecycle,
     extracted_note_lines: Vec<String>,
 }
@@ -415,7 +416,7 @@ impl SessionOrchestrator {
                 goal: trimmed_goal,
                 origin_event_id,
                 last_turn_ntp_ms: None,
-                commands_sent: false,
+                commands_ran: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 extracted_note_lines: Vec::new(),
             });
@@ -675,16 +676,16 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_sent) = {
+            let (mut turn_peer_errors, commands_ran) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let commands_sent = st.current_task.as_mut().is_some_and(|task| {
-                    task.commands_sent |= summary.emitted_commands > 0;
-                    task.commands_sent
+                let commands_ran = st.current_task.as_mut().is_some_and(|task| {
+                    task.commands_ran |= summary.ran_action;
+                    task.commands_ran
                 });
-                (std::mem::take(&mut st.turn_peer_errors), commands_sent)
+                (std::mem::take(&mut st.turn_peer_errors), commands_ran)
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -800,7 +801,7 @@ impl SessionOrchestrator {
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
-                && !commands_sent
+                && !commands_ran
                 && !asked_to_confirm_finish
             {
                 asked_to_confirm_finish = true;
@@ -955,15 +956,16 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
-                if !commands_sent {
-                    let mut st = self.state.lock().await;
-                    if st.generation_epoch != epoch {
+                // Silence before any command has run is not success.
+                if !commands_ran {
+                    if consecutive_empty_turns >= 3 {
+                        // A command without a result may still hold a key or button.
+                        self.clean_up_failed_turn().await;
+                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
                         return Ok(());
                     }
-                    // Silence before any command is not success.
-                    if consecutive_empty_turns >= 3 {
-                        drop(st);
-                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                    let mut st = self.state.lock().await;
+                    if st.generation_epoch != epoch {
                         return Ok(());
                     }
                     if let Some(history) = st.cua_history.as_mut() {
@@ -1495,10 +1497,7 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
-const NOTHING_RAN_REASON: &str = "the model did not run any command for this goal";
-
-/// Shown to the model on the turn after a cut-off reply.
-const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
+const NOTHING_RAN_REASON: &str = "no command ran for this goal";
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`

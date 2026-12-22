@@ -305,8 +305,11 @@ struct CompletedCuaTurn {
 /// Shown to the model after a reply with no command, before any command has run.
 pub(crate) const EMPTY_REPLY_NOTICE: &str = "your reply contained no command, so nothing happened. Reply with at least one command";
 
-/// Shown to the model when it reports success before running any command.
-pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has been run for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
+/// Shown to the model when it reports success before any command has run.
+pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has completed for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
+
+/// Shown to the model on the turn after a cut-off reply.
+pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
 
 /// KV-cache-friendly conversation history for one active GUI task.
 ///
@@ -511,6 +514,7 @@ impl CuaConversationHistory {
             for (notice, settled) in [
                 (UNACTED_FINISH_NOTICE, "finish checked again"),
                 (EMPTY_REPLY_NOTICE, "no command was given"),
+                (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
             ] {
                 // The next turn's saved prompt repeats the notice.
                 for text in [&mut turn.execution_outcome, &mut turn.user_prompt_text] {
