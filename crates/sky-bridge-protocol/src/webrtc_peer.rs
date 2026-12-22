@@ -314,17 +314,28 @@ impl SessionInner {
                         CommandUpdate::Begin { .. } | CommandUpdate::Cancelled { .. }
                     )
                 }));
-        if early {
+        let mut send = std::pin::pin!(self.until_stopped(self.dc_send_lock.lock()));
+        let first = if early {
             let mut begins = self.in_flight_begins.lock().await;
             if turn_epoch.is_some() && self.abort_epoch() != epoch {
                 return Err(TurnPreempted.into());
             }
+            // Join the send FIFO before publishing Begin to abort. A cooperative
+            // yield could otherwise return Pending without queueing. Poll only
+            // once here: the current sender may itself need the begins lock.
+            let first = futures_util::poll!(tokio::task::unconstrained(send.as_mut()))?;
             Self::track_begins(&mut begins, &updates);
-        }
+            first
+        } else {
+            std::task::Poll::Pending
+        };
 
         // Hold `dc_send_lock` across `batch_seq` allocation AND `dc.send_text` so packets
         // ALWAYS hit SCTP stream 0 in strictly consecutive 1-indexed order (1, 2, 3, ...).
-        let _guard = self.until_stopped(self.dc_send_lock.lock()).await?;
+        let _guard = match first {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => send.await?,
+        };
         if self.closed.load(Ordering::Acquire) && !cleanup {
             bail!("WebRTC session closed before command registration");
         }
@@ -1915,6 +1926,54 @@ mod session_end_tests {
             closed: AtomicBool::new(false),
         });
         inner
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_queues_begin_before_its_cancellation() {
+        use tokio::task::coop;
+
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = handle.new_og_turn_streamer(10);
+        let guard = inner.dc_send_lock.lock().await;
+        let mut typing = Box::pin(turn.push_delta("text abc"));
+        // Leave just one cooperative operation for the begins lock. A normal
+        // send-lock poll would yield before joining the FIFO.
+        loop {
+            let permit = std::future::poll_fn(coop::poll_proceed).await;
+            if !coop::has_budget_remaining() {
+                break; // Dropping the last permit restores it.
+            }
+            permit.made_progress();
+        }
+        assert!(futures_util::poll!(&mut typing).is_pending());
+        tokio::task::yield_now().await;
+        assert!(handle.has_in_flight_begins().await);
+        let mut abort = Box::pin(handle.abort_in_flight());
+        assert!(futures_util::poll!(&mut abort).is_pending());
+        drop(guard);
+        let (sent, cancelled) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(typing, abort)
+        })
+        .await
+        .expect("queued typing and abort must both drain");
+        sent.unwrap();
+        cancelled.unwrap();
+        let mut ops = Vec::new();
+        while let Ok(json) = writes.try_recv() {
+            let packet: serde_json::Value = serde_json::from_str(&json).unwrap();
+            ops.push((
+                packet["batch_seq"].as_u64().unwrap(),
+                packet["updates"][0]["op"].as_str().unwrap().to_owned(),
+            ));
+        }
+        assert_eq!(ops, [(2, "begin".to_owned()), (3, "cancelled".to_owned())]);
+        assert!(!handle.has_in_flight_begins().await);
+        inner.close_connection().await;
     }
 
     #[tokio::test]
