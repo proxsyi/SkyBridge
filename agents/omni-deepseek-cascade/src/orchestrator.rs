@@ -209,8 +209,12 @@ struct WeakSpeechHandler {
 impl SpokenInstructionHandler for WeakSpeechHandler {
     async fn on_spoken_instruction(&self, utterance: u32, text: String) {
         if let Some(orch) = self.target.upgrade() {
-            if let Err(err) = orch.handle_spoken_instruction(utterance, text).await {
-                warn!(%err, "error processing spoken instruction");
+            if orch
+                .handle_spoken_instruction(utterance, text)
+                .await
+                .is_err()
+            {
+                warn!(session_id = %orch.session_id, utterance, "error processing spoken instruction");
             }
         }
     }
@@ -556,7 +560,7 @@ impl SessionOrchestrator {
         tokio::spawn(async move {
             if let Err((code, err)) = orch.run_cua_loop(epoch, cancel).await {
                 let scrubbed = orch.config.redact(&err.to_string());
-                warn!(session_id = %orch.session_id, epoch, error = %scrubbed, "CUA execution loop ended with error");
+                warn!(session_id = %orch.session_id, epoch, reason = code, "CUA execution loop ended with error");
                 orch.fail_task_if_current(epoch, code, &scrubbed).await;
             }
         });
@@ -708,7 +712,6 @@ impl SessionOrchestrator {
                 turn = turn_index,
                 provider = self.config.provider.as_str(),
                 cua_model = self.cua.model(),
-                subgoal = %current_subgoal,
                 enable_thinking = turn_enable_thinking,
                 is_verification,
                 wait_fresh_ms = round2(sampled.wait_fresh_ms),
@@ -790,7 +793,6 @@ impl SessionOrchestrator {
                             turn = turn_index,
                             failed_requests,
                             wait_ms = wait.as_millis() as u64,
-                            error = %self.config.redact(&err.to_string()),
                             "model request failed; trying again with a new screen frame"
                         );
                         tokio::select! {
@@ -858,8 +860,8 @@ impl SessionOrchestrator {
                         session_id = %self.session_id,
                         task_id,
                         turn = turn_index,
-                        raw_content = %raw_content,
-                        "CUA raw og output"
+                        response_bytes = raw_content.len(),
+                        "received CUA response"
                     );
                     (raw_content, telemetry)
                 }
@@ -1375,7 +1377,6 @@ impl SessionOrchestrator {
                     task_id,
                     turn,
                     reason,
-                    goal = %goal,
                     "UI task completed cleanly"
                 );
             }
@@ -1432,7 +1433,7 @@ impl SessionOrchestrator {
             .handle
             .send_error(reason, Some("cua_execution_error"), None)
             .await;
-        warn!(session_id = %self.session_id, task_id, %reason, "UI task halted");
+        warn!(session_id = %self.session_id, task_id, reason = code, "UI task halted");
     }
 
     async fn record_and_emit_turn_telemetry(
@@ -1662,9 +1663,8 @@ impl SessionOrchestrator {
             } => {
                 warn!(
                     session_id = %self.session_id,
-                    %code,
-                    ?command_id,
-                    ?message,
+                    has_command_id = command_id.is_some(),
+                    has_message = message.is_some(),
                     "Skydive client reported protocol rejection notice"
                 );
                 let detail = match (&command_id, &message) {
@@ -2074,8 +2074,7 @@ impl ResilientOgDeltaFilter {
                         Err(err) => {
                             let trimmed = raw_line.trim();
                             warn!(
-                                raw_line = %trimmed,
-                                %err,
+                                line_bytes = trimmed.len(),
                                 "dropping malformed og line in agent server and recording feedback for next turn"
                             );
                             if self.parse_errors.len() < 6 {

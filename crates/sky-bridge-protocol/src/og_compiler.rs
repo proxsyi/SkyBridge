@@ -317,10 +317,9 @@ impl OgTurnStreamer {
             if self.active_typing_id.is_none()
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
             {
-                if let Err(err) = self.flush_complete_line(&trailing).await {
+                if self.flush_complete_line(&trailing).await.is_err() {
                     tracing::warn!(
-                        trailing = %trailing.trim(),
-                        %err,
+                        trailing_bytes = trailing.trim().len(),
                         "ignoring truncated trailing og fragment at stream EOF"
                     );
                 }
