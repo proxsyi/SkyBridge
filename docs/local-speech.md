@@ -1,0 +1,31 @@
+# On-device speech
+
+Speak instructions with any provider. Speech is turned into text on your Mac, then sent to your model the same way as a typed prompt. There is no spoken reply.
+
+Needs macOS 26 or later on the Mac that runs the agent server, and Xcode 26 or later to build the helper.
+
+```sh
+cargo build --release -p omni-deepseek-cascade
+./scripts/build_speech_helper.sh
+./target/release/omni-deepseek-cascade --voice-model local --provider openai-compatible \
+  --cua-base-url http://127.0.0.1:8000/v1 --cua-model your-vision-model
+```
+
+| Setting | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| Turn on | `--voice-model local` | `SKY_BRIDGE_VOICE_MODEL=local` | Depends on the provider |
+| Helper program | `--speech-helper` | `SKY_BRIDGE_SPEECH_HELPER` | `sky-bridge-speech` next to the server program |
+| Language | | `SKY_BRIDGE_SPEECH_LOCALE`, such as `en-US` | Your Mac's language |
+
+Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
+
+**How it behaves**
+
+- An instruction ends after 0.8 seconds of silence, or after 30 seconds of speech.
+- A new instruction replaces the current task, like a new typed prompt. If you pause for longer than 0.8 seconds in the middle of a sentence, the second half replaces the first.
+- The current task keeps running until your new instruction has been recognized. For an immediate stop, use the app's own controls.
+- Saying only "stop", "cancel", "never mind" or a close variant ends the current task. These phrases are English only.
+- Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.
+- If the helper fails three times in a row, speech turns off for that session. Typed prompts keep working.
+
+**Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. The recognized text goes to your model, and appears in logs and model traces like a typed prompt.

@@ -115,9 +115,15 @@ pub struct CliArgs {
     #[arg(long, env = "DASHSCOPE_REALTIME_WS_URL", hide_env_values = true)]
     pub dashscope_realtime_ws_url: Option<String>,
 
-    /// Optional voice/realtime model override (`SKY_BRIDGE_VOICE_MODEL`; `"none"` disables voice).
+    /// Optional voice/realtime model override (`SKY_BRIDGE_VOICE_MODEL`; `"none"` disables voice,
+    /// `"local"` uses on-device speech-to-text with any provider).
     #[arg(long, env = "SKY_BRIDGE_VOICE_MODEL")]
     pub voice_model: Option<String>,
+
+    /// On-device speech-to-text helper, used when the voice model is `local`.
+    /// Defaults to `sky-bridge-speech` next to this program.
+    #[arg(long, env = "SKY_BRIDGE_SPEECH_HELPER")]
+    pub speech_helper: Option<PathBuf>,
 
     /// Omni voice/multimodal model identifier (legacy override).
     #[arg(long, env = "OMNI_MODEL")]
@@ -260,6 +266,7 @@ pub struct AgentServerConfig {
     pub tls_key: Option<PathBuf>,
     pub provider: ProviderId,
     pub voice_protocol: VoiceProtocol,
+    pub speech_helper: Option<PathBuf>,
     pub coordinate_space: CoordinateSpace,
     /// Active provider API key (kept under `dashscope_api_key` name for backward compatibility).
     pub dashscope_api_key: SecretApiKey,
@@ -376,6 +383,9 @@ impl AgentServerConfig {
 
         let (voice_protocol, omni_model) = match raw_voice_model {
             Some(m) if is_voice_disabled_sentinel(&m) => (VoiceProtocol::None, String::new()),
+            Some(m) if m.trim().eq_ignore_ascii_case("local") => {
+                (VoiceProtocol::LocalSpeech, String::new())
+            }
             Some(m) => {
                 let proto = provider.default_voice_protocol();
                 if proto == VoiceProtocol::None {
@@ -390,7 +400,21 @@ impl AgentServerConfig {
             },
         };
 
-        let voice_ws_url = if voice_protocol == VoiceProtocol::None {
+        let speech_helper = if voice_protocol == VoiceProtocol::LocalSpeech {
+            args.speech_helper
+                .or_else(|| {
+                    lookup_env_or_dotenv("SKY_BRIDGE_SPEECH_HELPER", &dotenv_vars)
+                        .map(PathBuf::from)
+                })
+                .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("sky-bridge-speech")))
+        } else {
+            None
+        };
+
+        let voice_ws_url = if matches!(
+            voice_protocol,
+            VoiceProtocol::None | VoiceProtocol::LocalSpeech
+        ) {
             String::new()
         } else {
             non_empty(args.voice_ws_url)
@@ -412,7 +436,7 @@ impl AgentServerConfig {
             VoiceProtocol::DashScopeRealtime => OMNI_VOICE,
             VoiceProtocol::OpenAiRealtime => DEFAULT_OPENAI_VOICE,
             VoiceProtocol::GeminiLive => DEFAULT_GEMINI_VOICE,
-            VoiceProtocol::None => "",
+            VoiceProtocol::LocalSpeech | VoiceProtocol::None => "",
         };
         let omni_voice = non_empty(args.omni_voice)
             .or_else(|| lookup_env_or_dotenv("OMNI_VOICE", &dotenv_vars))
@@ -446,6 +470,7 @@ impl AgentServerConfig {
             tls_key: args.tls_key,
             provider,
             voice_protocol,
+            speech_helper,
             coordinate_space,
             dashscope_api_key: SecretApiKey::new(raw_api_key),
             dashscope_http_url: cua_http_url,
@@ -512,6 +537,15 @@ impl AgentServerConfig {
                 "no endpoint set for provider '{}'; use --cua-base-url or SKY_BRIDGE_CUA_BASE_URL",
                 self.provider.as_str()
             );
+        }
+        if self.voice_protocol == VoiceProtocol::LocalSpeech {
+            let helper = self.speech_helper.as_deref().unwrap_or(Path::new(""));
+            if !helper.is_file() {
+                bail!(
+                    "speech helper not found at '{}'; run scripts/build_speech_helper.sh or set SKY_BRIDGE_SPEECH_HELPER",
+                    helper.display()
+                );
+            }
         }
         if self.voice_protocol == VoiceProtocol::DashScopeRealtime {
             if self.omni_voice.eq_ignore_ascii_case("Cherry") {
@@ -751,6 +785,7 @@ mod tests {
             tls_key: None,
             provider: ProviderId::Dashscope,
             voice_protocol: VoiceProtocol::DashScopeRealtime,
+            speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_dummy_key"),
             dashscope_http_url: DEFAULT_DASHSCOPE_HTTP_URL.to_owned(),

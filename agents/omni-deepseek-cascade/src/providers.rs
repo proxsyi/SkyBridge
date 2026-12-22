@@ -222,6 +222,8 @@ pub enum VoiceProtocol {
     DashScopeRealtime,
     OpenAiRealtime,
     GeminiLive,
+    /// On-device speech-to-text. Spoken instructions go to the main model.
+    LocalSpeech,
     None,
 }
 
@@ -231,6 +233,7 @@ impl VoiceProtocol {
             Self::DashScopeRealtime => "dashscope_realtime",
             Self::OpenAiRealtime => "openai_realtime",
             Self::GeminiLive => "gemini_live",
+            Self::LocalSpeech => "local_speech",
             Self::None => "none",
         }
     }

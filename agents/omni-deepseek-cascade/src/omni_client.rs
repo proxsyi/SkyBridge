@@ -210,6 +210,10 @@ pub enum OmniControlEvent {
         transcript: String,
         item_id: String,
     },
+    /// A finished instruction from on-device speech-to-text, handled like a typed prompt.
+    SpokenInstruction {
+        text: String,
+    },
     /// Fired immediately on `response.output_item.added` (`function_call`) so the orchestrator can
     /// pre-warm/pin the latest screen frame slot before `fc.delta` finishes streaming `"goal"`.
     ToolCallStarted {
@@ -265,6 +269,7 @@ pub struct OmniClientConfig {
     pub image_interval: Duration,
     pub tracer: Option<SessionModelTracer>,
     pub voice_protocol: VoiceProtocol,
+    pub speech_helper: Option<std::path::PathBuf>,
 }
 
 impl OmniClientConfig {
@@ -284,6 +289,7 @@ impl OmniClientConfig {
             image_interval: Duration::from_millis(cfg.omni_image_interval_ms),
             tracer,
             voice_protocol: cfg.voice_protocol,
+            speech_helper: cfg.speech_helper.clone(),
         }
     }
 }
@@ -335,6 +341,17 @@ impl OmniRealtimeClient {
             VoiceProtocol::GeminiLive => {
                 tokio::spawn(crate::voice_realtime::run_gemini_live_actor(
                     config,
+                    bridge,
+                    cmd_rx,
+                    actor_counter,
+                ));
+            }
+            VoiceProtocol::LocalSpeech => {
+                let helper = config
+                    .speech_helper
+                    .context("no speech helper is configured")?;
+                tokio::spawn(crate::local_speech::run_local_speech_actor(
+                    helper,
                     bridge,
                     cmd_rx,
                     actor_counter,
@@ -2772,6 +2789,7 @@ mod tests {
                 image_interval: Duration::from_millis(1000),
                 tracer: None,
                 voice_protocol: VoiceProtocol::DashScopeRealtime,
+                speech_helper: None,
             },
             bridge.clone(),
         )
