@@ -128,6 +128,12 @@ struct ActiveCuaRun {
     cancel: CancellationToken,
 }
 
+/// What `preempt_immediately` found, read in the same step that stopped it.
+struct Preempted {
+    was_running: bool,
+    task_id: Option<u64>,
+}
+
 struct TrackedTask {
     task_id: u64,
     title: String,
@@ -292,9 +298,9 @@ impl SessionOrchestrator {
         reason: PreemptReason,
         force_nack_fence: bool,
         next_lifecycle: Option<TrackedTaskLifecycle>,
-    ) -> bool {
+    ) -> Preempted {
         let started = Instant::now();
-        let (was_running, should_fence, stopped, ended) = {
+        let (was_running, should_fence, task_id, stopped, ended) = {
             let mut st = self.state.lock().await;
             let had_active_run = if let Some(active) = st.active_run.take() {
                 active.cancel.cancel();
@@ -329,6 +335,7 @@ impl SessionOrchestrator {
             (
                 had_active_run,
                 force_nack_fence || had_active_run,
+                st.current_task.as_ref().map(|task| task.task_id),
                 stopped,
                 ended,
             )
@@ -394,7 +401,10 @@ impl SessionOrchestrator {
                 "executed instant preemption"
             );
         }
-        was_running
+        Preempted {
+            was_running,
+            task_id,
+        }
     }
 
     /// Logs how a task ended. Completed tasks are logged by `complete_task_if_current`.
@@ -1225,19 +1235,7 @@ impl SessionOrchestrator {
         if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes)) =
             completed_info
         {
-            if let Err(err) = self
-                .handle
-                .finish_task(task_id, origin_event_id.clone())
-                .await
-            {
-                self.log_task_end(ended, "cua_task_failed", "task_update_failed");
-                return Err(("task_update_failed", err));
-            }
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-
+            // Saved before the app hears the task is done, so the note is complete by then.
             let note_body = if !extracted_notes.is_empty() {
                 format!(
                     "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
@@ -1255,9 +1253,22 @@ impl SessionOrchestrator {
                 Some(task_id),
                 &task_title,
                 &note_body,
-                origin_event_id,
+                origin_event_id.clone(),
             )
             .await;
+
+            if let Err(err) = self
+                .handle
+                .finish_task(task_id, origin_event_id)
+                .await
+            {
+                self.log_task_end(ended, "cua_task_failed", "task_update_failed");
+                return Err(("task_update_failed", err));
+            }
+            let _ = self
+                .handle
+                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                .await;
 
             if let Some((_, turn)) = ended {
                 info!(
@@ -1389,29 +1400,22 @@ impl SessionOrchestrator {
     }
 
     async fn cancel_current_task(&self) {
-        self.preempt_immediately(
-            PreemptReason::SpokenInstruction,
-            false,
-            Some(TrackedTaskLifecycle::Cancelled),
-        )
-        .await;
-        let (task_to_close, ended) = {
-            let mut st = self.state.lock().await;
-            st.current_task
-                .as_mut()
-                .map(|t| {
-                    t.lifecycle = TrackedTaskLifecycle::Cancelled;
-                    (t.task_id, t.claim_end())
-                })
-                .unzip()
-        };
-        // Only set when another task started since the stop above.
-        self.log_task_end(ended.flatten(), "cua_task_cancelled", "spoken_stop");
-        let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+        // A new instruction can start while the old task is being stopped, so from here on only
+        // the task that was stopped may be touched.
+        let stopped = self
+            .preempt_immediately(
+                PreemptReason::SpokenInstruction,
+                false,
+                Some(TrackedTaskLifecycle::Cancelled),
+            )
             .await;
-        if let Some(task_id) = task_to_close {
+        if self.state.lock().await.active_run.is_none() {
+            let _ = self
+                .handle
+                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                .await;
+        }
+        if let Some(task_id) = stopped.task_id {
             let _ = self.handle.finish_task(task_id, None).await;
         }
     }
@@ -1491,14 +1495,14 @@ impl SessionOrchestrator {
                 // (`LiveTyping`) command is currently streaming on the wire; otherwise advance the
                 // `+51 ms` `ClientPictureFence` and let the active turn sample/retry on fresh frames!
                 if self.handle.has_in_flight_begins().await {
-                    let was_running = self
+                    let stopped = self
                         .preempt_immediately(
                             PreemptReason::InputNack,
                             true,
                             Some(TrackedTaskLifecycle::Paused),
                         )
                         .await;
-                    if was_running {
+                    if stopped.was_running {
                         let _ = self
                             .handle
                             .update_cursor_label(HUD_STATUS_LABEL_ID, None)
