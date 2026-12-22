@@ -7,7 +7,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RetryableRequestError,
+    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
+    RetryableRequestError,
 };
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -198,7 +199,7 @@ impl AnthropicCuaClient {
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
                 return Err(RetryableRequestError(error).into());
             }
-            anyhow::bail!(error);
+            return Err(RefusedRequestError(error).into());
         }
 
         let mut byte_stream = response.bytes_stream();
@@ -386,6 +387,7 @@ where
                     .and_then(Value::as_u64)
                 {
                     telemetry.cached_tokens = ct as u32;
+                    telemetry.cached_tokens_reported = true;
                 }
             }
         }

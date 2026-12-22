@@ -1963,7 +1963,7 @@ fn is_live_typing_candidate(line: &str) -> bool {
 /// - Rescales `0..1000` normalized coordinates to `frame_width x frame_height` when `Norm1000` is active.
 /// - Validates each completed non-typing `og` line on `\n` via `sky_bridge_protocol::compile_og_line`.
 /// - Auto-emits `release\n` on turn end if a model left a modifier (`hold ...`) open.
-struct ResilientOgDeltaFilter {
+pub(crate) struct ResilientOgDeltaFilter {
     sanitizer: AgentOgDeltaSanitizer,
     coord_space: ResolvedCoordSpace,
     frame_width: u32,
@@ -1975,7 +1975,11 @@ struct ResilientOgDeltaFilter {
 }
 
 impl ResilientOgDeltaFilter {
-    fn new(coord_space: ResolvedCoordSpace, frame_width: u32, frame_height: u32) -> Self {
+    pub(crate) fn new(
+        coord_space: ResolvedCoordSpace,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Self {
         Self {
             sanitizer: AgentOgDeltaSanitizer::new(),
             coord_space,
@@ -1988,7 +1992,7 @@ impl ResilientOgDeltaFilter {
         }
     }
 
-    fn push(&mut self, delta: &str) -> String {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
         let cleaned = self.sanitizer.push(delta);
         if cleaned.is_empty() {
             return String::new();
@@ -1998,7 +2002,7 @@ impl ResilientOgDeltaFilter {
         out
     }
 
-    fn finish(&mut self) -> String {
+    pub(crate) fn finish(&mut self) -> String {
         let tail = self.sanitizer.finish();
         let mut out = String::with_capacity(tail.len() + 10);
         if !tail.is_empty() {
@@ -2015,7 +2019,7 @@ impl ResilientOgDeltaFilter {
     }
 
     /// Forget the unfinished last line and tell the model about it on the next turn.
-    fn discard_partial_line(&mut self) {
+    pub(crate) fn discard_partial_line(&mut self) {
         let pending = self.sanitizer.finish();
         if self.live_typing_active
             || !self.current_line.trim().is_empty()
@@ -2027,7 +2031,7 @@ impl ResilientOgDeltaFilter {
         self.live_typing_active = false;
     }
 
-    fn take_parse_errors(&mut self) -> Vec<String> {
+    pub(crate) fn take_parse_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.parse_errors)
     }
 

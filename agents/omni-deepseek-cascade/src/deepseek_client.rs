@@ -6,7 +6,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RetryableRequestError,
+    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
+    RetryableRequestError,
 };
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -66,7 +67,7 @@ pub struct DeepSeekCuaClient {
     api_key: SecretApiKey,
     model: String,
     vendor: OpenAiCompatVendor,
-    /// Set once OpenRouter says the model cannot run without reasoning.
+    /// Set while OpenRouter says the model cannot run without reasoning.
     reasoning_required: Arc<AtomicBool>,
 }
 
@@ -287,6 +288,11 @@ impl DeepSeekCuaClient {
                 ))
             })?;
             let status = resp.status();
+            if openrouter_reasoning_fallback_used && !enable_thinking {
+                // Remember it only while the server accepts it, in case the 400 meant something else.
+                self.reasoning_required
+                    .store(status.as_u16() != 400, Ordering::Relaxed);
+            }
             if status.is_success() {
                 break resp;
             }
@@ -306,9 +312,6 @@ impl DeepSeekCuaClient {
                 && err_body.to_ascii_lowercase().contains("reasoning")
             {
                 openrouter_reasoning_fallback_used = true;
-                if !enable_thinking {
-                    self.reasoning_required.store(true, Ordering::Relaxed);
-                }
                 use_minimal_reasoning(&mut body);
                 warn!(
                     turn = turn_index,
@@ -326,7 +329,7 @@ impl DeepSeekCuaClient {
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
                 return Err(RetryableRequestError(error).into());
             }
-            anyhow::bail!(error);
+            return Err(RefusedRequestError(error).into());
         };
 
         let mut byte_stream = response.bytes_stream();
@@ -334,6 +337,10 @@ impl DeepSeekCuaClient {
         let mut accumulated = String::with_capacity(256);
         let mut saw_done = false;
         let mut saw_finish_reason = false;
+        // Some servers ignore `stream` and send one JSON object. An event never starts with `{`.
+        let mut json_reply = None;
+        let mut previous_cr = false;
+        let mut event_data = String::new();
 
         while !saw_done {
             let next_chunk = tokio::select! {
@@ -348,38 +355,51 @@ impl DeepSeekCuaClient {
                 item = byte_stream.next() => item,
             };
 
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|err| {
+            let chunk = next_chunk.transpose().map_err(|err| {
                 let scrubbed = self.redact(&err.without_url().to_string());
                 anyhow::anyhow!("CUA SSE stream read error: {scrubbed}")
             })?;
-            sse_buffer.extend_from_slice(&chunk);
+            if let Some(bytes) = &chunk {
+                if json_reply.is_none() {
+                    json_reply = bytes.iter().find(|b| !b.is_ascii_whitespace()).map(|&b| b == b'{');
+                }
+                if json_reply == Some(true) {
+                    sse_buffer.extend_from_slice(bytes);
+                    continue;
+                }
+            } else if json_reply == Some(true) {
+                break;
+            }
 
-            while let Some(newline_pos) = sse_buffer.iter().position(|&b| b == b'\n') {
-                let mut line_bytes = sse_buffer.drain(..=newline_pos).collect::<Vec<u8>>();
-                while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
-                    line_bytes.pop();
-                }
-                if line_bytes.is_empty() {
+            // At clean EOF, finish a trailing line and event even without a final blank line.
+            // A read failure or cancellation never takes this path.
+            for &byte in chunk.as_deref().unwrap_or(b"\r\r") {
+                if previous_cr && byte == b'\n' {
+                    previous_cr = false;
                     continue;
                 }
-                let line = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with(':') {
+                previous_cr = byte == b'\r';
+                if !matches!(byte, b'\r' | b'\n') {
+                    sse_buffer.push(byte);
                     continue;
                 }
-                let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) else {
+                if !sse_buffer.is_empty() {
+                    let line = std::str::from_utf8(&sse_buffer)
+                        .context("invalid UTF-8 in CUA SSE field")?
+                        .trim_start_matches('\u{feff}')
+                        .trim_start();
+                    if line.trim().strip_prefix("event:").map(str::trim) == Some("error") {
+                        anyhow::bail!("CUA SSE provider error event");
+                    }
+                    if let Some(data) = line.strip_prefix("data:") {
+                        event_data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                        event_data.push('\n');
+                    }
+                    sse_buffer.clear();
                     continue;
-                };
-                if data_str == "[DONE]" {
-                    saw_done = true;
-                    break;
                 }
-                // Re-check cancellation per *parsed SSE event*, not just per network chunk:
-                // a server/proxy that coalesces several events into one buffered chunk must
-                // not be able to defeat cancellation for every event after the first.
+
+                // Only an empty line ends an event. Its type may follow the data fields.
                 if cancel.is_cancelled() {
                     telemetry.total_ms = elapsed_ms(started_at);
                     return Ok(CuaStreamOutcome::Cancelled {
@@ -387,46 +407,41 @@ impl DeepSeekCuaClient {
                         telemetry,
                     });
                 }
-                saw_finish_reason |= process_sse_json_payload(
-                    data_str,
-                    started_at,
-                    &mut telemetry,
-                    &mut accumulated,
-                    sink,
-                )
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "CUA SSE stream read error: {}",
-                        self.redact(&err.to_string())
-                    )
-                })?;
-            }
-        }
-
-        // Process any trailing unterminated SSE data line if the server closed without `\n`.
-        if !saw_done && !sse_buffer.is_empty() && !cancel.is_cancelled() {
-            let line = String::from_utf8_lossy(&sse_buffer);
-            if let Some(data_str) = line.trim().strip_prefix("data:").map(str::trim) {
+                let data_str = event_data.trim();
                 if data_str == "[DONE]" {
                     saw_done = true;
-                } else if !data_str.is_empty() {
+                    break;
+                }
+                if !data_str.is_empty() {
                     saw_finish_reason |= process_sse_json_payload(
-                        data_str,
-                        started_at,
-                        &mut telemetry,
-                        &mut accumulated,
-                        sink,
+                        data_str, started_at, &mut telemetry, &mut accumulated, sink,
                     )
                     .await
                     .map_err(|err| {
-                        anyhow::anyhow!(
-                            "CUA SSE stream read error: {}",
-                            self.redact(&err.to_string())
-                        )
+                        anyhow::anyhow!("CUA SSE stream read error: {}", self.redact(&err.to_string()))
                     })?;
                 }
+                event_data.clear();
             }
+            if chunk.is_none() {
+                break;
+            }
+        }
+
+        if json_reply == Some(true) && !cancel.is_cancelled() {
+            process_json_reply(
+                &sse_buffer,
+                started_at,
+                &mut telemetry,
+                &mut accumulated,
+                sink,
+            )
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!("CUA JSON reply error: {}", self.redact(&err.to_string()))
+            })?;
+            // The object is whole, so the reply is too, even without a `finish_reason`.
+            saw_finish_reason = true;
         }
 
         if !saw_done && cancel.is_cancelled() {
@@ -480,7 +495,45 @@ where
 {
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in CUA SSE stream")?;
+    let content = "/choices/0/delta/content";
+    process_payload(&payload, content, started_at, telemetry, accumulated, sink).await
+}
 
+/// Handles an ordinary completion, which holds the whole reply.
+async fn process_json_reply<S>(
+    body: &[u8],
+    started_at: Instant,
+    telemetry: &mut CuaTurnTelemetry,
+    accumulated: &mut String,
+    sink: &mut S,
+) -> Result<()>
+where
+    S: CuaDeltaSink + ?Sized,
+{
+    let payload: Value = serde_json::from_slice(body).context("the reply is not valid JSON")?;
+    let content = "/choices/0/message/content";
+    process_payload(&payload, content, started_at, telemetry, accumulated, sink).await?;
+    if !payload
+        .pointer("/choices/0/message")
+        .is_some_and(Value::is_object)
+    {
+        anyhow::bail!("the reply has no message");
+    }
+    Ok(())
+}
+
+/// Returns whether the payload says that the reply has ended.
+async fn process_payload<S>(
+    payload: &Value,
+    content_path: &str,
+    started_at: Instant,
+    telemetry: &mut CuaTurnTelemetry,
+    accumulated: &mut String,
+    sink: &mut S,
+) -> Result<bool>
+where
+    S: CuaDeltaSink + ?Sized,
+{
     // An error event is a failed turn even when the provider still sends `[DONE]`.
     // Some compatible servers include `"error": null` on healthy chunks.
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {
@@ -489,7 +542,24 @@ where
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| error.to_string());
-        anyhow::bail!("CUA SSE provider error event: {message}");
+        anyhow::bail!("CUA provider error: {message}");
+    }
+
+    // A failed event can also carry complete command lines. Never forward those to the sink.
+    if payload.get("type").and_then(Value::as_str) == Some("error") {
+        anyhow::bail!("CUA provider returned an error event");
+    }
+    if payload
+        .pointer("/choices/0/error")
+        .is_some_and(|error| !error.is_null())
+    {
+        anyhow::bail!("CUA provider returned an error choice");
+    }
+    let finish_reason = payload
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str);
+    if finish_reason == Some("error") {
+        anyhow::bail!("CUA provider reported finish_reason=error");
     }
 
     if let Some(usage) = payload.get("usage") {
@@ -505,6 +575,7 @@ where
             .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64));
         if let Some(c) = cached {
             telemetry.cached_tokens = c as u32;
+            telemetry.cached_tokens_reported = true;
         }
         if let Some(img) = usage
             .pointer("/prompt_tokens_details/image_tokens")
@@ -520,10 +591,7 @@ where
         }
     }
 
-    if let Some(content_delta) = payload
-        .pointer("/choices/0/delta/content")
-        .and_then(Value::as_str)
-    {
+    if let Some(content_delta) = payload.pointer(content_path).and_then(Value::as_str) {
         if !content_delta.is_empty() {
             let now_ms = elapsed_ms(started_at);
             if telemetry.ttft_ms.is_none() {
@@ -538,11 +606,7 @@ where
         }
     }
 
-    match payload
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-    {
-        Some("error") => anyhow::bail!("CUA SSE provider reported finish_reason=error"),
+    match finish_reason {
         Some(
             "length" | "content_filter" | "insufficient_system_resource" | "aborted" | "cancelled",
         ) => {
@@ -699,6 +763,14 @@ mod tests {
     }
 
     async fn run_sse_fixture(body: &'static str, cancel_on_delta: bool) -> Result<CuaStreamOutcome> {
+        capture_sse_fixture(body, cancel_on_delta, &mut String::new()).await
+    }
+
+    async fn capture_sse_fixture(
+        body: &'static str,
+        cancel_on_delta: bool,
+        sent: &mut String,
+    ) -> Result<CuaStreamOutcome> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -725,7 +797,8 @@ mod tests {
         };
         let cancel = CancellationToken::new();
         let on_delta = cancel.clone();
-        let mut sink = FnDeltaSink(move |_: &str| {
+        let mut sink = FnDeltaSink(move |delta: &str| {
+            sent.push_str(delta);
             if cancel_on_delta {
                 on_delta.cancel();
             }
@@ -762,6 +835,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_sse_error_discards_the_entire_event() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"content":"press a\npress b\n"}}]}"#,
+            "\r\nevent: error\r\n\r\n",
+        );
+        let mut sent = String::new();
+        let err = capture_sse_fixture(body, false, &mut sent).await.unwrap_err();
+        assert!(err.to_string().contains("SSE provider error event"), "{err}");
+        assert_eq!(sent, "");
+    }
+
+    #[tokio::test]
+    async fn failed_replies_send_no_commands() {
+        let content = "press a\npress b\n";
+        for field in ["message", "delta"] {
+            let payload = json!({"choices": [{(field): {"content": content}, "finish_reason": "error"}]});
+            let body = payload.to_string();
+            let mut sent = String::new();
+            let mut sink = FnDeltaSink(|delta: &str| {
+                sent.push_str(delta);
+                Ok(())
+            });
+            let mut telemetry = CuaTurnTelemetry::default();
+            let mut accumulated = String::new();
+            let start = Instant::now();
+            let err = if field == "message" {
+                process_json_reply(body.as_bytes(), start, &mut telemetry, &mut accumulated, &mut sink)
+                    .await
+                    .unwrap_err()
+            } else {
+                process_sse_json_payload(&body, start, &mut telemetry, &mut accumulated, &mut sink)
+                    .await
+                    .unwrap_err()
+            };
+            assert!(err.to_string().contains("finish_reason=error"));
+            assert!(sent.is_empty() && accumulated.is_empty(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_one_json_completion_instead_of_a_stream() {
+        for (reason, cut_off) in [("\"stop\"", false), ("\"length\"", true), ("null", false)] {
+            let body = format!(
+                "{{\n  \"choices\": [{{\n    \"message\": {{\"content\": \"press a\\npress b\"}},\n    \"finish_reason\": {reason}\n  }}],\n  \"usage\": {{\"prompt_tokens\": 9}}\n}}"
+            );
+            let outcome = run_sse_fixture(body.leak(), false).await.unwrap();
+            let CuaStreamOutcome::Completed {
+                raw_content,
+                telemetry,
+            } = outcome
+            else {
+                panic!("unexpected cancellation");
+            };
+            assert_eq!(raw_content, "press a\npress b");
+            assert_eq!(telemetry.reply_cut_off, cut_off);
+            assert_eq!(telemetry.prompt_tokens, 9);
+        }
+        for (body, expected) in [
+            (
+                r#"{"choices":[{"message":{"content":"press a\npress b\n"},"finish_reason":"error"}]}"#,
+                "finish_reason=error",
+            ),
+            (
+                r#"{"choices":[{"error":{"message":"fixture failure"}}]}"#,
+                "error choice",
+            ),
+            (
+                r#"{"error":{"message":"fixture failure"}}"#,
+                "fixture failure",
+            ),
+            (
+                r#"{"choices":[{"message":{"content":"pre"#,
+                "not valid JSON",
+            ),
+            (r#"{"status":"ok"}"#, "no message"),
+        ] {
+            let err = run_sse_fixture(body, false).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn cancellation_stops_remaining_buffered_events() {
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n";
         let outcome = run_sse_fixture(body, true).await.unwrap();
@@ -792,7 +947,7 @@ mod tests {
                     if n == 2 {
                         let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(resp.as_bytes()).await;
-                    } else if request.contains("\"enabled\":false") {
+                    } else if n == 4 || request.contains("\"enabled\":false") {
                         let body = "{\"error\":{\"message\":\"reasoning is mandatory for this model\"}}";
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -826,7 +981,8 @@ mod tests {
             jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
         };
         let mut outcomes = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
+            let before = attempts.load(Ordering::SeqCst);
             let mut sink = FnDeltaSink(|_delta: &str| Ok(()));
             let messages = vec![json!({"role": "user", "content": "verify"})];
             outcomes.push(
@@ -834,15 +990,19 @@ mod tests {
                     .stream_turn(1, &frame, messages, CancellationToken::new(), &mut sink)
                     .await,
             );
+            assert!(attempts.load(Ordering::SeqCst) - before <= 2);
         }
-        // 400, then 429 for the changed request. The next attempt starts with that request.
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-        let outcome = outcomes.pop().unwrap().unwrap();
-        let failed = outcomes.pop().unwrap().unwrap_err();
-        assert!(failed.is::<RetryableRequestError>());
-        match outcome {
-            CuaStreamOutcome::Completed { raw_content, .. } => assert_eq!(raw_content, "finish\n"),
-            CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancel"),
+        // 400, then 429 for the changed request. The second turn starts with that request.
+        // The third gets a 400 for it, so the fourth tries without reasoning first.
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
+        let failure = |turn: usize| outcomes[turn].as_ref().unwrap_err();
+        assert!(failure(0).is::<RetryableRequestError>());
+        assert!(failure(2).is::<RefusedRequestError>());
+        for turn in [1, 3] {
+            assert!(matches!(
+                outcomes[turn].as_ref().unwrap(),
+                CuaStreamOutcome::Completed { raw_content, .. } if raw_content == "finish\n"
+            ));
         }
     }
 }

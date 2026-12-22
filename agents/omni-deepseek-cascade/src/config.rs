@@ -90,6 +90,11 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_ENV_FILE")]
     pub env_file: Option<PathBuf>,
 
+    /// Check the configured model with a generated image, print results, then exit.
+    /// Sends one request (up to two with OpenRouter) and may cost a small amount.
+    #[arg(long)]
+    pub check_model: bool,
+
     /// Active provider preset (`dashscope | openai | openai-compatible | gemini | openrouter | anthropic | deepseek | local`).
     #[arg(long, env = "SKY_BRIDGE_PROVIDER")]
     pub provider: Option<String>,
