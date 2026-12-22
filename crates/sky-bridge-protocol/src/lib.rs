@@ -115,7 +115,7 @@ pub trait SkyBridgeSessionHandler: Send + Sync + 'static {
 }
 
 /// Thread-safe handle allowing an agent orchestrator to inspect fresh video frames, stream 4-phase
-/// `computer.commands` (`begin` / `delta` / `ready` / `cancelled`), push `24 kHz` mono TTS audio,
+/// `computer.commands` (`begin` / `delta` / `ready` / `cancelled`),
 /// manage HUD tasks (`memory.update`), and preempt in-flight commands on barge-in.
 #[derive(Clone)]
 pub struct SessionHandle {
@@ -153,38 +153,6 @@ impl SessionHandle {
 
     pub fn min_fresh_ntp_ms(&self) -> i64 {
         self.inner.frames.min_fresh_ntp_ms()
-    }
-
-    /// Upsample `24,000 Hz` mono `i16` PCM (e.g. Realtime TTS deltas) to `48,000 Hz` stereo and enqueue for Opus RTP playback.
-    pub async fn push_tts_pcm24k_mono(&self, pcm24k_mono: &[i16]) -> Result<()> {
-        if pcm24k_mono.is_empty() {
-            return Ok(());
-        }
-        let stereo48k = self
-            .inner
-            .tts_resampler
-            .lock()
-            .unwrap()
-            .upsample(pcm24k_mono);
-        let mut q = self.inner.tts_pcm48k_stereo.lock().unwrap();
-        q.extend(stereo48k);
-        Ok(())
-    }
-
-    /// Enqueue raw interleaved `48,000 Hz` stereo `i16` PCM directly for Opus RTP playback.
-    pub async fn push_tts_pcm48k_stereo(&self, pcm48k_interleaved: &[i16]) -> Result<()> {
-        if pcm48k_interleaved.is_empty() {
-            return Ok(());
-        }
-        let mut q = self.inner.tts_pcm48k_stereo.lock().unwrap();
-        q.extend(pcm48k_interleaved.iter().copied());
-        Ok(())
-    }
-
-    /// Immediately flush all queued outbound TTS audio samples (barge-in / `audio_clear`).
-    pub fn clear_tts_queue(&self) {
-        self.inner.tts_pcm48k_stereo.lock().unwrap().clear();
-        self.inner.tts_resampler.lock().unwrap().reset();
     }
 
     /// Send a `computer.commands` packet with strictly monotonic 1-indexed `batch_seq`.

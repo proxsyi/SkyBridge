@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -244,17 +244,14 @@ struct SimClientInner {
     session_created_notify: Notify,
     session_created: AtomicBool,
     closed: AtomicBool,
-    received_tts_samples_48k: StdMutex<usize>,
-    first_tts_at: StdMutex<Option<Instant>>,
+    server_audio_packets: AtomicUsize,
+    server_audio_sound: AtomicBool,
 }
 
 /// Full Rust `webrtc-rs` Skydive Transceiver v1 Client Simulator enforcing all 12 `Skydive.app` wire invariants!
 pub struct SkyBridgeSimClient {
     inner: Arc<SimClientInner>,
     pub server_events_rx: Mutex<mpsc::UnboundedReceiver<ServerWireEvent>>,
-    /// Timestamped stream of decoded `48,000 Hz` interleaved stereo `i16` PCM frames (`20 ms` = `1,920` samples/pkt)
-    /// from the server's outbound WebRTC Opus track (ideal for sample-accurate MP4 voiceover recording).
-    pub tts_pcm48k_rx: Mutex<mpsc::UnboundedReceiver<(Instant, Vec<i16>)>>,
     pub handshake_ms: f64,
 }
 
@@ -487,7 +484,6 @@ impl SkyBridgeSimClient {
         }
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let (tts_tx, tts_rx) = mpsc::unbounded_channel();
         let inner = Arc::new(SimClientInner {
             session_id: answer_env.session.id.clone(),
             pc: Arc::clone(&pc),
@@ -502,16 +498,15 @@ impl SkyBridgeSimClient {
             session_created_notify: Notify::new(),
             session_created: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            received_tts_samples_48k: StdMutex::new(0),
-            first_tts_at: StdMutex::new(None),
+            server_audio_packets: AtomicUsize::new(0),
+            server_audio_sound: AtomicBool::new(false),
         });
 
-        // Monitor incoming remote TTS Opus voice track from server (`voiceover`).
+        // The server's audio track, which should only ever carry silence.
         {
             let inner_t = Arc::clone(&inner);
             pc.on_track(Box::new(move |track, _, _| {
                 let inner_tr = Arc::clone(&inner_t);
-                let tts_tx_tr = tts_tx.clone();
                 Box::pin(async move {
                     if track
                         .codec()
@@ -528,18 +523,10 @@ impl SkyBridgeSimClient {
                                     break;
                                 };
                                 if let Ok(pcm) = dec.decode(&pkt.payload) {
-                                    let now = Instant::now();
-                                    let non_silent = pcm.iter().any(|&s| s.unsigned_abs() > 48);
-                                    if non_silent {
-                                        let mut cnt =
-                                            inner_tr.received_tts_samples_48k.lock().unwrap();
-                                        *cnt += pcm.len();
-                                        let mut first = inner_tr.first_tts_at.lock().unwrap();
-                                        if first.is_none() {
-                                            *first = Some(now);
-                                        }
+                                    if pcm.iter().any(|&s| s.unsigned_abs() > 48) {
+                                        inner_tr.server_audio_sound.store(true, Ordering::Release);
                                     }
-                                    let _ = tts_tx_tr.send((now, pcm.to_vec()));
+                                    inner_tr.server_audio_packets.fetch_add(1, Ordering::AcqRel);
                                 }
                             }
                         });
@@ -590,7 +577,6 @@ impl SkyBridgeSimClient {
         Ok(Self {
             inner,
             server_events_rx: Mutex::new(events_rx),
-            tts_pcm48k_rx: Mutex::new(tts_rx),
             handshake_ms,
         })
     }
@@ -733,17 +719,12 @@ impl SkyBridgeSimClient {
         Ok(())
     }
 
-    pub fn received_tts_samples_48k(&self) -> usize {
-        *self.inner.received_tts_samples_48k.lock().unwrap()
-    }
-
-    pub fn first_tts_at(&self) -> Option<Instant> {
-        *self.inner.first_tts_at.lock().unwrap()
-    }
-
-    pub fn reset_tts_stats(&self) {
-        *self.inner.received_tts_samples_48k.lock().unwrap() = 0;
-        *self.inner.first_tts_at.lock().unwrap() = None;
+    /// Audio packets received from the server, and whether any of them held sound.
+    pub fn server_audio(&self) -> (usize, bool) {
+        (
+            self.inner.server_audio_packets.load(Ordering::Acquire),
+            self.inner.server_audio_sound.load(Ordering::Acquire),
+        )
     }
 
     pub async fn close(&self) -> Result<()> {

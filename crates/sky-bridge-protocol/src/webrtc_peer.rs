@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -36,7 +36,7 @@ use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
 use crate::audio_codec::{
-    Mono24kToStereo48kResampler, OPUS_20MS_FRAMES_48K, OpusStereo48kDecoder, OpusStereo48kEncoder,
+    OPUS_20MS_FRAMES_48K, OpusStereo48kDecoder, OpusStereo48kEncoder,
     Stereo48kToMono16kChunker,
 };
 use crate::events::{
@@ -72,8 +72,6 @@ pub(crate) struct SessionInner {
     /// confirms it, because `held_modifiers` may not list mouse buttons or ordinary keys.
     pub(crate) open_press: StdMutex<Option<String>>,
     pub(crate) tasks: Mutex<TaskStateStore>,
-    pub(crate) tts_pcm48k_stereo: Arc<StdMutex<VecDeque<i16>>>,
-    pub(crate) tts_resampler: StdMutex<Mono24kToStereo48kResampler>,
     pub(crate) pc: Arc<RTCPeerConnection>,
     pub(crate) remote_video_ssrc: AtomicU32,
     pub(crate) fir_seq: AtomicU8,
@@ -917,7 +915,6 @@ pub async fn accept_webrtc_session(
     );
 
     let initial_video_ssrc = parse_offer_video_ssrc(&offer_sdp).unwrap_or(0);
-    let tts_queue = Arc::new(StdMutex::new(VecDeque::<i16>::with_capacity(48_000 * 4)));
     let inner = Arc::new(SessionInner {
         session_id: session_id.clone(),
         frames: FrameBuffer::new(),
@@ -931,8 +928,6 @@ pub async fn accept_webrtc_session(
         last_held_modifiers: Mutex::new(Vec::new()),
         open_press: StdMutex::new(None),
         tasks: Mutex::new(task_store),
-        tts_pcm48k_stereo: Arc::clone(&tts_queue),
-        tts_resampler: StdMutex::new(Mono24kToStereo48kResampler::new()),
         pc: Arc::clone(&pc),
         remote_video_ssrc: AtomicU32::new(initial_video_ssrc),
         fir_seq: AtomicU8::new(1),
@@ -953,8 +948,8 @@ pub async fn accept_webrtc_session(
         finished: false,
     };
 
-    // 3. Spawn 20 ms outbound Opus audio pacer (emits silence when TTS queue is empty).
-    spawn_outbound_opus_pacer(Arc::clone(&inner), audio_track);
+    // 3. Keep the outbound audio track alive with silence. SkyBridge never speaks.
+    spawn_silent_audio(Arc::clone(&inner), audio_track);
 
     // 4. Register remote RTP track handlers (`audio/opus` & `video/H264`).
     {
@@ -1462,7 +1457,7 @@ fn dump_datachannel_wire(session_id: &str, direction: &'static str, raw_json: &s
     }
 }
 
-fn spawn_outbound_opus_pacer(
+fn spawn_silent_audio(
     inner: Arc<SessionInner>,
     audio_track: Arc<TrackLocalStaticSample>,
 ) {
@@ -1474,20 +1469,14 @@ fn spawn_outbound_opus_pacer(
         let mut ticker = tokio::time::interval(Duration::from_millis(20));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let samples_per_packet = OPUS_20MS_FRAMES_48K * 2; // 1920 interleaved stereo i16s
-        let mut pcm_frame = vec![0i16; samples_per_packet];
+        let silence = vec![0i16; samples_per_packet];
 
         while !inner.closed.load(Ordering::Acquire) {
             ticker.tick().await;
             if inner.closed.load(Ordering::Acquire) {
                 break;
             }
-            {
-                let mut q = inner.tts_pcm48k_stereo.lock().unwrap();
-                for slot in &mut pcm_frame {
-                    *slot = q.pop_front().unwrap_or(0);
-                }
-            }
-            if let Ok(opus_bytes) = encoder.encode(&pcm_frame) {
+            if let Ok(opus_bytes) = encoder.encode(&silence) {
                 let sample = Sample {
                     data: Bytes::from(opus_bytes),
                     duration: Duration::from_millis(20),
