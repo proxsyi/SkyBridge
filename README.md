@@ -140,13 +140,13 @@ Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deep
 | **Menu Bar App** | [`apps/SkyBridgeMenuBar/`](apps/SkyBridgeMenuBar/) | SwiftUI switcher (EN / 中文), First-Run Onboarding, and Trajectory Inspector (`⌘H`). |
 | **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, and SQLite vault isolation. |
 | **Protocol Layer** | [`crates/sky-bridge-protocol/`](crates/sky-bridge-protocol/) | Native `HTTP + WebRTC` signaling, H.264/Opus media pipeline, and streaming `og` action compiler. |
-| **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 MP4/M4A trace API. |
+| **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 screen recording and archive API. |
 | **Reference Agent** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Standalone multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, Local Ollama / LM Studio / vLLM, and any [OpenAI-compatible server](docs/openai-compatible.md)). |
 
 ## 🛡️ Safety & Cleanup
 
 - **Zero stale routes**: Route Watchdog restores `/etc/hosts` and `pf` automatically on switch-off, quit, or crash.
-- **Private keys stay local**: TLS private keys use `0600` permissions, and the reference agent removes its provider API key from text traces. Recorded screen video and audio are not redacted.
+- **Private keys stay local**: TLS private keys use `0600` permissions, and the reference agent removes its provider API key from text traces. Screen recordings are not redacted. New traces contain no audio. Older recordings may include unredacted microphone audio and spoken replies.
 - **Clean uninstall**: Click `⋯ → Full Uninstall (Remove Local CA)…` in the menu bar, then trash `SkyBridge.app`.
 
 <a name="license"></a>

@@ -221,7 +221,7 @@ impl SessionTracer {
         let _ = self.tx.send(TraceJob::CuaTurn(Box::new(record)));
     }
 
-    /// Flush all queued JSONL entries and finalize H.264/AAC MP4/M4A containers.
+    /// Flush queued JSONL entries and finish writing the screen video.
     pub async fn flush_and_close(&self) {
         let (done_tx, done_rx) = oneshot::channel();
         if self.tx.send(TraceJob::Shutdown(done_tx)).is_ok() {
@@ -1237,7 +1237,7 @@ fn parse_single_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64
 }
 
 // ============================================================================
-// Video/Audio Subprocess Encoders & Helpers
+// Screen video encoder and helpers
 // ============================================================================
 
 enum VideoBackend {
