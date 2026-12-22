@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, Notify};
 
 use sky_bridge_protocol::audio_codec::{
-    Mono24kToStereo48kResampler, OpusStereo48kDecoder, OpusStereo48kEncoder,
+    OpusStereo48kDecoder, OpusStereo48kEncoder,
     PCM16K_20MS_SAMPLES, Stereo48kToMono16kChunker,
 };
 use sky_bridge_protocol::sim_client::{
@@ -214,26 +214,22 @@ fn test_h264_encode_rtp_depacketize_stap_a_fu_a_and_decode_1056x612() -> Result<
 }
 
 #[test]
-fn test_opus_48k_stereo_ffi_and_16k_24k_resamplers() -> Result<()> {
-    let mut up24 = Mono24kToStereo48kResampler::new();
+fn test_opus_48k_stereo_ffi_and_16k_resampler() -> Result<()> {
     let mut enc = OpusStereo48kEncoder::new()?;
     let mut dec = OpusStereo48kDecoder::new()?;
     let mut down16 = Stereo48kToMono16kChunker::new();
 
-    // Generate 100 ms of 440 Hz sine wave at 24 kHz mono (5 * 480 = 2400 samples).
-    let pcm24k: Vec<i16> = (0..2400)
-        .map(|i| {
-            let phase = 2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 24_000.0;
-            (phase.sin() * 14_000.0) as i16
+    // 100 ms of a 440 Hz sine wave, 48 kHz stereo.
+    let stereo48k: Vec<i16> = (0..4800)
+        .flat_map(|i| {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 48_000.0;
+            [(phase.sin() * 14_000.0) as i16; 2]
         })
         .collect();
 
     let mut out_16k_chunks = Vec::new();
-    for frame24 in pcm24k.chunks(480) {
-        // 20 ms @ 24 kHz mono = 480 samples -> 960 stereo frames (1920 interleaved i16s @ 48 kHz)
-        let stereo48 = up24.upsample(frame24);
-        assert_eq!(stereo48.len(), 1920);
-        let pkt = enc.encode(&stereo48)?;
+    for frame in stereo48k.chunks(1920) {
+        let pkt = enc.encode(frame)?;
         assert!(!pkt.is_empty());
         let decoded48 = dec.decode(&pkt)?;
         assert_eq!(decoded48.len(), 1920);
@@ -607,15 +603,6 @@ impl SkyBridgeSessionHandler for MockE2ESession {
                         .await
                         .expect("expected fresh WebRTC H.264 frame");
 
-                    // Push 120 ms of 440 Hz 24 kHz TTS voiceover back to client!
-                    let tts24k: Vec<i16> = (0..2880)
-                        .map(|i| {
-                            ((2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 24_000.0).sin()
-                                * 12_000.0) as i16
-                        })
-                        .collect();
-                    let _ = handle.push_tts_pcm24k_mono(&tts24k).await;
-
                     // Stream multi-command og sequence with 3-phase LiveTyping in 10-byte SSE token deltas!
                     let og_script = "move467,162\nclick left\ntext Skydive streams live video and incremental token deltas in real time.\nfinish\n";
                     let mut streamer = handle.new_og_turn_streamer(frame.capture_ntp_ms);
@@ -789,17 +776,16 @@ async fn test_full_webrtc_e2e_http201_dcid0_opus_h264_livetyping_and_nack_recove
     );
     drop(updates);
 
-    // Wait briefly if needed for outbound 20ms Opus pacer to deliver TTS audio back to client
-    for _ in 0..25 {
-        if client.received_tts_samples_48k() > 0 {
+    // The audio track the app expects stays alive, but only carries silence.
+    for _ in 0..100 {
+        if client.server_audio().0 > 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        client.received_tts_samples_48k() > 0,
-        "client should receive non-silent 48kHz Opus TTS voiceover"
-    );
+    let (packets, sound) = client.server_audio();
+    assert!(packets > 0, "the server's audio track sent nothing");
+    assert!(!sound, "the server must never send sound");
 
     // 6. Test `computer.input.nack` post-interruption `+51 ms` fence on the live session!
     client.send_input_nack().await?;

@@ -1611,7 +1611,7 @@ pub enum ClientEvent {
         event_id: String,
         held_modifiers: Vec<String>,
     },
-    /// Client flushed buffered voiceover playback (`audio_clear`).
+    /// Client audio-clear interruption signal (`audio_clear`).
     AudioClear,
     /// Client response to a declared tool call (`tool.result.submit`).
     ToolResult {

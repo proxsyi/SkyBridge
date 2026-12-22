@@ -173,16 +173,14 @@ impl AgentSessionContext {
     }
 
     /// Microsecond-grade atomic preemption:
-    /// 1. Flushes the WebRTC `48 kHz` Opus audio queue.
-    /// 2. Cancels in-flight 3-phase `op: "begin"` commands (`op: "cancelled"`) and releases held modifiers.
-    /// 3. Optionally sends `computer.stop` so `Skydive.app` halts any remaining queued commands.
-    /// 4. Advances the `+51 ms` `ClientPictureFence` (`mark_nack_fence()`) when `advance_fence` is true.
+    /// 1. Cancels in-flight 3-phase `op: "begin"` commands (`op: "cancelled"`) and releases held modifiers.
+    /// 2. Optionally sends `computer.stop` so `Skydive.app` halts any remaining queued commands.
+    /// 3. Advances the `+51 ms` `ClientPictureFence` (`mark_nack_fence()`) when `advance_fence` is true.
     pub async fn preempt_in_flight(
         &self,
         emit_stop_command: bool,
         advance_fence: bool,
     ) -> Result<()> {
-        self.clear_tts();
         let _ = self.handle.abort_in_flight().await;
         if emit_stop_command {
             let _ = self.handle.send_stop().await;
@@ -191,10 +189,6 @@ impl AgentSessionContext {
             let _ = self.handle.mark_nack_fence();
         }
         Ok(())
-    }
-
-    pub fn clear_tts(&self) {
-        self.handle.clear_tts_queue();
     }
 
     pub async fn set_cursor_pill(&self, label_id: &str, text: Option<&str>) -> Result<()> {
@@ -472,7 +466,6 @@ impl SkyBridgeSessionHandler for KitSessionDemuxer {
     }
 
     async fn on_closed(&self, reason: String) -> Result<()> {
-        self.ctx.clear_tts();
         let _ = self.tx.send(AgentInputEvent::SessionClosed { reason });
         Ok(())
     }

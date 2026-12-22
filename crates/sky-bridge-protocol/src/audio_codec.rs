@@ -202,38 +202,6 @@ impl Stereo48kToMono16kChunker {
     }
 }
 
-/// Stateful `24,000 Hz` mono -> `48,000 Hz` interleaved stereo 1:2 linear-interpolating upsampler.
-#[derive(Debug, Default)]
-pub struct Mono24kToStereo48kResampler {
-    prev_sample: Option<i16>,
-}
-
-impl Mono24kToStereo48kResampler {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn reset(&mut self) {
-        self.prev_sample = None;
-    }
-
-    /// Upsample `24,000 Hz` mono `i16` PCM into `48,000 Hz` interleaved stereo `i16` PCM (`4` `i16`s per input sample).
-    pub fn upsample(&mut self, pcm24k_mono: &[i16]) -> Vec<i16> {
-        if pcm24k_mono.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(pcm24k_mono.len() * 4);
-        let mut prev = self.prev_sample.unwrap_or(pcm24k_mono[0]);
-        for &cur in pcm24k_mono {
-            let mid = (((prev as i32) + (cur as i32)) / 2) as i16;
-            out.extend_from_slice(&[mid, mid, cur, cur]);
-            prev = cur;
-        }
-        self.prev_sample = Some(prev);
-        out
-    }
-}
-
 /// Upsample `16,000 Hz` mono `i16` PCM into `48,000 Hz` interleaved stereo `i16` PCM (`6` `i16`s per input sample),
 /// convenient for `sim_client` synthesizing `16 kHz` / `22.05 kHz` speech into `48 kHz` WebRTC Opus RTP.
 pub fn upsample_mono16k_to_stereo48k(pcm16k_mono: &[i16]) -> Vec<i16> {
