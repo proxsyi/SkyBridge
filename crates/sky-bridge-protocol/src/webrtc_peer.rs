@@ -67,6 +67,7 @@ pub(crate) struct SessionInner {
     pub(crate) next_batch_seq: AtomicU64,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
+    abort_epoch: AtomicU64,
     pub(crate) last_held_modifiers: Mutex<Vec<String>>,
     /// Latest `hold` or `drag` command sent without a later `release`. Kept after the client
     /// confirms it, because `held_modifiers` may not list mouse buttons or ordinary keys.
@@ -202,6 +203,21 @@ impl SessionInner {
         Ok(())
     }
 
+    fn track_begins(begins: &mut BTreeSet<String>, updates: &[CommandUpdate]) {
+        for u in updates {
+            match u {
+                CommandUpdate::Begin { command_id, .. } => {
+                    begins.insert(command_id.clone());
+                }
+                CommandUpdate::Ready { command_id, .. }
+                | CommandUpdate::Cancelled { command_id, .. } => {
+                    begins.remove(command_id);
+                }
+                CommandUpdate::Delta { .. } => {}
+            }
+        }
+    }
+
     pub(crate) async fn send_command_updates(
         &self,
         updates: Vec<CommandUpdate>,
@@ -211,6 +227,7 @@ impl SessionInner {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
         }
+        let epoch = self.abort_epoch.load(Ordering::Acquire);
         self.wait_dc_open().await?;
 
         let expected_ids: Vec<String> = updates
@@ -219,26 +236,48 @@ impl SessionInner {
             .map(|u| u.command_id().to_string())
             .collect();
         let has_terminal = !expected_ids.is_empty();
-        {
+        let register = has_terminal && wait_for_results;
+        if !register {
+            // An abort must see a queued Begin even while another send is in progress.
             let mut begins = self.in_flight_begins.lock().await;
-            for u in &updates {
-                match u {
-                    CommandUpdate::Begin { command_id, .. } => {
-                        begins.insert(command_id.clone());
-                    }
-                    CommandUpdate::Ready { command_id, .. }
-                    | CommandUpdate::Cancelled { command_id, .. } => {
-                        begins.remove(command_id);
-                    }
-                    CommandUpdate::Delta { .. } => {}
-                }
-            }
+            Self::track_begins(&mut begins, &updates);
         }
 
         // Hold `dc_send_lock` across `batch_seq` allocation AND `dc.send_text` so packets
         // ALWAYS hit SCTP stream 0 in strictly consecutive 1-indexed order (1, 2, 3, ...).
         let _guard = self.dc_send_lock.lock().await;
+        // Decide admission before consuming a sequence number or changing cleanup state.
+        // A queued cancellation or release must still be able to use the next number.
+        let (begins, registration) = if register {
+            let begins = self.in_flight_begins.lock().await;
+            if self.abort_epoch.load(Ordering::Acquire) != epoch {
+                bail!("command batch aborted before registration");
+            }
+            let pending = self.pending_batches.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                bail!("WebRTC session closed before command registration");
+            }
+            (Some(begins), Some(pending))
+        } else {
+            (None, None)
+        };
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
+        let rx = registration.map(|mut pending| {
+            let (tx, rx) = oneshot::channel();
+            pending.insert(
+                batch_seq,
+                PendingBatchWaiter {
+                    expected_ids,
+                    collected_results: Vec::new(),
+                    tx,
+                    times: times.clone(),
+                },
+            );
+            rx
+        });
+        if let Some(mut begins) = begins {
+            Self::track_begins(&mut begins, &updates);
+        }
         {
             // Recorded before sending, so an abort during the send still releases the press.
             let mut press = self.open_press.lock().unwrap();
@@ -259,22 +298,6 @@ impl SessionInner {
                 }
             }
         }
-
-        let rx = if has_terminal && wait_for_results {
-            let (tx, rx) = oneshot::channel();
-            self.pending_batches.lock().await.insert(
-                batch_seq,
-                PendingBatchWaiter {
-                    expected_ids,
-                    collected_results: Vec::new(),
-                    tx,
-                    times: times.clone(),
-                },
-            );
-            Some(rx)
-        } else {
-            None
-        };
 
         let wire = ServerWireEvent::ComputerCommands { batch_seq, updates };
         let json = serde_json::to_string(&wire)?;
@@ -365,6 +388,8 @@ impl SessionInner {
     pub(crate) async fn abort_in_flight(&self) -> Result<()> {
         let unfinished: Vec<String> = {
             let mut begins = self.in_flight_begins.lock().await;
+            // Claim pending terminals before queuing their cancellations.
+            self.abort_epoch.fetch_add(1, Ordering::AcqRel);
             let list: Vec<String> = begins.iter().cloned().collect();
             begins.clear();
             list
@@ -925,6 +950,7 @@ pub async fn accept_webrtc_session(
         next_batch_seq: AtomicU64::new(1), // 1-indexed
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
+        abort_epoch: AtomicU64::new(0),
         last_held_modifiers: Mutex::new(Vec::new()),
         open_press: StdMutex::new(None),
         tasks: Mutex::new(task_store),
@@ -1138,6 +1164,7 @@ fn end_session(
     let inner = Arc::clone(inner);
     let handler = Arc::clone(handler);
     tokio::spawn(async move {
+        inner.pending_batches.lock().await.clear();
         inner.close_connection().await;
         let _ = handler.on_closed(reason).await;
     });
@@ -1594,8 +1621,13 @@ pub(crate) async fn close_session_inner(
     inner: &Arc<SessionInner>,
     reason: SessionCloseReason,
 ) -> Result<bool> {
-    if inner.closed.swap(true, Ordering::AcqRel) {
-        return Ok(false);
+    {
+        // Wake result receivers before the close packet can block on another send.
+        let mut pending = inner.pending_batches.lock().await;
+        if inner.closed.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        pending.clear();
     }
     if inner.dc_open.load(Ordering::Acquire) {
         let _ = inner
@@ -1709,6 +1741,112 @@ mod session_end_tests {
             Some(Seen::Started(session)) => session,
             _ => panic!("the session did not start"),
         }
+    }
+
+    async fn open_test_session() -> Arc<SessionInner> {
+        let api = build_webrtc_api_for_offer_with_mode("", false, None).unwrap();
+        let pc = Arc::new(api.new_peer_connection(Default::default()).await.unwrap());
+        let dc = pc.create_data_channel("test", None).await.unwrap();
+        let inner = Arc::new(SessionInner {
+            session_id: "test".into(),
+            frames: FrameBuffer::new(),
+            dc,
+            dc_open: AtomicBool::new(true),
+            dc_open_notify: Notify::new(),
+            dc_send_lock: Mutex::new(()),
+            next_batch_seq: AtomicU64::new(2),
+            pending_batches: Mutex::new(HashMap::new()),
+            in_flight_begins: Mutex::new(BTreeSet::new()),
+            abort_epoch: AtomicU64::new(0),
+            last_held_modifiers: Mutex::new(Vec::new()),
+            open_press: StdMutex::new(None),
+            tasks: Mutex::new(TaskStateStore::new_with_checkpoint(None, None)),
+            pc,
+            remote_video_ssrc: AtomicU32::new(0),
+            fir_seq: AtomicU8::new(1),
+            closed: AtomicBool::new(false),
+        });
+        inner
+    }
+
+    #[tokio::test]
+    async fn abort_preempts_queued_ready_before_admission() {
+        let inner = open_test_session().await;
+        inner.in_flight_begins.lock().await.insert("queued".into());
+        let guard = inner.dc_send_lock.lock().await;
+        let mut send = Box::pin(inner.send_command_updates(
+            vec![CommandUpdate::Ready {
+                command: CommandPayload::Inspect {},
+                command_id: "queued".into(),
+                input_video_capture_ntp_ms: None,
+            }],
+            true,
+            None,
+        ));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let mut abort = Box::pin(inner.abort_in_flight());
+        assert!(futures_util::poll!(&mut abort).is_pending());
+        drop(guard);
+        let error = send.await.err().expect("abort must win");
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 2);
+        assert_eq!(error.to_string(), "command batch aborted before registration");
+        // The synthetic channel is not connected; only the cancellation attempts a send.
+        assert!(abort.await.is_err());
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 3);
+        assert!(inner.pending_batches.lock().await.is_empty());
+        assert!(close_session_inner(&inner, SessionCloseReason::ClientClosed)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn close_cancels_pending_results_and_rejects_queued_registration() {
+        let inner = open_test_session().await;
+        let (tx, mut rx) = oneshot::channel();
+        inner.pending_batches.lock().await.insert(
+            1,
+            PendingBatchWaiter {
+                expected_ids: vec!["first".into()],
+                collected_results: Vec::new(),
+                tx,
+                times: None,
+            },
+        );
+
+        // Queue a second command past the open check, then block the close packet too.
+        inner.in_flight_begins.lock().await.insert("second".into());
+        *inner.open_press.lock().unwrap() = Some("held".into());
+        let guard = inner.dc_send_lock.lock().await;
+        let mut send = Box::pin(inner.send_command_updates(
+            vec![CommandUpdate::Ready {
+                command: CommandPayload::Release {},
+                command_id: "second".into(),
+                input_video_capture_ntp_ms: None,
+            }],
+            true,
+            None,
+        ));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let mut close = Box::pin(close_session_inner(
+            &inner,
+            SessionCloseReason::ClientClosed,
+        ));
+        assert!(futures_util::poll!(&mut close).is_pending());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        drop(guard);
+        let err = send.await.err().expect("queued registration must fail");
+        assert_eq!(
+            err.to_string(),
+            "WebRTC session closed before command registration"
+        );
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 2);
+        assert!(inner.in_flight_begins.lock().await.contains("second"));
+        assert_eq!(inner.open_press.lock().unwrap().as_deref(), Some("held"));
+        assert!(close.await.unwrap());
+        assert!(inner.pending_batches.lock().await.is_empty());
     }
 
     /// The session must end once and then leave memory.
