@@ -63,7 +63,10 @@ impl ConnectionKind {
 /// bundled agent server also exposes OpenAI-compatible-shaped routes for the model
 /// it talks to, and the native `/healthz` route is the more specific signature.
 pub async fn detect_connection_kind(client: &reqwest::Client, base_url: &str) -> ConnectionKind {
+    // Strip a trailing `/v1` so a base that already includes it (e.g. a gateway
+    // mounted at `/p/haiku/v1`) doesn't end up probed at `.../v1/v1/models`.
     let base = base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
     let probe = |path: &str| {
         client
             .get(format!("{base}{path}"))
@@ -76,9 +79,26 @@ pub async fn detect_connection_kind(client: &reqwest::Client, base_url: &str) ->
         }
     }
     if let Ok(resp) = probe("/v1/models").await {
+        let status = resp.status();
         // Even an auth-required response proves an OpenAI-style route exists there.
-        if resp.status().is_success() || matches!(resp.status().as_u16(), 401 | 403) {
+        if status.is_success() || matches!(status.as_u16(), 401 | 403) {
             return ConnectionKind::OpenAiCompatible;
+        }
+        // Some gateways mask an auth or routing failure as a plain 404/other error
+        // but still answer with the standard OpenAI-style `{"error": {"message": ...}}`
+        // envelope for any unmatched path under their mount point; that body shape is
+        // itself evidence of an OpenAI-compatible route, independent of status code.
+        if let Ok(body) = resp.text().await {
+            if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                if value
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some()
+                {
+                    return ConnectionKind::OpenAiCompatible;
+                }
+            }
         }
     }
     ConnectionKind::Unknown
@@ -797,6 +817,59 @@ mod tests {
         // Nothing listening on this port: neither probe can succeed.
         assert_eq!(
             detect_connection_kind(&client, "http://127.0.0.1:1").await,
+            ConnectionKind::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn base_url_already_ending_in_v1_is_not_doubled() {
+        let client = reqwest::Client::new();
+        // A gateway mounted under a path that already ends in /v1 (e.g. a Hermes
+        // profile route like `/p/haiku/v1`). Probing `{base}/v1/models` here would
+        // hit `/p/haiku/v1/v1/models`, which never exists.
+        let gateway = serve(
+            Router::new().route(
+                "/p/haiku/v1/models",
+                get(|| async { "{\"data\":[]}" }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &format!("{gateway}/p/haiku/v1")).await,
+            ConnectionKind::OpenAiCompatible
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_shaped_error_body_counts_even_on_404() {
+        // Some gateways mask an auth/route failure as a plain 404 but still return
+        // the standard OpenAI-style `{"error": {"message": ...}}` envelope for any
+        // unmatched path under their mount point. Body shape, not just status, must
+        // count as the OpenAI-compatible signature here.
+        let client = reqwest::Client::new();
+        let gateway = serve(Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    "{\"error\": {\"message\": \"nope\", \"type\": \"local_relay_error\"}}",
+                )
+            }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &gateway).await,
+            ConnectionKind::OpenAiCompatible
+        );
+
+        // But an ordinary unrelated 404 (no OpenAI-shaped body) stays Unknown.
+        let plain_404 = serve(Router::new().route(
+            "/v1/models",
+            get(|| async { (StatusCode::NOT_FOUND, "not found") }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &plain_404).await,
             ConnectionKind::Unknown
         );
     }
