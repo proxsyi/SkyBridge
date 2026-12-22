@@ -39,6 +39,7 @@ const MAX_RESULT_AGE: Duration = Duration::from_secs(5);
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u32 = 3;
+const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq)]
 enum Segment {
@@ -226,6 +227,14 @@ impl Helper {
     }
 }
 
+struct Waiting {
+    id: u32,
+    /// When the speech ended.
+    ended: Instant,
+    /// When the helper was asked for the text.
+    asked: Instant,
+}
+
 struct LocalSpeech {
     path: PathBuf,
     helper: Option<Helper>,
@@ -233,14 +242,19 @@ struct LocalSpeech {
     segmenter: Segmenter,
     id: u32,
     /// Finished speech still waiting for text, oldest first.
-    waiting: VecDeque<(u32, Instant)>,
+    waiting: VecDeque<Waiting>,
+    restart_at: Option<Instant>,
+    warned_loading: bool,
     /// When the newest audio arrived, not when it was handled.
     last_audio: Instant,
 }
 
 impl LocalSpeech {
     fn ensure_helper(&mut self) {
-        if self.helper.is_some() || self.failures >= MAX_FAILURES {
+        if self.helper.is_some()
+            || self.failures >= MAX_FAILURES
+            || self.restart_at.is_some_and(|at| Instant::now() < at)
+        {
             return;
         }
         match Helper::start(&self.path) {
@@ -255,6 +269,8 @@ impl LocalSpeech {
         self.segmenter.drop_sentence();
         self.id += 1;
         self.failures += 1;
+        self.warned_loading = false;
+        self.restart_at = Some(Instant::now() + RESTART_DELAY);
         if self.failures >= MAX_FAILURES {
             warn!(%reason, "local speech is off for this session; typed instructions still work");
         } else {
@@ -278,17 +294,25 @@ impl LocalSpeech {
             self.segmenter.reset();
         }
         self.last_audio = queued;
-        if let (Some(helper), Some((_, ended))) = (&self.helper, self.waiting.front()) {
-            if helper.ready && ended.elapsed() > REPLY_TIMEOUT {
+        if let (Some(helper), Some(oldest)) = (&self.helper, self.waiting.front()) {
+            if helper.ready && oldest.asked.elapsed() > REPLY_TIMEOUT {
                 self.helper_failed("the helper stopped answering");
-            } else if !helper.ready && ended.elapsed() > MAX_RESULT_AGE {
+            } else if !helper.ready && oldest.ended.elapsed() > MAX_RESULT_AGE {
                 // Still loading, and this would be too late to use. Do not let audio pile up.
-                self.segmenter.push(samples);
+                if !self.warned_loading {
+                    warn!("speech is ignored until the speech helper finishes loading");
+                    self.warned_loading = true;
+                }
                 self.drop_speech().await;
+                self.ignore(samples);
                 return;
             }
         }
         self.ensure_helper();
+        if self.helper.is_none() {
+            self.ignore(samples);
+            return;
+        }
         for segment in self.segmenter.push(samples) {
             match segment {
                 Segment::Audio(samples) => self.send(b'a', &samples).await,
@@ -307,7 +331,11 @@ impl LocalSpeech {
 
     async fn end_speech(&mut self) {
         self.segmenter.reset();
-        self.waiting.push_back((self.id, self.last_audio));
+        self.waiting.push_back(Waiting {
+            id: self.id,
+            ended: self.last_audio,
+            asked: Instant::now(),
+        });
         self.send(b'e', &[]).await;
         self.id += 1;
     }
@@ -315,6 +343,12 @@ impl LocalSpeech {
     async fn discard(&mut self) {
         self.waiting.clear();
         self.drop_speech().await;
+    }
+
+    /// Keeps learning the background level without starting an instruction.
+    fn ignore(&mut self, samples: &[i16]) {
+        self.segmenter.push(samples);
+        self.segmenter.drop_sentence();
     }
 
     async fn drop_speech(&mut self) {
@@ -335,14 +369,11 @@ impl LocalSpeech {
                 helper.ready = true;
             }
             self.waiting
-                .retain(|(_, ended)| ended.elapsed() <= MAX_RESULT_AGE);
+                .retain(|waiting| waiting.ended.elapsed() <= MAX_RESULT_AGE);
         }
         let id = reply.id?;
-        let index = self
-            .waiting
-            .iter()
-            .position(|(waiting, _)| *waiting == id)?;
-        let (_, ended) = self.waiting.remove(index)?;
+        let index = self.waiting.iter().position(|waiting| waiting.id == id)?;
+        let ended = self.waiting.remove(index)?.ended;
         let text = reply.text?.trim().to_owned();
         self.failures = 0;
         let elapsed = ended.elapsed();
@@ -378,6 +409,8 @@ pub(crate) async fn run_local_speech_actor(
         segmenter: Segmenter::new(),
         id: 1,
         waiting: VecDeque::new(),
+        restart_at: None,
+        warned_loading: false,
         last_audio: Instant::now(),
     };
     // Start early so the first instruction does not wait for the recognizer to load.
