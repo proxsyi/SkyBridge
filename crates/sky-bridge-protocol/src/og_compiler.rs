@@ -221,6 +221,22 @@ impl OgTurnStreamer {
         }
     }
 
+    /// Drop an unfinished last line instead of running it. Typing that has already started
+    /// on the client is cancelled.
+    pub async fn discard_partial_line(&mut self) -> Result<()> {
+        self.line_buf.clear();
+        self.active_typing_sent_bytes = 0;
+        if let Some(command_id) = self.active_typing_id.take() {
+            self.handle
+                .send_command_updates_nowait(vec![CommandUpdate::Cancelled {
+                    command_id,
+                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                }])
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn abort(mut self) -> Result<()> {
         if let Some(cmd_id) = self.active_typing_id.take() {
             let _ = self

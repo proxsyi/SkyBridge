@@ -271,6 +271,9 @@ pub struct CuaTurnTelemetry {
     pub image_tokens: u32,
     pub reasoning_tokens: u32,
     pub chunk_count: usize,
+    /// The provider stopped before the reply was finished, so the last line may be incomplete.
+    #[serde(default)]
+    pub reply_cut_off: bool,
 }
 
 /// Result of streaming a single CUA turn.
@@ -586,7 +589,11 @@ impl CuaConversationHistory {
         execution_outcome: impl Into<String>,
     ) {
         let turn_index = self.next_turn_index();
-        let cleaned_assistant = sanitize_assistant_history(&assistant_commands);
+        let mut cleaned_assistant = sanitize_assistant_history(&assistant_commands);
+        if cleaned_assistant.is_empty() {
+            // Some providers reject a history that contains an empty assistant message.
+            cleaned_assistant = "# no complete command".to_owned();
+        }
         let compact_commands = summarize_commands_one_line(&cleaned_assistant);
         self.turns.push(CompletedCuaTurn {
             turn_index,

@@ -453,10 +453,12 @@ where
             {
                 telemetry.completion_tokens = ot as u32;
             }
-            if payload
+            if let Some(reason) = payload
                 .pointer("/delta/stop_reason")
-                .is_some_and(|reason| !reason.is_null())
+                .and_then(Value::as_str)
             {
+                telemetry.reply_cut_off =
+                    matches!(reason, "max_tokens" | "model_context_window_exceeded" | "refusal");
                 return Ok(SseProgress::StopReason);
             }
         }
@@ -524,10 +526,13 @@ mod tests {
         const B: &str = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"b\"}}\n\n";
         const REASON: &str =
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n";
+        const LIMIT: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
         const STOP: &str = "data: {\"type\":\"message_stop\"}\n\n";
         for (body, cancel_on_delta, expected) in [
             (format!("{A}{STOP}"), false, "completed:a"),
             (format!("{A}{REASON}"), false, "completed:a"),
+            (format!("{A}{LIMIT}{STOP}"), false, "limit:a"),
             (A.to_owned(), false, "error"),
             (format!("{A}{B}{STOP}"), true, "cancelled:a"),
         ] {
@@ -565,6 +570,10 @@ mod tests {
             });
             let messages = vec![json!({"role": "user", "content": "click"})];
             let outcome = match client.stream_turn(1, &frame, messages, cancel, &mut sink).await {
+                Ok(CuaStreamOutcome::Completed {
+                    raw_content,
+                    telemetry,
+                }) if telemetry.reply_cut_off => format!("limit:{raw_content}"),
                 Ok(CuaStreamOutcome::Completed { raw_content, .. }) => {
                     format!("completed:{raw_content}")
                 }
