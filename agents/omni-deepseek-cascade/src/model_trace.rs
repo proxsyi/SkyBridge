@@ -33,7 +33,7 @@ pub struct CuaTurnTraceRecord {
     pub peer_errors: Vec<String>,
 }
 
-/// Thin per-session tracer wrapper delegating all storage, redaction, MP4/AAC compression,
+/// Delegates trace storage, redaction, screen video encoding,
 /// and pruning to `sky_bridge_server_kit::SessionTracer`.
 #[derive(Clone)]
 pub struct SessionModelTracer {
