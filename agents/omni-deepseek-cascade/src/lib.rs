@@ -201,6 +201,174 @@ mod tests {
         }
     }
 
+    /// The app dies in the middle of a task and connects again before the server has noticed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_reconnecting_never_resumes_the_interrupted_task() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        // The first goal clicks forever. The second clicks once and finishes.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let mut bodies = seen.lock().unwrap();
+                let second = bodies.iter().filter(|b| b.contains("Second goal")).count();
+                let reply = if body.contains("Second goal") && second > 0 {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"move500,500\\nclick left\\n\"}}]}\n\n"
+                };
+                bodies.push(body);
+                let items = vec![(20, reply), (0, "data: [DONE]\n\n")];
+                async move {
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 10_000,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let connect = |executor: &Arc<RecordingActionExecutor>, snapshot| {
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{addr}"),
+                    state_snapshot: snapshot,
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+        };
+        let camera = |sim: Arc<SkyBridgeSimClient>| async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        };
+
+        // The first app runs apart from the server, so it can stop without saying goodbye.
+        let first_app = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let first_actions = Arc::new(RecordingActionExecutor::default());
+        let first = first_app
+            .spawn(connect(&first_actions, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let first_id = first.session_id().to_owned();
+        let first = Arc::new(first);
+        first_app.spawn(camera(first.clone()));
+        first.send_text_prompt("First goal").await.unwrap();
+        for _ in 0..200 {
+            if !first_actions.clicks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(!first_actions.clicks.lock().unwrap().is_empty());
+        drop(first);
+        first_app.shutdown_background();
+
+        let interrupted = sky_bridge_protocol::TaskRecord::new_active(
+            1,
+            "First goal",
+            "First goal",
+            sky_bridge_protocol::TaskSource::Typed,
+            None,
+        );
+        let snapshot = sky_bridge_protocol::TaskStateSnapshot {
+            revision: 1,
+            next_task_id: 2,
+            tasks: vec![interrupted],
+            ..Default::default()
+        };
+        let actions = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(connect(&actions, Some(snapshot)).await.unwrap());
+        let video = tokio::spawn(camera(sim.clone()));
+
+        // The old session ends by itself, and until then nothing of it reaches the new one.
+        let gone = std::time::Instant::now();
+        let mut old = lifecycle_events(&first_id);
+        while !old.iter().any(|event| event["stage"] == "session_closed") {
+            assert!(
+                gone.elapsed() < Duration::from_secs(30),
+                "the old session never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            old = lifecycle_events(&first_id);
+        }
+        assert_eq!(task_ends(&old, 1), ["cua_task_cancelled session_closed"]);
+        let requests = bodies.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(bodies.lock().unwrap().len(), requests, "the old task still runs");
+        assert!(actions.updates.lock().await.is_empty());
+        let mut closed_old_task = false;
+        while let Ok(event) = sim.server_events_rx.lock().await.try_recv() {
+            if let ServerWireEvent::MemoryUpdate {
+                update: Some(update),
+                ..
+            } = event
+            {
+                closed_old_task |= update
+                    .upsert_tasks
+                    .iter()
+                    .any(|task| task.id == 1 && task.state == TaskState::Done);
+            }
+        }
+        assert!(closed_old_task, "the app still shows the old task as running");
+
+        // A new instruction starts from the new screen and knows nothing of the old task.
+        sim.send_text_prompt("Second goal").await.unwrap();
+        for _ in 0..200 {
+            if !task_ends(&lifecycle_events(sim.session_id()), 2).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            task_ends(&lifecycle_events(sim.session_id()), 2),
+            ["cua_task_completed model_finished"]
+        );
+        assert_eq!(actions.clicks.lock().unwrap().len(), 1);
+        assert!(bodies.lock().unwrap()[requests..]
+            .iter()
+            .all(|body| !body.contains("First goal")));
+        video.abort();
+        server_task.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_replaced_and_closed_tasks_end_exactly_once() {
         capture_logs();
