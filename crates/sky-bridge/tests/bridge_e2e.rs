@@ -161,6 +161,36 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
     let vault_a = status1["active_vault_profile"].as_str().unwrap().to_owned();
     assert!(vault_a.starts_with("custom_"));
 
+    // `/admin/v1/resources` returns only these fields, and CPU percent from the second request.
+    let mut resources = Vec::new();
+    for _ in 0..2 {
+        let body: Value = http_client
+            .get(format!("http://{}/admin/v1/resources", daemon.admin_addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resources.push(body);
+    }
+    let fields = |body: &Value| {
+        let mut names: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        names.sort_unstable();
+        names
+    };
+    let mut expected = vec!["ok", "unix_ms"];
+    if cfg!(target_os = "macos") {
+        expected.extend(["cpu_time_ms", "physical_footprint_bytes", "resident_bytes"]);
+    }
+    expected.sort_unstable();
+    assert_eq!(fields(&resources[0]), expected);
+    if cfg!(target_os = "macos") {
+        expected.push("cpu_percent");
+        expected.sort_unstable();
+    }
+    assert_eq!(fields(&resources[1]), expected);
+
     // Connect simulated `Skydive.app` over Bridge SOCKS5 -> TLS (`chatgpt.com`) -> Agent Server A
     let exec1 = Arc::new(RecordingActionExecutor::default());
     let sim1 = SkyBridgeSimClient::connect(

@@ -12,6 +12,7 @@ pub mod events;
 pub mod h264_sei;
 pub mod og_compiler;
 pub mod proxy;
+pub mod session_traffic;
 pub mod sim_client;
 pub mod task_store;
 pub mod webrtc_peer;
