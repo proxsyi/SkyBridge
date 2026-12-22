@@ -192,12 +192,23 @@ impl Segmenter {
 }
 
 #[derive(Deserialize)]
-struct HelperReply {
-    #[serde(default)]
-    ready: bool,
-    id: Option<u32>,
-    text: Option<String>,
-    error: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+enum HelperReply {
+    Ready { ready: bool },
+    Error { error: String },
+    // Only the bundled helper's exact final shape is executable. A queued preview
+    // can reach us after end_speech has already registered the same id.
+    Final { id: u32, text: String },
+}
+
+impl HelperReply {
+    fn parse(line: &str) -> Option<Self> {
+        // Serde can also decode struct variants from positional arrays.
+        if !line.trim_start().starts_with('{') {
+            return None;
+        }
+        serde_json::from_str(line).ok()
+    }
 }
 
 struct Helper {
@@ -242,7 +253,7 @@ impl Helper {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(reply) = serde_json::from_str(&line) {
+                if let Some(reply) = HelperReply::parse(&line) {
                     if tx.send(reply).await.is_err() {
                         break;
                     }
@@ -433,23 +444,29 @@ impl LocalSpeech {
 
     /// Returns the text when it is still wanted and recent enough to act on.
     fn accept(&mut self, reply: HelperReply) -> Option<(u32, String)> {
-        if let Some(error) = reply.error {
-            warn!(
-                error_bytes = error.len(),
-                "speech helper reported a problem"
-            );
-        }
-        if reply.ready {
-            if let Some(helper) = self.helper.as_mut() {
-                helper.ready = true;
+        let (id, text) = match reply {
+            HelperReply::Error { error } => {
+                warn!(
+                    error_bytes = error.len(),
+                    "speech helper reported a problem"
+                );
+                return None;
             }
-            self.waiting
-                .retain(|waiting| waiting.ended.elapsed() <= MAX_RESULT_AGE);
-        }
-        let id = reply.id?;
+            HelperReply::Ready { ready } => {
+                if ready {
+                    if let Some(helper) = self.helper.as_mut() {
+                        helper.ready = true;
+                    }
+                    self.waiting
+                        .retain(|waiting| waiting.ended.elapsed() <= MAX_RESULT_AGE);
+                }
+                return None;
+            }
+            HelperReply::Final { id, text } => (id, text),
+        };
         let index = self.waiting.iter().position(|waiting| waiting.id == id)?;
         let ended = self.waiting.remove(index)?.ended;
-        let text = reply.text?.trim().to_owned();
+        let text = text.trim().to_owned();
         self.failures = 0;
         let elapsed = ended.elapsed();
         if elapsed > MAX_RESULT_AGE {
@@ -556,6 +573,39 @@ pub(crate) fn is_stop_instruction(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_reply_is_not_a_transcript() {
+        assert!(HelperReply::parse(r#"[7,"send"]"#).is_none());
+    }
+
+    #[test]
+    fn partial_cannot_consume_the_pending_final() {
+        let now = Instant::now();
+        let mut speech = LocalSpeech {
+            session_id: "test".into(),
+            path: PathBuf::new(),
+            helper: None,
+            failures: 0,
+            segmenter: Segmenter::new(),
+            id: 8,
+            started: None,
+            waiting: VecDeque::from([Waiting {
+                id: 7,
+                ended: now,
+                asked: now,
+            }]),
+            restart_at: None,
+            warned_loading: false,
+            last_audio: now,
+        };
+        let mut receive =
+            |line: &str| HelperReply::parse(line).and_then(|reply| speech.accept(reply));
+        assert_eq!(receive(r#"{"id":7,"text":"send","final":false}"#), None);
+        let correction = r#"{"id":7,"text":"send nothing"}"#;
+        assert_eq!(receive(correction), Some((7, "send nothing".into())));
+        assert_eq!(receive(correction), None);
+    }
 
     #[test]
     fn segments_speech_and_learns_steady_noise() {
