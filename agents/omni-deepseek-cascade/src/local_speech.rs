@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
+use sky_bridge_server_kit::unix_now_ms;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,7 +52,8 @@ enum Command {
 /// Receives finished instructions. The next one waits until this returns.
 #[async_trait]
 pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
-    async fn on_spoken_instruction(&self, text: String);
+    /// `utterance` is the number of this piece of speech in the session.
+    async fn on_spoken_instruction(&self, utterance: u32, text: String);
 }
 
 /// Handle to the speech task of one session.
@@ -60,9 +62,13 @@ pub(crate) struct LocalSpeechClient {
 }
 
 impl LocalSpeechClient {
-    pub(crate) fn spawn(helper: PathBuf, handler: Arc<dyn SpokenInstructionHandler>) -> Self {
+    pub(crate) fn spawn(
+        session_id: String,
+        helper: PathBuf,
+        handler: Arc<dyn SpokenInstructionHandler>,
+    ) -> Self {
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run_local_speech(helper, handler, receiver));
+        tokio::spawn(run_local_speech(session_id, helper, handler, receiver));
         Self { commands }
     }
 
@@ -276,11 +282,14 @@ struct Waiting {
 }
 
 struct LocalSpeech {
+    session_id: String,
     path: PathBuf,
     helper: Option<Helper>,
     failures: u32,
     segmenter: Segmenter,
     id: u32,
+    /// The newest speech that started, and when.
+    started: Option<(u32, Instant)>,
     /// Finished speech still waiting for text, oldest first.
     waiting: VecDeque<Waiting>,
     restart_at: Option<Instant>,
@@ -355,7 +364,12 @@ impl LocalSpeech {
         }
         for segment in self.segmenter.push(samples) {
             match segment {
-                Segment::Audio(samples) => self.send(b'a', &samples).await,
+                Segment::Audio(samples) => {
+                    if self.started.map(|(id, _)| id) != Some(self.id) {
+                        self.speech_started();
+                    }
+                    self.send(b'a', &samples).await;
+                }
                 Segment::End => self.end_speech().await,
                 Segment::TooLong => {
                     warn!("ignored speech that was too long to be one instruction");
@@ -369,8 +383,27 @@ impl LocalSpeech {
         }
     }
 
+    fn speech_started(&mut self) {
+        self.started = Some((self.id, self.last_audio));
+        info!(
+            stage = "local_speech_started",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance = self.id,
+            "speech started"
+        );
+    }
+
     async fn end_speech(&mut self) {
         self.segmenter.reset();
+        info!(
+            stage = "local_speech_ended",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance = self.id,
+            speech_ms = self.started.map(|(_, at)| (self.last_audio - at).as_millis() as u64),
+            "speech ended"
+        );
         self.waiting.push_back(Waiting {
             id: self.id,
             ended: self.last_audio,
@@ -400,7 +433,7 @@ impl LocalSpeech {
     }
 
     /// Returns the text when it is still wanted and recent enough to act on.
-    fn accept(&mut self, reply: HelperReply) -> Option<String> {
+    fn accept(&mut self, reply: HelperReply) -> Option<(u32, String)> {
         if let Some(error) = reply.error {
             warn!(%error, "speech helper reported a problem");
         }
@@ -429,24 +462,31 @@ impl LocalSpeech {
         }
         info!(
             stage = "local_speech_final",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance = id,
+            text_chars = text.chars().count(),
             elapsed_ms = elapsed.as_millis() as u64,
             "speech recognized"
         );
-        Some(text)
+        Some((id, text))
     }
 }
 
 async fn run_local_speech(
+    session_id: String,
     path: PathBuf,
     handler: Arc<dyn SpokenInstructionHandler>,
     mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
     let mut speech = LocalSpeech {
+        session_id,
         path,
         helper: None,
         failures: 0,
         segmenter: Segmenter::new(),
         id: 1,
+        started: None,
         waiting: VecDeque::new(),
         restart_at: None,
         warned_loading: false,
@@ -468,8 +508,8 @@ async fn run_local_speech(
             },
             reply = next_reply(&mut speech.helper) => match reply {
                 Some(reply) => {
-                    if let Some(text) = speech.accept(reply) {
-                        handler.on_spoken_instruction(text).await;
+                    if let Some((utterance, text)) = speech.accept(reply) {
+                        handler.on_spoken_instruction(utterance, text).await;
                     }
                 }
                 None => speech.helper_failed("the helper exited"),

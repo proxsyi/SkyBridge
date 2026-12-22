@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
@@ -46,6 +46,7 @@ use crate::events::{
     SessionCloseReason, TaskRecord, known_event_names,
 };
 use crate::h264_sei::{DecodedVideoFrame, FrameBuffer, H264AccessUnitDecoder, H264RtpDepacketizer};
+use crate::og_compiler::TurnCommandTimes;
 use crate::task_store::TaskStateStore;
 use crate::{GatewayConfig, SessionHandle, SkyBridgeAgentBackend, SkyBridgeSessionHandler};
 
@@ -53,6 +54,7 @@ pub(crate) struct PendingBatchWaiter {
     pub(crate) expected_ids: Vec<String>,
     pub(crate) collected_results: Vec<CommandResultItem>,
     pub(crate) tx: oneshot::Sender<CommandBatchOutcome>,
+    pub(crate) times: Option<Arc<TurnCommandTimes>>,
 }
 
 pub(crate) struct SessionInner {
@@ -80,12 +82,15 @@ pub(crate) struct SessionInner {
 
 const NTP_UNIX_EPOCH_OFFSET_MS: i64 = 2_208_988_800_000;
 
-fn current_ntp_ms() -> i64 {
-    let unix_ms = SystemTime::now()
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    unix_ms.saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
+        .unwrap_or(0)
+}
+
+fn current_ntp_ms() -> i64 {
+    unix_now_ms().saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
 }
 
 /// Extract the remote client's primary video media SSRC from its SDP Offer (`m=video` section).
@@ -190,6 +195,7 @@ impl SessionInner {
         &self,
         updates: Vec<CommandUpdate>,
         wait_for_results: bool,
+        times: Option<Arc<TurnCommandTimes>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
@@ -251,6 +257,7 @@ impl SessionInner {
                     expected_ids,
                     collected_results: Vec::new(),
                     tx,
+                    times: times.clone(),
                 },
             );
             Some(rx)
@@ -277,11 +284,15 @@ impl SessionInner {
             "Outbound skydive-events computer.commands"
         );
         dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        let sent_at = Instant::now();
         if let Err(e) = self.dc.send_text(json).await {
             if has_terminal && wait_for_results {
                 self.pending_batches.lock().await.remove(&batch_seq);
             }
             bail!("failed sending computer.commands batch_seq={batch_seq}: {e}");
+        }
+        if let Some(times) = times {
+            let _ = times.sent.set(sent_at);
         }
 
         Ok((batch_seq, rx))
@@ -336,7 +347,7 @@ impl SessionInner {
             input_video_capture_ntp_ms: Some(ntp_ms),
             command: CommandPayload::Inspect {},
         };
-        let _ = self.send_command_updates(vec![update], false).await?;
+        let _ = self.send_command_updates(vec![update], false, None).await?;
         Ok(())
     }
 
@@ -373,7 +384,7 @@ impl SessionInner {
         self.pending_batches.lock().await.clear();
 
         if !updates.is_empty() && self.dc_open.load(Ordering::Acquire) {
-            if let Err(err) = self.send_command_updates(updates, false).await {
+            if let Err(err) = self.send_command_updates(updates, false, None).await {
                 if need_release {
                     // The release did not go out, so let a later abort try again.
                     *self.open_press.lock().unwrap() = Some(String::new());
@@ -937,6 +948,12 @@ pub async fn accept_webrtc_session(
                 let mime = track.codec().capability.mime_type.clone();
                 debug!(session_id = %inner_t.session_id, mime = %mime, "Remote WebRTC RTP track started");
                 if mime.eq_ignore_ascii_case(MIME_TYPE_OPUS) {
+                    info!(
+                        stage = "microphone_started",
+                        unix_ms = unix_now_ms(),
+                        session_id = %inner_t.session_id,
+                        "first microphone audio arrived"
+                    );
                     tokio::spawn(run_inbound_opus_worker(track, inner_t, handler_t));
                 } else if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
                     inner_t
@@ -957,7 +974,13 @@ pub async fn accept_webrtc_session(
             let inner_s = Arc::clone(&inner_state);
             let handler_s = Arc::clone(&handler_state);
             Box::pin(async move {
-                info!(session_id = %inner_s.session_id, ?state, "WebRTC PeerConnection state changed");
+                info!(
+                    stage = "connection_state",
+                    unix_ms = unix_now_ms(),
+                    session_id = %inner_s.session_id,
+                    ?state,
+                    "WebRTC PeerConnection state changed"
+                );
                 if state == RTCPeerConnectionState::Connected
                     && inner_s.frames.latest_unfiltered().is_none()
                 {
@@ -1004,6 +1027,8 @@ pub async fn accept_webrtc_session(
                     return;
                 }
                 info!(
+                    stage = "session_ready",
+                    unix_ms = unix_now_ms(),
                     session_id = %inner_o.session_id,
                     ?requested_state_revision,
                     "DataChannel dcid=0 opened; sent session.created"
@@ -1145,6 +1170,9 @@ async fn handle_datachannel_message(
                 if let Some(seq) = matched_seq {
                     effective_batch_seq = seq;
                     let should_complete = if let Some(waiter) = pending.get_mut(&seq) {
+                        if let Some(times) = &waiter.times {
+                            let _ = times.result.set(Instant::now());
+                        }
                         for item in &results {
                             if let Some(existing) = waiter
                                 .collected_results
@@ -1489,6 +1517,8 @@ async fn run_inbound_h264_worker(
                     if !logged_first_frame {
                         logged_first_frame = true;
                         info!(
+                            stage = "first_screen_frame",
+                            unix_ms = unix_now_ms(),
                             session_id = %inner.session_id,
                             width = frame.width,
                             height = frame.height,
