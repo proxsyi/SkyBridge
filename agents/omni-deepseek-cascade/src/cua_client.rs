@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Unified CUA streaming client supporting both OpenAI-compatible endpoints
@@ -46,6 +47,17 @@ impl CuaClient {
         }
     }
 
+    /// How long to wait before the next request after this many failed ones in a row.
+    /// `None` means no attempts are left, so each list allows one request more than it has waits.
+    pub fn retry_wait(&self, failed_requests: usize) -> Option<Duration> {
+        let waits_ms: &[u64] = match self {
+            Self::OpenAiCompat(_) => &[400, 800, 1400, 2000, 2800, 3600, 4500],
+            Self::Anthropic(_) => &[400, 900, 1600, 2600, 4000],
+        };
+        let wait_ms = waits_ms.get(failed_requests.checked_sub(1)?)?;
+        Some(Duration::from_millis(*wait_ms))
+    }
+
     pub fn build_request_body_with_thinking(
         &self,
         messages: Vec<Value>,
@@ -57,6 +69,8 @@ impl CuaClient {
         }
     }
 
+    /// Makes one request. A failure worth another request is a `RetryableRequestError`, and the
+    /// caller must take a new screen frame before it tries again.
     pub async fn stream_turn_with_thinking<S>(
         &self,
         turn_index: usize,
@@ -288,6 +302,11 @@ pub enum CuaStreamOutcome {
         telemetry: CuaTurnTelemetry,
     },
 }
+
+/// The request failed before any reply text, in a way that may pass. Holds the redacted error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RetryableRequestError(pub String);
 
 #[derive(Clone, Debug)]
 struct CompletedCuaTurn {

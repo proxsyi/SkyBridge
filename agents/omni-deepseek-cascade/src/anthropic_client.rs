@@ -6,26 +6,18 @@
 //! tracks prompt/cache/output token telemetry.
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
-use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
+use crate::cua_client::{
+    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RetryableRequestError,
+};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::debug;
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const MAX_PRE_STREAM_ATTEMPTS: usize = 6;
-const RETRY_BACKOFF_SCHEDULE_MS: [u64; 5] = [400, 900, 1600, 2600, 4000];
-
-fn retry_backoff_for_attempt(attempt: usize) -> Duration {
-    let ms = RETRY_BACKOFF_SCHEDULE_MS
-        .get(attempt)
-        .copied()
-        .unwrap_or(4000);
-    Duration::from_millis(ms)
-}
 
 #[derive(Clone)]
 pub struct AnthropicCuaClient {
@@ -164,97 +156,44 @@ impl AnthropicCuaClient {
         }
 
         let body = self.build_request_body(messages);
-        let response = 'retry: {
-            let mut last_err: Option<anyhow::Error> = None;
-            for attempt in 0..MAX_PRE_STREAM_ATTEMPTS {
-                let send_fut = self
-                    .http
-                    .post(&self.endpoint_url)
-                    .headers(headers.clone())
-                    .json(&body)
-                    .send();
-
-                let send_res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        telemetry.total_ms = elapsed_ms(started_at);
-                        return Ok(CuaStreamOutcome::Cancelled {
-                            partial_content: String::new(),
-                            telemetry,
-                        });
-                    }
-                    res = send_fut => res,
-                };
-
-                match send_res {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.is_success() {
-                            break 'retry resp;
-                        }
-                        let err_body = resp.text().await.unwrap_or_default();
-                        let scrubbed = self.redact(&err_body);
-                        let code = status.as_u16();
-                        let is_retryable =
-                            code == 429 || code == 408 || code == 529 || status.is_server_error();
-                        let err = anyhow::anyhow!("Anthropic CUA HTTP {code} error: {scrubbed}");
-                        if !is_retryable || attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
-                            return Err(err);
-                        }
-                        let backoff = retry_backoff_for_attempt(attempt);
-                        warn!(
-                            turn = turn_index,
-                            attempt = attempt + 1,
-                            http_status = code,
-                            backoff_ms = backoff.as_millis() as u64,
-                            error = %scrubbed,
-                            "transient Anthropic CUA HTTP status; backing off and retrying"
-                        );
-                        last_err = Some(err);
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                telemetry.total_ms = elapsed_ms(started_at);
-                                return Ok(CuaStreamOutcome::Cancelled {
-                                    partial_content: String::new(),
-                                    telemetry,
-                                });
-                            }
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                    }
-                    Err(transport_err) => {
-                        let scrubbed =
-                            self.redact(&transport_err.without_url().to_string());
-                        let err = anyhow::anyhow!("Anthropic CUA HTTP request to {} failed: {scrubbed}", loggable_url(&self.endpoint_url));
-                        if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
-                            return Err(err);
-                        }
-                        let backoff = retry_backoff_for_attempt(attempt);
-                        warn!(
-                            turn = turn_index,
-                            attempt = attempt + 1,
-                            backoff_ms = backoff.as_millis() as u64,
-                            error = %scrubbed,
-                            "transient Anthropic CUA transport error; backing off and retrying"
-                        );
-                        last_err = Some(err);
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                telemetry.total_ms = elapsed_ms(started_at);
-                                return Ok(CuaStreamOutcome::Cancelled {
-                                    partial_content: String::new(),
-                                    telemetry,
-                                });
-                            }
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                    }
-                }
+        let send_fut = self
+            .http
+            .post(&self.endpoint_url)
+            .headers(headers)
+            .json(&body)
+            .send();
+        let send_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                telemetry.total_ms = elapsed_ms(started_at);
+                return Ok(CuaStreamOutcome::Cancelled {
+                    partial_content: String::new(),
+                    telemetry,
+                });
             }
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Anthropic CUA retry exhausted")));
+            res = send_fut => res,
         };
+        let response = send_res.map_err(|err| {
+            let scrubbed = self.redact(&err.without_url().to_string());
+            RetryableRequestError(format!(
+                "Anthropic CUA HTTP request to {} failed: {scrubbed}",
+                loggable_url(&self.endpoint_url)
+            ))
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            let error = format!(
+                "Anthropic CUA HTTP {} error: {}",
+                status.as_u16(),
+                self.redact(&err_body)
+            );
+            // Server errors include Anthropic's own 529 (overloaded).
+            if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                return Err(RetryableRequestError(error).into());
+            }
+            anyhow::bail!(error);
+        }
 
         let mut byte_stream = response.bytes_stream();
         let mut sse_buffer = Vec::<u8>::with_capacity(4096);

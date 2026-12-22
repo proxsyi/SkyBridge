@@ -81,6 +81,8 @@ The agent uses one main vision model and takes typed instructions. To speak inst
 
 To log the server's own CPU, memory and WebRTC traffic, see [resource usage](docs/resource-usage.md).
 
+For what happens when a connection is lost, see [lost connections](docs/reconnection.md).
+
 To keep an agent's history in the Trajectory Inspector of an app installed in `/Applications` on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
 
 </details>
