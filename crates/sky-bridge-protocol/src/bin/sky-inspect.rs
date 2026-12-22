@@ -84,6 +84,8 @@ struct Row {
     bytes: u64,
     kind: &'static str,
     batch_seq: Option<u64>,
+    /// Inside `--from-ms` and `--to-ms`.
+    in_range: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -127,7 +129,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static s
     fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
         match slot.replace(value) {
             None => Ok(()),
-            Some(_) => Err("An option that takes one value was given twice"),
+            Some(_) => Err("An option was repeated or conflicts with another"),
         }
     }
 
@@ -197,7 +199,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static s
     }
 }
 
-/// Validates every row in file order and passes on those inside the time range.
+/// Validates every row in file order and passes it on, marked with whether it is in range.
 fn read_rows(
     mut input: impl BufRead,
     options: &Options,
@@ -241,9 +243,8 @@ fn read_rows(
             clock_steps += 1;
         }
         let offset = i128::from(ts) - i128::from(*first.get_or_insert(ts));
-        if from.is_some_and(|from| offset < from) || to.is_some_and(|to| offset > to) {
-            continue;
-        }
+        let in_range =
+            from.is_none_or(|from| offset >= from) && to.is_none_or(|to| offset <= to);
         let batch_seq = match kind {
             "computer.commands" | "computer.command.results" => {
                 serde_json::from_slice::<BatchRecord>(&buf)
@@ -260,13 +261,15 @@ fn read_rows(
             bytes: record.bytes,
             kind,
             batch_seq,
+            in_range,
         })?;
     }
 }
 
 fn print_rows(input: impl BufRead, mut out: impl Write, options: &Options) -> io::Result<()> {
     read_rows(input, options, |row| {
-        if options.direction.is_some_and(|d| d != row.direction)
+        if !row.in_range
+            || options.direction.is_some_and(|d| d != row.direction)
             || (!options.kinds.is_empty() && !options.kinds.contains(&row.kind))
             || (options.only_unknown && row.kind != "unknown")
         {
@@ -295,6 +298,7 @@ fn print_rows(input: impl BufRead, mut out: impl Write, options: &Options) -> io
 struct Sent {
     ts: u64,
     clock_steps: u64,
+    in_range: bool,
 }
 
 impl From<&Row> for Sent {
@@ -302,11 +306,13 @@ impl From<&Row> for Sent {
         Self {
             ts: row.ts,
             clock_steps: row.clock_steps,
+            in_range: row.in_range,
         }
     }
 }
 
-/// Response times, plus the reason for every request or reply that was not timed.
+/// Response times, plus the reason for every request or reply that was not timed. Rows outside
+/// the range are never counted, but they still decide which pairs are certain.
 #[derive(Default)]
 struct Responses {
     times_us: Vec<u64>,
@@ -323,7 +329,11 @@ struct Responses {
 
 impl Responses {
     fn pair(&mut self, sent: Sent, reply: &Row) {
-        if sent.clock_steps != reply.clock_steps {
+        if !(sent.in_range && reply.in_range) {
+            // At most one side is in range, and only that side is reported.
+            self.requests_without_reply += u64::from(sent.in_range);
+            self.replies_without_request += u64::from(reply.in_range);
+        } else if sent.clock_steps != reply.clock_steps {
             self.clock_backwards += 1;
         } else if self.times_us.len() == SAMPLE_LIMIT {
             self.over_limit += 1;
@@ -348,24 +358,26 @@ impl TypedInput {
             self.only = Some(row.into());
         } else {
             // The input that was waiting alone becomes ambiguous too.
-            self.responses.requests_ambiguous += 1 + u64::from(self.only.take().is_some());
+            self.responses.requests_ambiguous += u64::from(row.in_range)
+                + u64::from(self.only.take().is_some_and(|sent| sent.in_range));
         }
     }
 
     fn reply(&mut self, row: &Row) {
         if self.waiting == 0 {
-            self.responses.replies_without_request += 1;
+            self.responses.replies_without_request += u64::from(row.in_range);
             return;
         }
         self.waiting -= 1;
         match self.only.take() {
             Some(sent) => self.responses.pair(sent, row),
-            None => self.responses.replies_ambiguous += 1,
+            None => self.responses.replies_ambiguous += u64::from(row.in_range),
         }
     }
 
     fn finish(mut self) -> Responses {
-        self.responses.requests_without_reply += u64::from(self.only.is_some());
+        self.responses.requests_without_reply +=
+            u64::from(self.only.is_some_and(|sent| sent.in_range));
         self.responses
     }
 }
@@ -389,19 +401,20 @@ impl Commands {
     fn request(&mut self, row: &Row) {
         self.numbered |= row.batch_seq.is_some();
         let Some(seq) = row.batch_seq.filter(|&seq| seq != 0) else {
-            self.responses.requests_without_number += 1;
+            self.responses.requests_without_number += u64::from(row.in_range);
             return;
         };
         if let Some(batch) = self.batches.get_mut(&seq) {
-            self.responses.requests_ambiguous += 1 + u64::from(matches!(batch, Batch::Waiting(_)));
+            self.responses.requests_ambiguous += u64::from(row.in_range)
+                + u64::from(matches!(batch, Batch::Waiting(sent) if sent.in_range));
             *batch = Batch::Reused;
             return;
         }
         self.batches.insert(seq, Batch::Waiting(row.into()));
         // Numbers only go up within a session, so the lowest is the oldest.
         if self.batches.len() > BATCH_LIMIT {
-            if let Some((_, Batch::Waiting(_))) = self.batches.pop_first() {
-                self.responses.over_limit += 1;
+            if let Some((_, Batch::Waiting(sent))) = self.batches.pop_first() {
+                self.responses.over_limit += u64::from(sent.in_range);
             }
         }
     }
@@ -410,13 +423,13 @@ impl Commands {
         self.numbered |= row.batch_seq.is_some();
         // Zero means the client did not say which batch the results belong to.
         let Some(seq) = row.batch_seq.filter(|&seq| seq != 0) else {
-            self.responses.replies_without_number += 1;
+            self.responses.replies_without_number += u64::from(row.in_range);
             return;
         };
         match self.batches.get_mut(&seq) {
-            None => self.responses.replies_without_request += 1,
-            Some(Batch::Answered) => self.responses.replies_repeated += 1,
-            Some(Batch::Reused) => self.responses.replies_ambiguous += 1,
+            None => self.responses.replies_without_request += u64::from(row.in_range),
+            Some(Batch::Answered) => self.responses.replies_repeated += u64::from(row.in_range),
+            Some(Batch::Reused) => self.responses.replies_ambiguous += u64::from(row.in_range),
             Some(batch) => {
                 if let Batch::Waiting(sent) = std::mem::replace(batch, Batch::Answered) {
                     self.responses.pair(sent, row);
@@ -426,7 +439,7 @@ impl Commands {
     }
 
     fn finish(mut self) -> (Responses, bool) {
-        let waiting = |batch: &&Batch| matches!(batch, Batch::Waiting(_));
+        let waiting = |batch: &&Batch| matches!(batch, Batch::Waiting(sent) if sent.in_range);
         self.responses.requests_without_reply +=
             self.batches.values().filter(waiting).count() as u64;
         let r = &self.responses;
@@ -449,12 +462,6 @@ fn summary(input: impl BufRead, mut out: impl Write, options: &Options) -> io::R
     let mut typed = TypedInput::default();
     let mut commands = Commands::default();
     read_rows(input, options, |row| {
-        let total = totals.entry((row.direction, row.kind)).or_default();
-        total.0 += 1;
-        total.1 += u128::from(row.bytes);
-        let (low, high) = range.unwrap_or((row.ts, row.ts));
-        range = Some((low.min(row.ts), high.max(row.ts)));
-        steps = Some((steps.map_or(row.clock_steps, |s| s.0), row.clock_steps));
         match row.kind {
             "input.text.append" => typed.request(&row),
             "input.accepted" => typed.reply(&row),
@@ -462,6 +469,15 @@ fn summary(input: impl BufRead, mut out: impl Write, options: &Options) -> io::R
             "computer.command.results" => commands.reply(&row),
             _ => {}
         }
+        if !row.in_range {
+            return Ok(());
+        }
+        let total = totals.entry((row.direction, row.kind)).or_default();
+        total.0 += 1;
+        total.1 += u128::from(row.bytes);
+        let (low, high) = range.unwrap_or((row.ts, row.ts));
+        range = Some((low.min(row.ts), high.max(row.ts)));
+        steps = Some((steps.map_or(row.clock_steps, |s| s.0), row.clock_steps));
         Ok(())
     })?;
 
@@ -538,7 +554,9 @@ fn compare(inputs: [BufReader<File>; 2], mut out: impl Write, options: &Options)
     let mut totals = BTreeMap::<_, [u64; 2]>::new();
     for (index, input) in inputs.into_iter().enumerate() {
         read_rows(input, options, |row| {
-            totals.entry((row.direction, row.kind)).or_default()[index] += 1;
+            if row.in_range {
+                totals.entry((row.direction, row.kind)).or_default()[index] += 1;
+            }
             Ok(())
         })?;
     }
@@ -705,7 +723,7 @@ mod tests {
             (down, "computer.commands"),
             (up, "computer.command.results"),
         );
-        let summarize = |rows: &[(u64, (&str, &str), Option<u64>)]| {
+        let summarize = |args: &[&str], rows: &[(u64, (&str, &str), Option<u64>)]| {
             let input: String = rows
                 .iter()
                 .map(|(ts, (direction, kind), seq)| {
@@ -716,11 +734,11 @@ mod tests {
                 })
                 .collect();
             let mut out = Vec::new();
-            summary(input.as_bytes(), &mut out, &Options::default()).unwrap();
+            summary(input.as_bytes(), &mut out, &options(args).unwrap()).unwrap();
             String::from_utf8(out).unwrap()
         };
 
-        let out = summarize(&[
+        let out = summarize(&[], &[
             (100, accepted, None), // no request
             (200, typed, None),
             (230, accepted, None), // 30
@@ -773,8 +791,29 @@ replies_repeated\t0\t1
         );
 
         // Older recordings have no batch numbers, so nothing is estimated.
-        let old = summarize(&[(1, commands, None), (2, results, None)]);
+        let old = summarize(&[], &[(1, commands, None), (2, results, None)]);
         assert!(old.contains("median_us\t-\tunavailable\n"));
         assert!(old.contains("requests_without_number\t0\t1\n"));
+
+        // Rows before the range are not counted, but still decide which pairs are certain.
+        let late = summarize(
+            &["--from-ms", "1"],
+            &[
+                (0, typed, None),
+                (10, commands, Some(1)),
+                (20, commands, Some(2)),
+                (1000, typed, None), // overlaps the first input
+                (1100, commands, Some(1)), // reuses a number
+                (2000, accepted, None),
+                (2100, results, Some(1)),
+                (2200, results, Some(2)), // answers a request before the range
+                (5000, accepted, None),
+            ],
+        );
+        assert!(late.contains("\nrows\t6\n"));
+        assert!(late.contains("\ncount\t0\t0\n"));
+        assert!(late.contains("\nrequests_ambiguous\t1\t1\n"));
+        assert!(late.contains("\nreplies_without_request\t0\t1\n"));
+        assert!(late.contains("\nreplies_ambiguous\t2\t1\n"));
     }
 }

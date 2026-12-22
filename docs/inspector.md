@@ -32,11 +32,11 @@ JSON Lines holds the same five fields, and the inspector can read it back:
 {"ts_unix_us":4000,"delta_us":2000,"direction":"server_to_client","bytes":30,"event":{"type":"unknown"}}
 ```
 
-It leaves out `batch_seq`, so summarize the original file to get command times.
+It leaves out `batch_seq` and any rows you filtered out, so always summarize the original file, not an export.
 
 ## Summary
 
-`sky-inspect --summary capture.jsonl` prints the event count and total bytes for each direction and type, then the number of rows and unknown events, the length in microseconds from the earliest to the latest timestamp, and how often the timestamp went backwards. Only `--from-ms` and `--to-ms` can be added. A reply is not paired with a request outside the range.
+`sky-inspect --summary capture.jsonl` prints the event count and total bytes for each direction and type, then the number of rows and unknown events, the length in microseconds from the earliest to the latest timestamp, and how often the timestamp went backwards. Only `--from-ms` and `--to-ms` can be added. Rows outside the range are not counted, but they are still used to decide which pairs are certain. A pair is timed only if both rows are in the range.
 
 Response times are the time between two recorded rows, not execution time. The median and 95th percentile use the nearest rank, so each is a time that was recorded.
 
@@ -52,10 +52,10 @@ Everything that was not timed is counted:
 | --- | --- |
 | `pairs_clock_backwards` | Paired, but the timestamp went backwards in between |
 | `requests_over_limit` | Dropped to limit memory |
-| `requests_without_reply` | No matching reply in the file. This is normal for command batches that only hold previews or partial text. |
+| `requests_without_reply` | No matching reply in the file, or it is outside the range. This is normal for command batches that only hold previews or partial text. |
 | `requests_ambiguous`, `replies_ambiguous` | Typed inputs that overlapped, or a batch number that was sent twice |
 | `requests_without_number`, `replies_without_number` | Command rows with no batch number, or batch 0 |
-| `replies_without_request` | No matching request before it in the file, or the request was dropped |
+| `replies_without_request` | No matching request before it in the file, or the request was dropped or is outside the range |
 | `replies_repeated` | Further results for a batch that already had one |
 
 The latest 4096 command batches are remembered, and up to 1,000,000 times are kept for each kind. Files are read one row at a time.
