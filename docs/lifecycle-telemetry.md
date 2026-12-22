@@ -22,7 +22,7 @@ The agent server logs one event for each step of an instruction, from arrival to
 | Action generation | `cua_turn_done` | `first_line_ms` and `emitted_commands`. |
 | Dispatch | `first_command_sent` | First command of the turn. Later ones are only counted. |
 | Acknowledgment | `cua_turn_done` | `first_result_ms` and `command_results`. |
-| End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled` or `failed`. |
+| End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled`, `failed` or `retried` (the model request failed and [can be tried again](reconnection.md)). |
 | End of a task | `cua_task_completed`, `cua_task_failed`, `cua_task_cancelled`, `cua_task_replaced` | Each task logs exactly one of these, with a `reason`. |
 
 Guardian does not exist yet, so it has no event.
@@ -34,7 +34,7 @@ All durations are in milliseconds and come from a clock that never jumps. `unix_
 | Field | Event | Covers |
 | --- | --- | --- |
 | `frame_wait_ms` | `cua_turn_done` | Waiting for a new, steady screen frame and encoding it |
-| `ttft_ms` | `cua_turn_done` | Model request to first response, including retries |
+| `ttft_ms` | `cua_turn_done` | Model request to first response. Covers one attempt, without earlier failed ones. |
 | `first_line_ms` | `cua_turn_done` | Model request to the first complete line of the reply, or the whole reply if it has only one |
 | `stream_span_ms` | `cua_turn_done` | First response to the end of the reply |
 | `total_ms` | `cua_turn_done` | Model request to the end of the reply |
@@ -65,6 +65,8 @@ All durations are in milliseconds and come from a clock that never jumps. `unix_
 - A task has no end event if the server itself stops or crashes.
 
 When a task is cancelled or replaced, the `cua_turn_done` of its last turn can come just after the task's end. `turn` counts through the whole session, but a number can repeat, such as after a turn that finished a task, was cancelled or returned nothing. Match turns on `task_id` and `turn` together.
+
+A failed model request logs its own `cua_turn_start` and a `cua_turn_done` with outcome `retried`. The next attempt has the same `task_id` and `turn`. The wait between two attempts is in neither event. If the task ends during that wait, `retried` is its last outcome.
 
 ## Privacy
 

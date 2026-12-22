@@ -1,8 +1,8 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, REPLY_CUT_OFF_NOTICE,
-    UNACTED_FINISH_NOTICE,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, RetryableRequestError, EMPTY_REPLY_NOTICE,
+    REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{is_stop_instruction, LocalSpeechClient, SpokenInstructionHandler};
@@ -568,7 +568,16 @@ impl SessionOrchestrator {
         let mut is_verification = false;
         let mut asked_to_confirm_finish = false;
 
-        for _step in 0..max_turns {
+        let mut turns = 0usize;
+        // Failed requests in a row. Trying one again is still the same turn.
+        let mut failed_requests = 0usize;
+        // A retry needs a frame newer than this one.
+        let mut retry_after_ntp_ms: Option<i64> = None;
+
+        while failed_requests > 0 || turns < max_turns {
+            if failed_requests == 0 {
+                turns += 1;
+            }
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -596,7 +605,11 @@ impl SessionOrchestrator {
 
             let sampled = match self
                 .sampler
-                .sample_turn_frame(&self.handle, prev_turn_ntp_ms, &cancel)
+                .sample_turn_frame(
+                    &self.handle,
+                    prev_turn_ntp_ms.max(retry_after_ntp_ms),
+                    &cancel,
+                )
                 .await
             {
                 Ok(Some(sampled)) => sampled,
@@ -640,7 +653,9 @@ impl SessionOrchestrator {
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
                 let (p, u, m) = history.build_messages(&cua_frame);
-                st.turn_peer_errors.clear();
+                if failed_requests == 0 {
+                    st.turn_peer_errors.clear();
+                }
 
                 (subgoal, enable_thinking, p, u, m)
             };
@@ -695,10 +710,22 @@ impl SessionOrchestrator {
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
+                    let retry_wait = if err.is::<RetryableRequestError>() {
+                        failed_requests += 1;
+                        self.cua.retry_wait(failed_requests)
+                    } else {
+                        None
+                    };
                     if let (Some(tracer), Some(req_body)) =
                         (self.tracer.as_ref(), trace_req_body.clone())
                     {
                         let scrubbed_err = self.config.redact(&err.to_string());
+                        // The viewer marks a session as failed if any status starts with `error`.
+                        let status = if retry_wait.is_some() {
+                            "retried"
+                        } else {
+                            "error"
+                        };
                         tracer.record_cua_turn(CuaTurnTraceRecord {
                             unix_ms: turn_started_unix_ms,
                             task_id,
@@ -709,18 +736,46 @@ impl SessionOrchestrator {
                             frame: cua_frame.clone(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
-                            status: format!("error: {scrubbed_err}"),
+                            status: format!("{status}: {scrubbed_err}"),
                             raw_response_content: String::new(),
                             telemetry: None,
                             client_execution_outcome: "http_or_stream_error".to_owned(),
                             peer_errors: Vec::new(),
                         });
                     }
+                    if let Some(wait) = retry_wait {
+                        turn_log.outcome = "retried";
+                        drop(turn_log);
+                        warn!(
+                            session_id = %self.session_id,
+                            task_id,
+                            turn = turn_index,
+                            failed_requests,
+                            wait_ms = wait.as_millis() as u64,
+                            error = %self.config.redact(&err.to_string()),
+                            "model request failed; trying again with a new screen frame"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        // Frames from during the wait may be old too, so ask for one newer than
+                        // the last one received.
+                        retry_after_ntp_ms = self
+                            .handle
+                            .latest_frame_unfiltered()
+                            .map(|f| f.capture_ntp_ms)
+                            .max(Some(cua_frame.capture_ntp_ms));
+                        continue;
+                    }
                     turn_log.outcome = "failed";
                     self.clean_up_failed_turn().await;
                     return Err(("model_turn_failed", err));
                 }
             };
+            failed_requests = 0;
+            retry_after_ntp_ms = None;
 
             let (raw_content, telemetry) = match stream_outcome {
                 CuaStreamOutcome::Cancelled {

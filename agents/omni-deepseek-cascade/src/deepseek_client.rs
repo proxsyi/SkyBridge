@@ -5,7 +5,9 @@
 //! Local/OpenAI-compatible servers (Ollama, LM Studio, vLLM — keyless supported).
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
-use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
+use crate::cua_client::{
+    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RetryableRequestError,
+};
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -14,17 +16,6 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
-
-const MAX_PRE_STREAM_ATTEMPTS: usize = 8;
-const RETRY_BACKOFF_SCHEDULE_MS: [u64; 7] = [400, 800, 1400, 2000, 2800, 3600, 4500];
-
-fn retry_backoff_for_attempt(attempt: usize) -> Duration {
-    let ms = RETRY_BACKOFF_SCHEDULE_MS
-        .get(attempt)
-        .copied()
-        .unwrap_or(4500);
-    Duration::from_millis(ms)
-}
 
 /// Vendor dialect for OpenAI-compatible Chat Completions requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,121 +245,66 @@ impl DeepSeekCuaClient {
 
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
         let mut openrouter_reasoning_fallback_used = false;
-        let response = 'retry: {
-            let mut last_err: Option<anyhow::Error> = None;
-            for attempt in 0..MAX_PRE_STREAM_ATTEMPTS {
-                let send_fut = self
-                    .http
-                    .post(&self.endpoint_url)
-                    .headers(headers.clone())
-                    .json(&body)
-                    .send();
+        let response = loop {
+            let send_fut = self
+                .http
+                .post(&self.endpoint_url)
+                .headers(headers.clone())
+                .json(&body)
+                .send();
 
-                let send_res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        telemetry.total_ms = elapsed_ms(started_at);
-                        return Ok(CuaStreamOutcome::Cancelled {
-                            partial_content: String::new(),
-                            telemetry,
-                        });
-                    }
-                    res = send_fut => res,
-                };
-
-                match send_res {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status.is_success() {
-                            break 'retry resp;
-                        }
-                        let err_body = resp.text().await.unwrap_or_default();
-                        let scrubbed = self.redact(&err_body);
-
-                        // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
-                        // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
-                        if self.vendor == OpenAiCompatVendor::OpenRouter
-                            && status.as_u16() == 400
-                            && !openrouter_reasoning_fallback_used
-                            && err_body.to_ascii_lowercase().contains("reasoning")
-                        {
-                            openrouter_reasoning_fallback_used = true;
-                            body["reasoning"] = json!({ "effort": "low", "exclude": true });
-                            body["max_tokens"] = json!(2560);
-                            warn!(
-                                turn = turn_index,
-                                model = %self.model,
-                                "OpenRouter model requires reasoning; retrying with effort=low, exclude=true"
-                            );
-                            continue;
-                        }
-
-                        let is_retryable = status.as_u16() == 429
-                            || status.as_u16() == 408
-                            || status.is_server_error();
-                        let err = anyhow::anyhow!(
-                            "CUA HTTP {} error: {}",
-                            status.as_u16(),
-                            scrubbed
-                        );
-                        if !is_retryable || attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
-                            return Err(err);
-                        }
-                        let backoff = retry_backoff_for_attempt(attempt);
-                        warn!(
-                            turn = turn_index,
-                            attempt = attempt + 1,
-                            max_attempts = MAX_PRE_STREAM_ATTEMPTS,
-                            http_status = status.as_u16(),
-                            backoff_ms = backoff.as_millis() as u64,
-                            error = %scrubbed,
-                            "transient CUA HTTP status; backing off and retrying"
-                        );
-                        last_err = Some(err);
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                telemetry.total_ms = elapsed_ms(started_at);
-                                return Ok(CuaStreamOutcome::Cancelled {
-                                    partial_content: String::new(),
-                                    telemetry,
-                                });
-                            }
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                    }
-                    Err(transport_err) => {
-                        let scrubbed =
-                            self.redact(&transport_err.without_url().to_string());
-                        let err = anyhow::anyhow!("CUA HTTP request to {} failed: {scrubbed}", loggable_url(&self.endpoint_url));
-                        if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
-                            return Err(err);
-                        }
-                        let backoff = retry_backoff_for_attempt(attempt);
-                        warn!(
-                            turn = turn_index,
-                            attempt = attempt + 1,
-                            max_attempts = MAX_PRE_STREAM_ATTEMPTS,
-                            backoff_ms = backoff.as_millis() as u64,
-                            error = %scrubbed,
-                            "transient CUA transport error; backing off and retrying"
-                        );
-                        last_err = Some(err);
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => {
-                                telemetry.total_ms = elapsed_ms(started_at);
-                                return Ok(CuaStreamOutcome::Cancelled {
-                                    partial_content: String::new(),
-                                    telemetry,
-                                });
-                            }
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                    }
+            let send_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    telemetry.total_ms = elapsed_ms(started_at);
+                    return Ok(CuaStreamOutcome::Cancelled {
+                        partial_content: String::new(),
+                        telemetry,
+                    });
                 }
+                res = send_fut => res,
+            };
+
+            let resp = send_res.map_err(|err| {
+                let scrubbed = self.redact(&err.without_url().to_string());
+                RetryableRequestError(format!(
+                    "CUA HTTP request to {} failed: {scrubbed}",
+                    loggable_url(&self.endpoint_url)
+                ))
+            })?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
             }
-            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("CUA retry exhausted")));
+            let err_body = resp.text().await.unwrap_or_default();
+
+            // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
+            // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
+            if self.vendor == OpenAiCompatVendor::OpenRouter
+                && status.as_u16() == 400
+                && !openrouter_reasoning_fallback_used
+                && err_body.to_ascii_lowercase().contains("reasoning")
+            {
+                openrouter_reasoning_fallback_used = true;
+                body["reasoning"] = json!({ "effort": "low", "exclude": true });
+                body["max_tokens"] = json!(2560);
+                warn!(
+                    turn = turn_index,
+                    model = %self.model,
+                    "OpenRouter model requires reasoning; retrying with effort=low, exclude=true"
+                );
+                continue;
+            }
+
+            let error = format!(
+                "CUA HTTP {} error: {}",
+                status.as_u16(),
+                self.redact(&err_body)
+            );
+            if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                return Err(RetryableRequestError(error).into());
+            }
+            anyhow::bail!(error);
         };
 
         let mut byte_stream = response.bytes_stream();
@@ -874,83 +810,6 @@ mod tests {
         match outcome {
             CuaStreamOutcome::Completed { raw_content, .. } => assert_eq!(raw_content, "finish\n"),
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancel"),
-        }
-    }
-
-    #[tokio::test]
-    async fn retries_transient_http_429_and_503_then_succeeds() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let attempts_server = attempts.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let n = attempts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                tokio::spawn(async move {
-                    let mut req_buf = vec![0u8; 8192];
-                    let _ = socket.read(&mut req_buf).await;
-                    if n == 1 {
-                        let body = "{\"error\":{\"message\":\"Too many requests.\",\"type\":\"Throttling.ServiceOverloaded\"}}";
-                        let resp = format!(
-                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    } else if n == 2 {
-                        let body = "{\"error\":{\"message\":\"Backend overloaded\"}}";
-                        let resp = format!(
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            body.len(),
-                            body
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                    } else {
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\ndata: [DONE]\n\n";
-                        let _ = socket.write_all(sse.as_bytes()).await;
-                    }
-                    let _ = socket.flush().await;
-                });
-            }
-        });
-
-        let client = DeepSeekCuaClient::with_params(
-            format!("http://{addr}/compatible-mode/v1/chat/completions"),
-            SecretApiKey::new("test_placeholder_key"),
-            "deepseek-v4.1-flash-1214".into(),
-        )
-        .unwrap();
-
-        let frame = CuaFrameInput {
-            width: 1056,
-            height: 612,
-            capture_ntp_ms: 4_006_332_000_999,
-            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
-        };
-        let mut sink = FnDeltaSink(|_delta: &str| Ok(()));
-        let outcome = client
-            .stream_turn(
-                1,
-                &frame,
-                vec![json!({"role": "user", "content": "verify"})],
-                CancellationToken::new(),
-                &mut sink,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-        match outcome {
-            CuaStreamOutcome::Completed { raw_content, .. } => {
-                assert_eq!(raw_content, "finish\n");
-            }
-            CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancellation"),
         }
     }
 }
