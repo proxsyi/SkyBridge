@@ -46,7 +46,79 @@ enum Command {
     Audio(Vec<i16>, Instant),
     /// Drop speech that has not become an instruction yet.
     Discard,
+    Gap(Instant),
     Shutdown,
+}
+
+// Bound both tiny packets and large bursts to at most two seconds of PCM.
+const MAX_CHUNKS: usize = 100;
+const MAX_SAMPLES: usize = 32_000;
+
+#[derive(Default)]
+struct Backlog {
+    audio: VecDeque<(Box<[i16]>, Instant)>,
+    samples: usize,
+    control: Option<Command>,
+}
+
+/// Single consumer. Never hold the queue lock while talking to the helper.
+#[derive(Default)]
+struct SpeechInbox {
+    queue: std::sync::Mutex<Backlog>,
+    wake: tokio::sync::Notify,
+}
+
+impl SpeechInbox {
+    fn send(&self, command: Command) {
+        let mut q = self.queue.lock().unwrap();
+        if matches!(q.control, Some(Command::Shutdown)) {
+            return;
+        }
+        let control = match command {
+            Command::Audio(samples, at)
+                if q.audio.len() < MAX_CHUNKS && samples.len() <= MAX_SAMPLES - q.samples =>
+            {
+                q.samples += samples.len();
+                q.audio.push_back((samples.into_boxed_slice(), at));
+                None
+            }
+            Command::Shutdown => Some(Command::Shutdown),
+            Command::Audio(_, at) => Some(Command::Gap(at)),
+            // A cancellation that removes queued speech must also suppress its tail.
+            Command::Discard
+                if !q.audio.is_empty() || matches!(q.control, Some(Command::Gap(_))) =>
+            {
+                Some(Command::Gap(Instant::now()))
+            }
+            other => Some(other),
+        };
+        if control.is_some() {
+            q.audio.clear();
+            q.samples = 0;
+            q.control = control;
+        }
+        drop(q);
+        self.wake.notify_one();
+    }
+
+    async fn recv(&self) -> Command {
+        loop {
+            {
+                let mut q = self.queue.lock().unwrap();
+                if let Some(control) = q.control.take() {
+                    if matches!(control, Command::Shutdown) {
+                        q.control = Some(Command::Shutdown);
+                    }
+                    return control;
+                }
+                if let Some((samples, at)) = q.audio.pop_front() {
+                    q.samples -= samples.len();
+                    return Command::Audio(samples.into_vec(), at);
+                }
+            }
+            self.wake.notified().await;
+        }
+    }
 }
 
 /// Receives finished instructions. The next one waits until this returns.
@@ -58,7 +130,7 @@ pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
 
 /// Handle to the speech task of one session.
 pub(crate) struct LocalSpeechClient {
-    commands: mpsc::UnboundedSender<Command>,
+    commands: Arc<SpeechInbox>,
 }
 
 impl LocalSpeechClient {
@@ -67,23 +139,34 @@ impl LocalSpeechClient {
         helper: PathBuf,
         handler: Arc<dyn SpokenInstructionHandler>,
     ) -> Self {
-        let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run_local_speech(session_id, helper, handler, receiver));
+        let commands = Arc::new(SpeechInbox::default());
+        tokio::spawn(run_local_speech(
+            session_id,
+            helper,
+            handler,
+            commands.clone(),
+        ));
         Self { commands }
     }
 
     pub(crate) fn push_audio_pcm16k_mono(&self, samples: Vec<i16>) {
         if !samples.is_empty() {
-            let _ = self.commands.send(Command::Audio(samples, Instant::now()));
+            self.commands.send(Command::Audio(samples, Instant::now()));
         }
     }
 
     pub(crate) fn discard(&self) {
-        let _ = self.commands.send(Command::Discard);
+        self.commands.send(Command::Discard);
     }
 
     pub(crate) fn shutdown(&self) {
-        let _ = self.commands.send(Command::Shutdown);
+        self.commands.send(Command::Shutdown);
+    }
+}
+
+impl Drop for LocalSpeechClient {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -309,6 +392,28 @@ struct LocalSpeech {
 }
 
 impl LocalSpeech {
+    fn new(session_id: String, path: PathBuf) -> Self {
+        Self {
+            session_id,
+            path,
+            helper: None,
+            failures: 0,
+            segmenter: Segmenter::new(),
+            id: 1,
+            started: None,
+            waiting: VecDeque::new(),
+            restart_at: None,
+            warned_loading: false,
+            last_audio: Instant::now(),
+        }
+    }
+
+    async fn gap(&mut self, at: Instant) {
+        self.discard().await;
+        self.last_audio = at;
+        self.segmenter.muted = true;
+    }
+
     fn ensure_helper(&mut self) {
         if self.helper.is_some()
             || self.failures >= MAX_FAILURES
@@ -496,21 +601,9 @@ async fn run_local_speech(
     session_id: String,
     path: PathBuf,
     handler: Arc<dyn SpokenInstructionHandler>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    commands: Arc<SpeechInbox>,
 ) {
-    let mut speech = LocalSpeech {
-        session_id,
-        path,
-        helper: None,
-        failures: 0,
-        segmenter: Segmenter::new(),
-        id: 1,
-        started: None,
-        waiting: VecDeque::new(),
-        restart_at: None,
-        warned_loading: false,
-        last_audio: Instant::now(),
-    };
+    let mut speech = LocalSpeech::new(session_id, path);
     // Start early so the first instruction does not wait for the recognizer to load.
     speech.ensure_helper();
     loop {
@@ -521,9 +614,10 @@ async fn run_local_speech(
             // means the speaker has not gone quiet.
             biased;
             command = commands.recv() => match command {
-                Some(Command::Audio(samples, queued)) => speech.audio(&samples, queued).await,
-                Some(Command::Discard) => speech.discard().await,
-                Some(Command::Shutdown) | None => break,
+                Command::Audio(samples, queued) => speech.audio(&samples, queued).await,
+                Command::Discard => speech.discard().await,
+                Command::Gap(at) => speech.gap(at).await,
+                Command::Shutdown => break,
             },
             reply = next_reply(&mut speech.helper) => match reply {
                 Some(reply) => {
@@ -605,6 +699,56 @@ mod tests {
         let correction = r#"{"id":7,"text":"send nothing"}"#;
         assert_eq!(receive(correction), Some((7, "send nothing".into())));
         assert_eq!(receive(correction), None);
+    }
+
+    #[tokio::test]
+    async fn overflow_discards_backlog_and_mutes_the_sentence_tail() {
+        let commands = Arc::new(SpeechInbox::default());
+        let client = LocalSpeechClient {
+            commands: commands.clone(),
+        };
+        for _ in 0..=MAX_CHUNKS {
+            client.push_audio_pcm16k_mono(vec![900; FRAME]);
+        }
+        let Command::Gap(at) = commands.recv().await else {
+            panic!("stale audio survived overflow")
+        };
+        assert!(commands.queue.lock().unwrap().audio.is_empty());
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.gap(at).await;
+        assert!(speech
+            .segmenter
+            .push(&vec![900; FRAME * START_FRAMES])
+            .is_empty());
+        speech.segmenter.push(&vec![0; FRAME * END_FRAMES]);
+        assert!(!speech
+            .segmenter
+            .push(&vec![900; FRAME * START_FRAMES])
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn sample_limit_applies_even_with_only_two_chunks() {
+        let inbox = SpeechInbox::default();
+        inbox.send(Command::Audio(vec![0; MAX_SAMPLES], Instant::now()));
+        assert_eq!(inbox.queue.lock().unwrap().samples, MAX_SAMPLES);
+        inbox.send(Command::Audio(vec![1], Instant::now()));
+        assert!(matches!(inbox.recv().await, Command::Gap(_)));
+        assert_eq!(inbox.queue.lock().unwrap().samples, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_preempts_a_full_inbox_and_is_terminal() {
+        let commands = Arc::new(SpeechInbox::default());
+        let client = LocalSpeechClient {
+            commands: commands.clone(),
+        };
+        client.push_audio_pcm16k_mono(vec![900; MAX_SAMPLES]);
+        client.shutdown();
+        client.discard();
+        client.push_audio_pcm16k_mono(vec![900; FRAME]);
+        assert!(matches!(commands.recv().await, Command::Shutdown));
+        assert!(commands.queue.lock().unwrap().audio.is_empty());
     }
 
     #[test]

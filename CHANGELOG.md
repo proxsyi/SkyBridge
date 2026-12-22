@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Local speech now queues at most 100 audio chunks or two seconds of PCM. If recognition falls behind, the bridge drops buffered speech and waits for a pause rather than acting on a sentence fragment.
+
 - Speech helpers must return exactly `id` and `text` for a final transcript. Extra fields, including partial-result markers, no longer allow a transcript to run as a command.
 
 - Saved loopback profiles can opt into on-device transcription for one exact URL with `SKY_BRIDGE_SPEECH_PROFILE_URL`. Speech stays off by default. Builds with macOS SDK 26 or newer bundle the speech helper.
