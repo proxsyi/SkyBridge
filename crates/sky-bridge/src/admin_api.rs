@@ -33,10 +33,72 @@ use tracing::{info, warn};
 pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:8766";
 pub const DEFAULT_CUSTOM_UPSTREAM_URL: &str = "http://127.0.0.1:8765";
 
+/// What kind of server a saved connection's URL was probed to be.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionKind {
+    /// Speaks SkyBridge's own native protocol (the one the real Skydive app expects):
+    /// answers `GET /healthz` the way our bundled agent server does.
+    Native,
+    /// Answers an OpenAI-style `GET /v1/models` (or a bare `/v1` base normalized to it).
+    #[serde(rename = "openai-compatible", alias = "open-ai-compatible")]
+    OpenAiCompatible,
+    /// Neither probe succeeded, or detection has not run yet (e.g. a preset saved
+    /// before this field existed).
+    #[default]
+    Unknown,
+}
+
+impl ConnectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::OpenAiCompatible => "OpenAI-Compatible",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Probe the selected path. An arbitrary error page is not a model API.
+pub async fn detect_connection_kind(client: &reqwest::Client, base_url: &str) -> ConnectionKind {
+    if let Some(profile) = crate::profile_adapter::Profile::parse(base_url) {
+        return if profile.verify().await.is_ok() {
+            ConnectionKind::OpenAiCompatible
+        } else {
+            ConnectionKind::Unknown
+        };
+    }
+    // Strip a trailing `/v1` so a base that already includes it (e.g. a gateway
+    // mounted at `/p/haiku/v1`) doesn't end up probed at `.../v1/v1/models`.
+    let base = base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let probe = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .timeout(Duration::from_millis(1500))
+            .send()
+    };
+    if let Ok(resp) = probe("/healthz").await {
+        if resp.status().is_success() {
+            return ConnectionKind::Native;
+        }
+    }
+    if let Ok(resp) = probe("/v1/models").await {
+        let status = resp.status();
+        // Even an auth-required response proves an OpenAI-style route exists there.
+        if status.is_success() || matches!(status.as_u16(), 401 | 403) {
+            return ConnectionKind::OpenAiCompatible;
+        }
+    }
+    ConnectionKind::Unknown
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentServerPreset {
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: ConnectionKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,12 +116,29 @@ impl Default for PersistedBridgeConfig {
             presets: vec![AgentServerPreset {
                 name: "Local Default Server (127.0.0.1:8765)".to_owned(),
                 url: "http://127.0.0.1:8765".to_owned(),
+                kind: ConnectionKind::Native,
             }],
         }
     }
 }
 
 impl PersistedBridgeConfig {
+    async fn refresh_preset(&mut self, client: &reqwest::Client, url: &str, name: Option<String>) {
+        let kind = detect_connection_kind(client, url).await;
+        let label = name.filter(|s| !s.trim().is_empty());
+        if let Some(preset) = self.presets.iter_mut().find(|p| p.url == url) {
+            preset.kind = kind;
+            if let Some(name) = label {
+                preset.name = name;
+            }
+        } else {
+            self.presets.push(AgentServerPreset {
+                name: label.unwrap_or_else(|| url.to_owned()),
+                url: url.to_owned(), kind,
+            });
+        }
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
@@ -144,6 +223,13 @@ async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Op
         return (false, None, Some("empty upstream URL".to_owned()));
     }
     let t0 = Instant::now();
+    if let Some(profile) = crate::profile_adapter::Profile::parse(trimmed) {
+        return if profile.verify().await.is_ok() {
+            (true, Some(round2(t0.elapsed().as_secs_f64() * 1000.0)), None)
+        } else {
+            (false, None, Some("Profile unavailable or model mismatch".into()))
+        };
+    }
     let base = trimmed
         .trim_end_matches('/')
         .trim_end_matches("/realtime/sd")
@@ -195,13 +281,26 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
         let g = state.target.read().unwrap();
         (g.mode, g.upstream_url.clone())
     };
-    let presets = state.persisted.lock().await.presets.clone();
     let (healthy, rtt_ms, err_msg) = if mode == BridgeRoutingMode::Custom {
         probe_upstream_health(&state.probe_client, &upstream_url).await
     } else {
         (true, None, None)
     };
 
+    let presets = {
+        let mut cfg = state.persisted.lock().await;
+        if healthy && mode == BridgeRoutingMode::Custom && cfg.upstream_url == upstream_url
+            && crate::profile_adapter::Profile::parse(&upstream_url).is_some()
+        {
+            if let Some(p) = cfg.presets.iter_mut().find(|p| p.url == upstream_url) {
+                if p.kind != ConnectionKind::OpenAiCompatible {
+                    p.kind = ConnectionKind::OpenAiCompatible;
+                    cfg.save(&state.config_path);
+                }
+            }
+        }
+        cfg.presets.clone()
+    };
     let vault_profile = state
         .app_support_dir
         .as_deref()
@@ -297,17 +396,7 @@ async fn handle_switch(
                 .into_response();
         }
         cfg.upstream_url = clean.clone();
-        if !cfg.presets.iter().any(|p| p.url == clean) {
-            let label = req
-                .preset_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| clean.clone());
-            cfg.presets.push(AgentServerPreset {
-                name: label,
-                url: clean,
-            });
-        }
+        cfg.refresh_preset(&state.probe_client, &clean, req.preset_name.clone()).await;
     }
     cfg.mode = req.mode;
     let effective_url = cfg.upstream_url.clone();
@@ -317,8 +406,7 @@ async fn handle_switch(
     // 1. Hot-flip dynamic upstream target and L4 split-proxy interception flag (`0 sudo`!)
     {
         let mut g = state.target.write().unwrap();
-        g.mode = req.mode;
-        g.upstream_url = effective_url.clone();
+        g.switch(req.mode, effective_url.clone());
     }
     if let Some(proxy) = state.split_proxy.as_ref() {
         proxy.set_intercept_enabled(req.mode == BridgeRoutingMode::Custom);
@@ -393,15 +481,8 @@ async fn handle_presets(
             cfg.presets.retain(|p| p.url != req.url.trim() && p.url != clean_url);
         }
         _ => {
-            if !clean_url.is_empty() && !cfg.presets.iter().any(|p| p.url == clean_url) {
-                let name = req
-                    .name
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| clean_url.clone());
-                cfg.presets.push(AgentServerPreset {
-                    name,
-                    url: clean_url,
-                });
+            if !clean_url.is_empty() {
+                cfg.refresh_preset(&state.probe_client, &clean_url, req.name).await;
             }
         }
     }
@@ -692,4 +773,195 @@ pub async fn spawn_admin_server(
         let _ = axum::serve(listener, router).await;
     });
     Ok(local_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn local_profile_handles_signaling_inside_the_bridge() {
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, format!("{relay}/p/demo/v1"))));
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target)).await;
+        let response = reqwest::Client::new().post(format!("{gateway}/realtime/sd?dcid=1"))
+            .send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.text().await.unwrap().contains("invalid_dcid"));
+    }
+
+    #[tokio::test]
+    async fn wrong_profile_is_not_healthy_even_with_a_generic_health_route() {
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"other"}]}))
+        })).route("/p/demo/v1/healthz", get(|| async { "ok" }))).await;
+        assert!(!probe_upstream_health(&reqwest::Client::new(), &format!("{relay}/p/demo/v1")).await.0);
+    }
+
+    #[tokio::test]
+    async fn existing_profile_recovers_without_changing_its_name_or_url() {
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let url = format!("{relay}/p/demo/v1");
+        let mut config = PersistedBridgeConfig::default();
+        config.presets = vec![AgentServerPreset { name: "Saved".into(), url: url.clone(), kind: ConnectionKind::Unknown }];
+        config.refresh_preset(&reqwest::Client::new(), &url, None).await;
+        assert_eq!(serde_json::to_value(config.presets).unwrap(),
+            json!([{"name":"Saved","url":url,"kind":"openai-compatible"}]));
+    }
+
+    #[tokio::test]
+    async fn switching_retires_active_profile() {
+        use sky_bridge_protocol::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, format!("{relay}/p/demo/v1"))));
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target.clone())).await;
+        let sim = SkyBridgeSimClient::connect(SimConnectOptions { base_url: gateway, ..Default::default() },
+            Arc::new(RecordingActionExecutor::default())).await.unwrap();
+        // The final DataChannel notice is best effort. Check the actual peer and
+        // its ability to accept work, not delivery of a packet racing teardown.
+        let peer = target.read().unwrap().generation.test_handle();
+        let live = peer.downgrade();
+        assert!(peer.is_connected() && live.upgrade().is_some());
+        target.write().unwrap().switch(BridgeRoutingMode::Official, String::new());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while peer.is_connected() || live.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let _ = sim.close().await;
+    }
+
+    #[tokio::test]
+    async fn switching_rejects_pending_profile_even_after_switching_back() {
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let (entered, release) = (ready.clone(), resume.clone());
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(move || {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Json(json!({"data":[{"id":"demo"}]}))
+            }
+        }))).await;
+        let url = format!("{relay}/p/demo/v1");
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, url.clone())));
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target.clone())).await;
+        let offer = tokio::spawn(reqwest::Client::new().post(format!("{gateway}/realtime/sd?dcid=1")).send());
+        tokio::time::timeout(Duration::from_secs(2), ready.notified()).await.unwrap();
+        target.write().unwrap().switch(BridgeRoutingMode::Official, url.clone());
+        target.write().unwrap().switch(BridgeRoutingMode::Custom, url);
+        resume.notify_one();
+        assert_eq!(offer.await.unwrap().unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn native_signaling_retains_redirects() {
+        let native = serve(Router::new().route("/realtime/sd", post(|| async {
+            axum::response::Redirect::temporary("/canonical")
+        })).route("/canonical", post(|| async { StatusCode::CREATED }))).await;
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, native)));
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target)).await;
+        assert_eq!(reqwest::Client::new().post(format!("{gateway}/realtime/sd")).send().await.unwrap().status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn detects_native_openai_compatible_and_unreachable_servers() {
+        let client = reqwest::Client::new();
+
+        let native = serve(Router::new().route("/healthz", get(|| async { "ok" }))).await;
+        assert_eq!(
+            detect_connection_kind(&client, &native).await,
+            ConnectionKind::Native
+        );
+
+        let openai = serve(Router::new().route("/v1/models", get(|| async { "{\"data\":[]}" }))).await;
+        assert_eq!(
+            detect_connection_kind(&client, &openai).await,
+            ConnectionKind::OpenAiCompatible
+        );
+
+        // A server that requires auth on /v1/models still proves an OpenAI-style route exists.
+        let needs_auth = serve(Router::new().route(
+            "/v1/models",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &needs_auth).await,
+            ConnectionKind::OpenAiCompatible
+        );
+
+        // Nothing listening on this port: neither probe can succeed.
+        assert_eq!(
+            detect_connection_kind(&client, "http://127.0.0.1:1").await,
+            ConnectionKind::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn base_url_already_ending_in_v1_is_not_doubled() {
+        let client = reqwest::Client::new();
+        // A gateway mounted under a path that already ends in /v1 (e.g. a Hermes
+        // profile route like `/p/haiku/v1`). Probing `{base}/v1/models` here would
+        // hit `/p/haiku/v1/v1/models`, which never exists.
+        let gateway = serve(
+            Router::new().route(
+                "/p/haiku/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"haiku"}]})) }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &format!("{gateway}/p/haiku/v1")).await,
+            ConnectionKind::OpenAiCompatible
+        );
+    }
+
+    #[tokio::test]
+    async fn unmatched_paths_remain_unknown() {
+        let client = reqwest::Client::new();
+        let gateway = serve(Router::new().route(
+            "/v1/models",
+            get(|| async {
+                (
+                    StatusCode::NOT_FOUND,
+                    "{\"error\": {\"message\": \"nope\", \"type\": \"local_relay_error\"}}",
+                )
+            }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &gateway).await,
+            ConnectionKind::Unknown
+        );
+
+        // But an ordinary unrelated 404 (no OpenAI-shaped body) stays Unknown.
+        let plain_404 = serve(Router::new().route(
+            "/v1/models",
+            get(|| async { (StatusCode::NOT_FOUND, "not found") }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &plain_404).await,
+            ConnectionKind::Unknown
+        );
+    }
 }
