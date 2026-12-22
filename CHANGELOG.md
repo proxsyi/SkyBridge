@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Speech helpers must return exactly `id` and `text` for a final transcript. Extra fields, including partial-result markers, no longer allow a transcript to run as a command.
+
 - Saved loopback profiles can opt into on-device transcription for one exact URL with `SKY_BRIDGE_SPEECH_PROFILE_URL`. Speech stays off by default. Builds with macOS SDK 26 or newer bundle the speech helper.
 
 - Shortened the computer-use prompt and clarified that Skydive annotations do not change documents inside apps.

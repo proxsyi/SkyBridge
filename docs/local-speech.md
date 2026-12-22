@@ -19,6 +19,10 @@ cargo build --release -p omni-deepseek-cascade
 
 Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
 
+## Helper replies
+
+Each stdout line must contain one JSON object: `{"ready":true}`, `{"error":"message"}`, or `{"id":7,"text":"final transcript"}`. Only the last form can trigger a command, once, for a recent pending utterance. Custom helpers must reserve this exact shape for final text. Extra fields are rejected, even `"final":true`. Preview output is not supported yet.
+
 ## Saved loopback profiles
 
 Speech is off by default. To opt in for one saved profile, quit the menu app and its bridge, then launch the menu executable with the exact saved base URL (no trailing slash):
