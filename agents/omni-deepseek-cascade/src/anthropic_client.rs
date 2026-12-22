@@ -182,7 +182,13 @@ impl AnthropicCuaClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let Some(err_body) = crate::cua_client::read_error_body(response, &cancel).await else {
+                telemetry.total_ms = elapsed_ms(started_at);
+                return Ok(CuaStreamOutcome::Cancelled {
+                    partial_content: String::new(),
+                    telemetry,
+                });
+            };
             let error = format!(
                 "Anthropic CUA HTTP {} error: {}",
                 status.as_u16(),

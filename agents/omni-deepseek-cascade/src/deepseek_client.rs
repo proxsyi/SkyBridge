@@ -290,7 +290,13 @@ impl DeepSeekCuaClient {
             if status.is_success() {
                 break resp;
             }
-            let err_body = resp.text().await.unwrap_or_default();
+            let Some(err_body) = crate::cua_client::read_error_body(resp, &cancel).await else {
+                telemetry.total_ms = elapsed_ms(started_at);
+                return Ok(CuaStreamOutcome::Cancelled {
+                    partial_content: String::new(),
+                    telemetry,
+                });
+            };
 
             // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
             // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
