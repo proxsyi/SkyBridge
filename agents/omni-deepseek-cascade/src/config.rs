@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use tracing::warn;
 
 pub const DEFAULT_DASHSCOPE_HTTP_URL: &str = PROVIDERS_DASHSCOPE_HTTP_URL;
 pub const CUA_MODEL: &str = "deepseek-v4.1-flash-1214";
@@ -325,20 +324,23 @@ impl AgentServerConfig {
             })
             .unwrap_or_else(|| provider.default_cua_model().to_owned());
 
-        let ignored = REMOVED_VOICE_SETTINGS
-            .into_iter()
-            .filter(|key| lookup_env_or_dotenv(key, &dotenv_vars).is_some())
-            .collect::<Vec<_>>();
-        if !ignored.is_empty() {
-            warn!(
-                ignored = %ignored.join(", "),
-                "cloud voice was removed; these settings have no effect"
-            );
-        }
         let voice_protocol = match non_empty(args.voice_model)
             .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_VOICE_MODEL", &dotenv_vars))
         {
-            None => VoiceProtocol::None,
+            None => {
+                // Without a choice, an old setup would start up and silently ignore speech.
+                let leftover = REMOVED_VOICE_SETTINGS
+                    .into_iter()
+                    .filter(|key| lookup_env_or_dotenv(key, &dotenv_vars).is_some())
+                    .collect::<Vec<_>>();
+                if !leftover.is_empty() {
+                    bail!(
+                        "cloud voice was removed; delete {}, or set --voice-model or SKY_BRIDGE_VOICE_MODEL to local or none",
+                        leftover.join(", ")
+                    );
+                }
+                VoiceProtocol::None
+            }
             Some(m) if is_voice_disabled_sentinel(&m) => VoiceProtocol::None,
             Some(m) if m.eq_ignore_ascii_case("local") => VoiceProtocol::LocalSpeech,
             Some(_) => bail!(
@@ -895,38 +897,21 @@ mod tests {
     }
 
     #[test]
-    fn leftover_cloud_voice_settings_only_log_their_names() {
-        #[derive(Clone, Default)]
-        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Log {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    fn leftover_cloud_voice_settings_stop_startup_until_voice_is_chosen() {
+        let old = "OMNI_MODEL=hidden-model\nOMNI_VOICE=hidden-voice\n\
+                   DASHSCOPE_REALTIME_WS_URL=wss://hidden.example\n";
+        let error = config_with_env_file(old, &[]).unwrap_err().to_string();
+        for text in [
+            "OMNI_MODEL",
+            "OMNI_VOICE",
+            "DASHSCOPE_REALTIME_WS_URL",
+            "local or none",
+        ] {
+            assert!(error.contains(text), "{error}");
         }
-        let log = Log::default();
-        let writer = log.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let cfg = tracing::subscriber::with_default(subscriber, || {
-            config_with_env_file(
-                "OMNI_MODEL=hidden-model\nOMNI_VOICE=hidden-voice\n\
-                 DASHSCOPE_REALTIME_WS_URL=wss://hidden.example\n",
-                &[],
-            )
-        })
-        .unwrap();
+        assert!(!error.contains("hidden"), "{error}");
+
+        let cfg = config_with_env_file(old, &["--voice-model", "none"]).unwrap();
         assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
-        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(logged.matches("WARN").count(), 1, "{logged}");
-        for name in ["OMNI_MODEL", "OMNI_VOICE", "DASHSCOPE_REALTIME_WS_URL"] {
-            assert!(logged.contains(name), "{logged}");
-        }
-        assert!(!logged.contains("hidden"), "{logged}");
     }
 }

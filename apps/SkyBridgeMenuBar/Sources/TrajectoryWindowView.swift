@@ -484,7 +484,7 @@ private struct VisualStageCanvas: View {
                 ContentUnavailableView(
                     l10n.text("No Recorded MP4 Video", "当前会话没有录制 MP4 视频"),
                     systemImage: "video.slash",
-                    description: Text(l10n.text("voice_frames.mp4 and cua_frames.mp4 are archived automatically when ffmpeg is installed.", "当会话包含屏幕抽帧且系统安装有 ffmpeg 时，自动生成 voice_frames.mp4 与 cua_frames.mp4。"))
+                    description: Text(l10n.text("cua_frames.mp4 is archived automatically when ffmpeg is installed.", "当会话包含屏幕抽帧且系统安装有 ffmpeg 时，自动生成 cua_frames.mp4。"))
                 )
             }
         }
@@ -815,7 +815,10 @@ private struct TrajectoryInspectorColumn: View {
         InspectorSectionCard(title: l10n.text("Session Environment & Models", "会话环境与模型配置"), symbol: "cpu") {
             VStack(alignment: .leading, spacing: 7) {
                 InspectorKeyValueRow(key: l10n.text("Session ID", "会话 ID"), value: detail.summary.sessionID, monospaced: true)
-                InspectorKeyValueRow(key: l10n.text("Voice Model", "语音模型"), value: detail.summary.omniModel.isEmpty ? "—" : detail.summary.omniModel, monospaced: true)
+                // Only older recordings have a voice model.
+                if !detail.summary.omniModel.isEmpty {
+                    InspectorKeyValueRow(key: l10n.text("Voice Model", "语音模型"), value: detail.summary.omniModel, monospaced: true)
+                }
                 InspectorKeyValueRow(key: l10n.text("Visual Model", "视觉模型"), value: detail.summary.cuaModel.isEmpty ? "—" : detail.summary.cuaModel, monospaced: true)
                 InspectorKeyValueRow(key: l10n.text("Reasoning", "推理档位"), value: detail.reasoningEffort, monospaced: true)
                 InspectorKeyValueRow(key: l10n.text("Hotkeys", "系统热键"), value: detail.enabledHotkeys.isEmpty ? l10n.text("None", "无开启") : detail.enabledHotkeys.joined(separator: ", "), monospaced: true)
