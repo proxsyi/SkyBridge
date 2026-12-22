@@ -7,17 +7,16 @@
 //! `a` (16 kHz mono PCM16 audio), `e` (end of speech) and `x` (discard). It answers with one JSON
 //! line for each `e`: `{"id": 1, "text": "..."}`. It sends `{"ready": true}` once it has loaded.
 
-use crate::omni_client::{ActorCommand, OmniControlEvent, OmniSessionBridge};
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -40,6 +39,47 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u32 = 3;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
+
+enum Command {
+    /// Samples and when they arrived.
+    Audio(Vec<i16>, Instant),
+    /// Drop speech that has not become an instruction yet.
+    Discard,
+    Shutdown,
+}
+
+/// Receives finished instructions. The next one waits until this returns.
+#[async_trait]
+pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
+    async fn on_spoken_instruction(&self, text: String);
+}
+
+/// Handle to the speech task of one session.
+pub(crate) struct LocalSpeechClient {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl LocalSpeechClient {
+    pub(crate) fn spawn(helper: PathBuf, handler: Arc<dyn SpokenInstructionHandler>) -> Self {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run_local_speech(helper, handler, receiver));
+        Self { commands }
+    }
+
+    pub(crate) fn push_audio_pcm16k_mono(&self, samples: Vec<i16>) {
+        if !samples.is_empty() {
+            let _ = self.commands.send(Command::Audio(samples, Instant::now()));
+        }
+    }
+
+    pub(crate) fn discard(&self) {
+        let _ = self.commands.send(Command::Discard);
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let _ = self.commands.send(Command::Shutdown);
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Segment {
@@ -163,7 +203,7 @@ struct Helper {
 
 impl Helper {
     fn start(path: &Path) -> Result<Self> {
-        let mut command = Command::new(path);
+        let mut command = tokio::process::Command::new(path);
         // The helper has no use for provider keys, so it only gets what it needs to run.
         command.env_clear();
         for key in ["HOME", "PATH", "TMPDIR", "LANG", "SKY_BRIDGE_SPEECH_LOCALE"] {
@@ -396,11 +436,10 @@ impl LocalSpeech {
     }
 }
 
-pub(crate) async fn run_local_speech_actor(
+async fn run_local_speech(
     path: PathBuf,
-    bridge: Arc<dyn OmniSessionBridge>,
-    mut commands: mpsc::UnboundedReceiver<ActorCommand>,
-    audio_chunks: Arc<AtomicU64>,
+    handler: Arc<dyn SpokenInstructionHandler>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
 ) {
     let mut speech = LocalSpeech {
         path,
@@ -423,20 +462,14 @@ pub(crate) async fn run_local_speech_actor(
             // means the speaker has not gone quiet.
             biased;
             command = commands.recv() => match command {
-                Some(ActorCommand::PushAudio16k(samples, queued)) => {
-                    audio_chunks.fetch_add(1, Ordering::AcqRel);
-                    speech.audio(&samples, queued).await;
-                }
-                Some(ActorCommand::CancelResponse) => speech.discard().await,
-                Some(ActorCommand::Shutdown) | None => break,
-                Some(_) => {}
+                Some(Command::Audio(samples, queued)) => speech.audio(&samples, queued).await,
+                Some(Command::Discard) => speech.discard().await,
+                Some(Command::Shutdown) | None => break,
             },
             reply = next_reply(&mut speech.helper) => match reply {
                 Some(reply) => {
                     if let Some(text) = speech.accept(reply) {
-                        bridge
-                            .on_control_event(OmniControlEvent::SpokenInstruction { text })
-                            .await;
+                        handler.on_spoken_instruction(text).await;
                     }
                 }
                 None => speech.helper_failed("the helper exited"),

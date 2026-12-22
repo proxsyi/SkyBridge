@@ -1,22 +1,17 @@
 //! Modular multi-provider registry for the SkyBridge reference agent.
 //!
-//! Supports DashScope (default, backward compatible), OpenAI Realtime+Vision,
-//! Google Gemini Live+Vision, OpenRouter, Anthropic Claude, DeepSeek Direct,
-//! and keyless Local/OpenAI-compatible servers (Ollama, LM Studio, vLLM).
+//! Supports DashScope (default, backward compatible), OpenAI, Google Gemini, OpenRouter,
+//! Anthropic Claude, DeepSeek Direct, and keyless Local/OpenAI-compatible servers
+//! (Ollama, LM Studio, vLLM).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const DEFAULT_DASHSCOPE_HTTP_URL: &str =
     "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
-pub const DEFAULT_DASHSCOPE_REALTIME_WS_URL: &str =
-    "wss://dashscope.aliyuncs.com/api-ws/v1/realtime";
 pub const DEFAULT_OPENAI_HTTP_URL: &str = "https://api.openai.com/v1/chat/completions";
-pub const DEFAULT_OPENAI_REALTIME_WS_URL: &str = "wss://api.openai.com/v1/realtime";
 pub const DEFAULT_GEMINI_HTTP_URL: &str =
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-pub const DEFAULT_GEMINI_LIVE_WS_URL: &str =
-    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const DEFAULT_OPENROUTER_HTTP_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const DEFAULT_ANTHROPIC_HTTP_URL: &str = "https://api.anthropic.com/v1/messages";
 pub const DEFAULT_DEEPSEEK_HTTP_URL: &str = "https://api.deepseek.com/chat/completions";
@@ -80,9 +75,9 @@ impl ProviderId {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Dashscope => "DashScope (Qwen Omni + DeepSeek)",
-            Self::Openai => "OpenAI (Realtime + Vision)",
-            Self::Gemini => "Google Gemini (Live + Vision)",
+            Self::Dashscope => "DashScope",
+            Self::Openai => "OpenAI",
+            Self::Gemini => "Google Gemini",
             Self::Openrouter => "OpenRouter (Claude / Gemini / Qwen / GPT)",
             Self::Anthropic => "Anthropic Claude",
             Self::Deepseek => "DeepSeek Direct",
@@ -129,49 +124,6 @@ impl ProviderId {
         }
     }
 
-    pub fn voice_supported(self) -> bool {
-        matches!(self, Self::Dashscope | Self::Openai | Self::Gemini)
-    }
-
-    pub fn default_voice_protocol(self) -> VoiceProtocol {
-        match self {
-            Self::Dashscope => VoiceProtocol::DashScopeRealtime,
-            Self::Openai => VoiceProtocol::OpenAiRealtime,
-            Self::Gemini => VoiceProtocol::GeminiLive,
-            Self::Openrouter
-            | Self::Anthropic
-            | Self::Deepseek
-            | Self::Local
-            | Self::OpenAiCompatible => VoiceProtocol::None,
-        }
-    }
-
-    pub fn default_voice_model(self) -> Option<&'static str> {
-        match self {
-            Self::Dashscope => Some("qwen3.8-omni-flash-realtime"),
-            Self::Openai => Some("gpt-realtime"),
-            Self::Gemini => Some("gemini-2.5-flash-native-audio-preview"),
-            Self::Openrouter
-            | Self::Anthropic
-            | Self::Deepseek
-            | Self::Local
-            | Self::OpenAiCompatible => None,
-        }
-    }
-
-    pub fn default_voice_ws_url(self) -> Option<&'static str> {
-        match self {
-            Self::Dashscope => Some(DEFAULT_DASHSCOPE_REALTIME_WS_URL),
-            Self::Openai => Some(DEFAULT_OPENAI_REALTIME_WS_URL),
-            Self::Gemini => Some(DEFAULT_GEMINI_LIVE_WS_URL),
-            Self::Openrouter
-            | Self::Anthropic
-            | Self::Deepseek
-            | Self::Local
-            | Self::OpenAiCompatible => None,
-        }
-    }
-
     /// Empty when the user must choose, so requests never go to a guessed service.
     pub fn default_cua_model(self) -> &'static str {
         match self {
@@ -214,25 +166,19 @@ impl fmt::Display for ProviderId {
     }
 }
 
-/// Wire protocol used for live bidirectional voice+vision streaming.
+/// How spoken instructions are handled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceProtocol {
-    #[default]
-    DashScopeRealtime,
-    OpenAiRealtime,
-    GeminiLive,
     /// On-device speech-to-text. Spoken instructions go to the main model.
     LocalSpeech,
+    #[default]
     None,
 }
 
 impl VoiceProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::DashScopeRealtime => "dashscope_realtime",
-            Self::OpenAiRealtime => "openai_realtime",
-            Self::GeminiLive => "gemini_live",
             Self::LocalSpeech => "local_speech",
             Self::None => "none",
         }

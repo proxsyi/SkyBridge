@@ -77,6 +77,8 @@ OPENAI_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
 
 Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:8765` in **SkyBridge**, and toggle **ON**.
 
+The agent uses one main vision model and takes typed instructions. To speak instead, turn on [on-device speech](docs/local-speech.md) with `--voice-model local`. **Breaking change:** cloud voice models and spoken replies were removed; [see what to change](docs/local-speech.md).
+
 To keep an agent's history in the app's Trajectory Inspector when it runs on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
 
 </details>
@@ -85,7 +87,7 @@ To keep an agent's history in the app's Trajectory Inspector when it runs on the
 
 ## 🎬 Demo
 
-Voice-to-GUI transit planning on Amap (`ditu.amap.com`) and structured summary synthesis in macOS **TextEdit**, driven end-to-end through `Skydive.app` + **SkyBridge**:
+Voice-to-GUI transit planning on Amap (`ditu.amap.com`) and structured summary synthesis in macOS **TextEdit**, driven end-to-end through `Skydive.app` + **SkyBridge** (recorded before cloud voice was removed):
 
 [![Watch SkyBridge Demo — Voice-to-GUI Amap Transit & TextEdit (0:49)](assets/demo-amap-transit.jpg)](https://github.com/user-attachments/assets/f735d3bf-5297-46ba-b9f3-e99f34147c0a)
 
@@ -115,10 +117,10 @@ One-click Custom ↔ Official switching, saved server presets, and visual step-b
 
 ## 🧩 Build Your Own Agent Server (`server-kit`)
 
-Turn your own vision or multimodal model into a `Skydive.app`-compatible Computer-Use Agent server without rebuilding screen streaming, voice handling, or desktop input from scratch:
+Turn your own vision or multimodal model into a `Skydive.app`-compatible Computer-Use Agent server without rebuilding screen streaming, microphone input, or desktop input from scratch:
 
 1. Implement `sky_bridge_protocol::SkyBridgeAgentBackend` (per-session `SkyBridgeSessionHandler`).
-2. Wrap sessions with `sky_bridge_server_kit::AgentSessionContext` for settle-gated screen frames and live voice barge-in preemption.
+2. Wrap sessions with `sky_bridge_server_kit::AgentSessionContext` for settle-gated screen frames and turn preemption.
 3. Mount `sky_bridge_protocol::axum_router` + `sky_bridge_server_kit::build_trace_api_router` so `⌘H` replays your trajectories automatically.
 
 Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deepseek-cascade/src/).
@@ -132,7 +134,7 @@ Reference implementation: [`agents/omni-deepseek-cascade/src/`](agents/omni-deep
 | Layer | Path | Role |
 | --- | --- | --- |
 | **Menu Bar App** | [`apps/SkyBridgeMenuBar/`](apps/SkyBridgeMenuBar/) | SwiftUI switcher (EN / 中文), First-Run Onboarding, and Trajectory Inspector (`⌘H`). |
-| **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, SQLite vault isolation, and `CoreAudio` playout. |
+| **Local Bridge** | [`crates/sky-bridge/`](crates/sky-bridge/) | Per-app Split-TLS (`:8443`) & `SOCKS5` (`:1086`), lease-based route watchdog, and SQLite vault isolation. |
 | **Protocol Layer** | [`crates/sky-bridge-protocol/`](crates/sky-bridge-protocol/) | Native `HTTP + WebRTC` signaling, H.264/Opus media pipeline, and streaming `og` action compiler. |
 | **Server Kit** | [`crates/sky-bridge-server-kit/`](crates/sky-bridge-server-kit/) | `AgentSessionContext`, adaptive frame settle gating, turn preemption, and v2 MP4/M4A trace API. |
 | **Reference Agent** | [`agents/omni-deepseek-cascade/`](agents/omni-deepseek-cascade/) | Standalone multi-provider reference server (OpenAI, Gemini, Claude, OpenRouter, DeepSeek, DashScope, and Local Ollama / LM Studio / vLLM). |

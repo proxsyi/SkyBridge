@@ -7,10 +7,9 @@
 //!   **Custom Agent Server** (`http(s)://` WebRTC signaling forwarder) backed by a connection-bound
 //!   Route Watchdog `LaunchDaemon`
 //! - Dual-profile `Tasks.vault/official` <-> `Tasks.vault/custom_<hash>` SQLite isolation & `AQAA` sanitizer
-//! - Bridge-hosted macOS `CoreAudio` `24 kHz` physical speaker playout sidecar (`:8766`)
+//! - Local control API for the macOS Menu Bar App (`:8766`)
 
 pub mod admin_api;
-pub mod local_audio;
 pub mod profile_vault;
 pub mod route_watchdog;
 pub mod trajectories;
@@ -20,7 +19,6 @@ use crate::admin_api::{
     default_bridge_config_path, normalize_upstream_url, spawn_admin_server, BridgeControlState,
     PersistedBridgeConfig, DEFAULT_ADMIN_ADDR, DEFAULT_CUSTOM_UPSTREAM_URL,
 };
-use crate::local_audio::LocalAudioPlayer;
 use crate::profile_vault::{
     default_skydive_app_support_dir, profile_key_for_mode, switch_tasks_vault_in_dir,
 };
@@ -56,7 +54,7 @@ pub struct BridgeCli {
     #[arg(long, env = "SKY_BRIDGE_SOCKS5_ADDR", default_value = "127.0.0.1:1086")]
     pub socks5_addr: Option<SocketAddr>,
 
-    /// Local control-plane & CoreAudio sidecar HTTP bind address for the macOS Menu Bar App.
+    /// Local control-plane HTTP bind address for the macOS Menu Bar App.
     #[arg(long, env = "SKY_BRIDGE_ADMIN_ADDR", default_value = DEFAULT_ADMIN_ADDR)]
     pub admin_addr: SocketAddr,
 
@@ -117,14 +115,6 @@ pub struct BridgeCli {
     #[arg(long, env = "SKY_BRIDGE_APP_PATH")]
     pub skydive_app_path: Option<PathBuf>,
 
-    /// Enable Bridge CoreAudio physical speaker playout (`24 kHz` mono `s16le`).
-    #[arg(long, env = "SKY_BRIDGE_LOCAL_AUDIO_PLAYOUT", default_value_t = true)]
-    pub local_audio_playout: bool,
-
-    /// Optional macOS CoreAudio output device name/UID substring.
-    #[arg(long, env = "SKY_BRIDGE_AUDIO_OUTPUT_DEVICE")]
-    pub audio_output_device: Option<String>,
-
     /// Trace directory read by the Trajectory Inspector.
     #[arg(
         long,
@@ -184,15 +174,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
             BridgeRoutingMode::Custom
         };
     }
-    if !cli.local_audio_playout {
-        persisted.local_audio_enabled = false;
-    }
     persisted.save(&config_path);
-
-    let local_audio = LocalAudioPlayer::new(
-        persisted.local_audio_enabled,
-        cli.audio_output_device.as_deref(),
-    );
 
     let target = Arc::new(RwLock::new(DynamicUpstreamTarget {
         mode: persisted.mode,
@@ -275,7 +257,6 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         target,
         split_proxy: Some(Arc::clone(&split_proxy)),
         route_lease,
-        local_audio,
         app_support_dir,
         skydive_app_override: cli.skydive_app_path,
         probe_client,

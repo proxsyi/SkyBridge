@@ -4,45 +4,34 @@ use crate::cua_client::{
     CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
+use crate::local_speech::{is_stop_instruction, LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
-use crate::omni_client::{
-    unix_now_ms, OmniClientConfig, OmniControlEvent, OmniRealtimeClient, OmniSessionBridge,
-    ScreenNoteAction, ScreenNoteControlCall, UiResumePolicy, UiTaskControlArgs, UiTaskControlCall,
-    UiTaskIntent,
-};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
-    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, DecodedVideoFrame,
-    MAX_SPOKEN_SUMMARY_BYTES, OgTurnStreamer, Point, SessionHandle, SkyBridgeAgentBackend,
+    BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource,
 };
 use sky_bridge_server_kit::{
-    format_execution_outcome, parse_offer_notes_config, AdaptiveFrameSampler,
-    HttpSidecarTtsObserver, TtsObserver,
+    format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
-const OMNI_THUMBNAIL_MAX_WIDTH: u32 = 1056;
-const OMNI_THUMBNAIL_QUALITY: u8 = 80;
-const MAX_MULTI_CLAUSE_IDLE_WAIT: Duration = Duration::from_secs(12);
 
-/// Pure dual-model `SkyBridgeAgentBackend` built on `sky-bridge-server-kit` (100% decoupled from
-/// `sky-bridge` proxy & OS audio drivers).
+/// `SkyBridgeAgentBackend` with one main vision model, built on `sky-bridge-server-kit`
+/// (100% decoupled from the `sky-bridge` proxy).
 pub struct CascadeOrchestratorBackend {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
-    tts_sidecar: Option<Arc<dyn TtsObserver>>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -54,15 +43,10 @@ impl CascadeOrchestratorBackend {
             config.fresh_frame_timeout_ms,
             config.jpeg_quality,
         );
-        let tts_sidecar = config
-            .bridge_sidecar_url
-            .as_deref()
-            .map(|url| HttpSidecarTtsObserver::new(url) as Arc<dyn TtsObserver>);
         Ok(Self {
             config: Arc::new(config),
             cua,
             sampler,
-            tts_sidecar,
         })
     }
 
@@ -89,7 +73,6 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.config.clone(),
             self.cua.clone(),
             self.sampler.clone(),
-            self.tts_sidecar.clone(),
         )?;
         info!(
             stage = "session_initialized",
@@ -97,7 +80,6 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             session_id = %session_id,
             provider = self.config.provider.as_str(),
             voice_protocol = self.config.voice_protocol.as_str(),
-            omni_model = %self.config.omni_model,
             cua_model = %self.config.cua_model,
             coord_space = ?self.config.resolved_coord_space(),
             reasoning_effort = %reasoning_effort,
@@ -111,24 +93,22 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreemptReason {
-    SpeechBargeInOnTypedTask,
     AudioClear,
     InputNack,
     CommandInterrupted,
     NewTypedPrompt,
-    VoiceControlIntent,
+    SpokenInstruction,
     SessionClosed,
 }
 
 impl PreemptReason {
     fn as_str(self) -> &'static str {
         match self {
-            Self::SpeechBargeInOnTypedTask => "speech_started",
             Self::AudioClear => "audio_clear",
             Self::InputNack => "computer.input.nack",
             Self::CommandInterrupted => "command_interrupted",
             Self::NewTypedPrompt => "new_text_prompt",
-            Self::VoiceControlIntent => "ui_task_control",
+            Self::SpokenInstruction => "spoken_instruction",
             Self::SessionClosed => "session_closed",
         }
     }
@@ -137,20 +117,10 @@ impl PreemptReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackedTaskLifecycle {
     Executing,
-    PausedForBargeIn,
-    PausedExplicit,
+    Paused,
     Completed,
     Cancelled,
     Failed,
-}
-
-#[derive(Clone, Debug)]
-struct QueuedSubGoal {
-    call_id: String,
-    goal: String,
-    completion_criteria: Option<String>,
-    exact_text: Vec<String>,
-    authoritative_transcript: Option<String>,
 }
 
 struct ActiveCuaRun {
@@ -159,20 +129,13 @@ struct ActiveCuaRun {
 
 struct TrackedTask {
     task_id: u64,
-    active_call_id: Option<String>,
     title: String,
-    active_subgoal: String,
-    full_goal: String,
-    voice_triggered: bool,
-    origin_utterance_epoch: u64,
+    goal: String,
     origin_event_id: Option<String>,
-    pending_subgoals: VecDeque<QueuedSubGoal>,
-    trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
-    /// A command was sent for the active sub-goal. Kept across pauses and interrupted turns.
+    /// A command was sent for this task, including in interrupted turns.
     commands_sent: bool,
     lifecycle: TrackedTaskLifecycle,
-    emitted_custom_annotations: bool,
     extracted_note_lines: Vec<String>,
 }
 
@@ -181,19 +144,10 @@ struct OrchestratorState {
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
     active_run: Option<ActiveCuaRun>,
-    pre_ttft_verify_cancel: Option<(CancellationToken, Arc<AtomicBool>)>,
     current_task: Option<TrackedTask>,
-    /// Persistent GUI subagent conversation history shared across all `ui_task_control` and
-    /// `TextPrompt` tasks within the same WebRTC session so visual context is never lost.
+    /// Persistent conversation history shared across all tasks within the same WebRTC session so
+    /// visual context is never lost.
     cua_history: Option<CuaConversationHistory>,
-    user_currently_speaking: bool,
-    utterance_settled: bool,
-    utterance_epoch: u64,
-    omni_tool_in_flight: bool,
-    has_auto_screen_note: bool,
-    note_counter: u64,
-    last_omni_thumb_at: Option<Instant>,
-    last_omni_thumb_ntp_ms: Option<i64>,
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
     turn_peer_errors: Vec<String>,
@@ -202,8 +156,8 @@ struct OrchestratorState {
     mac_ntp_offset_ms: Option<i64>,
 }
 
-/// Per-session orchestrator bridging WebRTC events, `OmniRealtimeClient`, `CuaClient`,
-/// native `Skydive.app` floating screen notes + `SkydiveNotesWindow`, and Bridge speaker playout.
+/// Per-session orchestrator bridging WebRTC events, on-device speech, `CuaClient`, and
+/// native `Skydive.app` floating screen notes + `SkydiveNotesWindow`.
 pub struct SessionOrchestrator {
     session_id: String,
     frame_telemetry_enabled: bool,
@@ -211,49 +165,25 @@ pub struct SessionOrchestrator {
     session_context: Option<String>,
     enabled_symbolic_hotkeys: Option<Vec<String>>,
     notes_save_dir: Option<PathBuf>,
-    default_text1_size: f64,
     handle: SessionHandle,
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
-    tts_sidecar: Option<Arc<dyn TtsObserver>>,
     tracer: Option<SessionModelTracer>,
-    omni: OnceLock<OmniRealtimeClient>,
-    subgoal_notify: Arc<Notify>,
+    speech: Option<LocalSpeechClient>,
     state: Mutex<OrchestratorState>,
 }
 
-struct WeakOmniBridge {
+struct WeakSpeechHandler {
     target: Weak<SessionOrchestrator>,
 }
 
 #[async_trait]
-impl OmniSessionBridge for WeakOmniBridge {
-    async fn on_tts_pcm24k_mono(&self, samples: Vec<i16>) {
+impl SpokenInstructionHandler for WeakSpeechHandler {
+    async fn on_spoken_instruction(&self, text: String) {
         if let Some(orch) = self.target.upgrade() {
-            if let Some(sidecar) = orch.tts_sidecar.as_ref() {
-                sidecar.on_tts_pcm24k(&samples);
-            }
-            if let Err(err) = orch.handle.push_tts_pcm24k_mono(&samples).await {
-                debug!(%err, "failed pushing 24kHz TTS samples to SessionHandle");
-            }
-        }
-    }
-
-    async fn on_hud_stash_label(&self, stash: String) {
-        if let Some(orch) = self.target.upgrade() {
-            let pill = truncate_for_hud_pill(&stash);
-            let _ = orch
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&pill))
-                .await;
-        }
-    }
-
-    async fn on_control_event(&self, event: OmniControlEvent) {
-        if let Some(orch) = self.target.upgrade() {
-            if let Err(err) = orch.handle_omni_event(event).await {
-                warn!(%err, "error processing Qwen-Omni control event");
+            if let Err(err) = orch.handle_spoken_instruction(text).await {
+                warn!(%err, "error processing spoken instruction");
             }
         }
     }
@@ -267,7 +197,6 @@ impl SessionOrchestrator {
         config: Arc<AgentServerConfig>,
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
-        tts_sidecar: Option<Arc<dyn TtsObserver>>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -283,66 +212,48 @@ impl SessionOrchestrator {
                 Some(trimmed.to_owned())
             }
         };
-        let (notes_save_dir, default_text1_size) =
-            parse_offer_notes_config(session_context.as_deref());
+        let (notes_save_dir, _) = parse_offer_notes_config(session_context.as_deref());
         let enabled_symbolic_hotkeys = offer.enabled_symbolic_hotkeys();
+        let speech_helper = match config.voice_protocol {
+            VoiceProtocol::LocalSpeech => Some(
+                config
+                    .speech_helper
+                    .clone()
+                    .context("no speech helper is configured")?,
+            ),
+            VoiceProtocol::None => None,
+        };
         let tracer = SessionModelTracer::spawn_if_enabled(&config, &session_id, &offer);
 
-        let orch = Arc::new(Self {
+        Ok(Arc::new_cyclic(|target| Self {
             session_id,
             frame_telemetry_enabled: offer.frame_telemetry.unwrap_or(false),
             reasoning_effort: offer.reasoning_effort.clone(),
             session_context,
             enabled_symbolic_hotkeys,
             notes_save_dir,
-            default_text1_size,
             handle,
-            config: config.clone(),
+            config,
             cua,
             sampler,
-            tts_sidecar,
-            tracer: tracer.clone(),
-            omni: OnceLock::new(),
-            subgoal_notify: Arc::new(Notify::new()),
+            tracer,
+            speech: speech_helper.map(|helper| {
+                let target = target.clone();
+                LocalSpeechClient::spawn(helper, Arc::new(WeakSpeechHandler { target }))
+            }),
             state: Mutex::new(OrchestratorState {
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
                 active_run: None,
-                pre_ttft_verify_cancel: None,
                 current_task: None,
                 cua_history: None,
-                user_currently_speaking: false,
-                utterance_settled: true,
-                utterance_epoch: 1,
-                omni_tool_in_flight: false,
-                has_auto_screen_note: false,
-                note_counter: 0,
-                last_omni_thumb_at: None,
-                last_omni_thumb_ntp_ms: None,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
                 turn_peer_errors: Vec::new(),
                 mac_ntp_offset_ms: None,
             }),
-        });
-
-        let bridge = Arc::new(WeakOmniBridge {
-            target: Arc::downgrade(&orch),
-        });
-        let omni_client = OmniRealtimeClient::spawn(
-            OmniClientConfig::from_server_config_with_tracer(&config, tracer),
-            bridge,
-        )?;
-        let _ = orch.omni.set(omni_client);
-
-        Ok(orch)
-    }
-
-    fn omni(&self) -> &OmniRealtimeClient {
-        self.omni
-            .get()
-            .expect("OmniRealtimeClient initialized in SessionOrchestrator::new")
+        }))
     }
 
     pub async fn recorded_telemetries(&self) -> Vec<DeepSeekTurnTelemetry> {
@@ -352,9 +263,8 @@ impl SessionOrchestrator {
     /// Execute instant preemption on explicit cancellation/interruption sources:
     /// 1. Cancel in-flight DeepSeek HTTP/2 SSE stream (`CancellationToken`).
     /// 2. Emit `op: "cancelled"` for any `begin`'d-but-unfinalized commands (`abort_in_flight()`).
-    /// 3. Flush queued `48 kHz` WebRTC TTS samples (`clear_tts_queue()`).
-    /// 4. Suppress incoming TTS deltas and send `response.cancel` to Qwen-Omni (`cancel_response()`).
-    /// 5. Advance post-interruption frame fence (`mark_nack_fence()` -> `+51 ms`) whenever an active
+    /// 3. Drop speech that has not become an instruction yet (`discard()`).
+    /// 4. Advance post-interruption frame fence (`mark_nack_fence()` -> `+51 ms`) whenever an active
     ///    execution or physical client `nack` / `audio_clear` is preempted.
     async fn preempt_immediately(
         &self,
@@ -373,42 +283,28 @@ impl SessionOrchestrator {
             };
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
-                st.pre_ttft_verify_cancel = None;
             }
             if let (Some(task), Some(new_state)) = (st.current_task.as_mut(), next_lifecycle) {
                 if matches!(
                     task.lifecycle,
-                    TrackedTaskLifecycle::Executing | TrackedTaskLifecycle::PausedForBargeIn
+                    TrackedTaskLifecycle::Executing | TrackedTaskLifecycle::Paused
                 ) {
                     task.lifecycle = new_state;
                 }
             }
             (had_active_run, force_nack_fence || had_active_run)
         };
-        if was_running || !matches!(reason, PreemptReason::InputNack) {
-            self.subgoal_notify.notify_waiters();
-        }
 
         // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz whenever
-        // the user moves their physical mouse/trackpad, even when no CUA task is running.
-        // Never flush TTS voiceover on an idle mouse move, and never send `response.cancel`
-        // to Qwen-Omni on `InputNack` (physical cursor movement must not abort live voice/tool turns;
-        // audio interruptions arrive separately via `speech_started` / `audio.clear`).
-        if was_running || !matches!(reason, PreemptReason::InputNack) {
-            if let Some(sidecar) = self.tts_sidecar.as_ref() {
-                sidecar.on_tts_flush();
-            }
-            self.handle.clear_tts_queue();
-        }
-        // CRITICAL (#106 fix + real-hardware 30 Hz InputNack isolation): Never send `response.cancel`
-        // to Qwen-Omni on `VoiceControlIntent`, `SpeechBargeInOnTypedTask`, or `InputNack`.
+        // the user moves their physical mouse/trackpad, so it must not drop a sentence. A spoken
+        // instruction must not drop the next one either.
         if !matches!(
             reason,
-            PreemptReason::SpeechBargeInOnTypedTask
-                | PreemptReason::VoiceControlIntent
-                | PreemptReason::InputNack
+            PreemptReason::SpokenInstruction | PreemptReason::InputNack
         ) {
-            self.omni().cancel_response();
+            if let Some(speech) = self.speech.as_ref() {
+                speech.discard();
+            }
         }
         if should_fence {
             let fence_ntp = self.handle.mark_nack_fence();
@@ -425,7 +321,7 @@ impl SessionOrchestrator {
             }
             if matches!(
                 reason,
-                PreemptReason::VoiceControlIntent
+                PreemptReason::SpokenInstruction
                     | PreemptReason::NewTypedPrompt
                     | PreemptReason::AudioClear
             ) {
@@ -457,13 +353,7 @@ impl SessionOrchestrator {
 
     async fn start_or_replace_cua_task(
         self: &Arc<Self>,
-        call_id: Option<String>,
         goal: String,
-        completion_criteria: Option<String>,
-        exact_text: Vec<String>,
-        authoritative_transcript: Option<String>,
-        source: TaskSource,
-        voice_triggered: bool,
         submission_id: Option<String>,
         origin_event_id: Option<String>,
     ) -> Result<()> {
@@ -473,19 +363,12 @@ impl SessionOrchestrator {
         }
 
         let title = derive_task_title(&trimmed_goal);
-        let request_text = match source {
-            TaskSource::SpokenSummary => {
-                truncate_utf8_bytes(&trimmed_goal, MAX_SPOKEN_SUMMARY_BYTES)
-            }
-            TaskSource::Typed => trimmed_goal.clone(),
-        };
-
         let task_id = self.handle.allocate_task_id().await;
         let record = TaskRecord::new_active(
             task_id,
             title.clone(),
-            request_text,
-            source,
+            trimmed_goal.clone(),
+            TaskSource::Typed,
             submission_id,
         );
         self.handle
@@ -497,7 +380,7 @@ impl SessionOrchestrator {
             .await;
 
         let cancel = CancellationToken::new();
-        let (epoch, clear_prev_auto_note) = {
+        let epoch = {
             let mut st = self.state.lock().await;
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
@@ -506,63 +389,41 @@ impl SessionOrchestrator {
                 Some(TrackedTaskLifecycle::Completed) => "completed",
                 Some(TrackedTaskLifecycle::Cancelled) => "cancelled",
                 Some(TrackedTaskLifecycle::Failed) => "stopped with error",
-                Some(TrackedTaskLifecycle::PausedForBargeIn)
-                | Some(TrackedTaskLifecycle::PausedExplicit) => "paused",
+                Some(TrackedTaskLifecycle::Paused) => "paused",
                 Some(TrackedTaskLifecycle::Executing) => "replaced by new instruction",
                 None => "none",
             };
             if let Some(existing_history) = st.cua_history.as_mut() {
-                existing_history.start_next_task_preserving_context(
-                    trimmed_goal.clone(),
-                    completion_criteria,
-                    exact_text,
-                    authoritative_transcript,
-                    prev_outcome,
-                );
+                existing_history
+                    .start_next_task_preserving_context(trimmed_goal.clone(), prev_outcome);
             } else {
                 let mut history = CuaConversationHistory::new(
                     trimmed_goal.clone(),
-                    completion_criteria,
-                    exact_text,
                     self.config.sliding_window_images,
                 );
-                history.set_authoritative_transcript(authoritative_transcript);
                 history.set_session_context(self.session_context.clone());
                 history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
                 history.set_coord_space(self.config.resolved_coord_space());
                 st.cua_history = Some(history);
             }
             st.turn_peer_errors.clear();
-            let clear_auto = std::mem::replace(&mut st.has_auto_screen_note, false);
             st.generation_epoch += 1;
             let epoch = st.generation_epoch;
-            let origin_utt = st.utterance_epoch;
             st.current_task = Some(TrackedTask {
                 task_id,
-                active_call_id: call_id,
-                title: title.clone(),
-                active_subgoal: trimmed_goal.clone(),
-                full_goal: trimmed_goal,
-                voice_triggered,
-                origin_utterance_epoch: origin_utt,
+                title,
+                goal: trimmed_goal,
                 origin_event_id,
-                pending_subgoals: VecDeque::new(),
-                trailing_readout_note: None,
                 last_turn_ntp_ms: None,
                 commands_sent: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
-                emitted_custom_annotations: false,
                 extracted_note_lines: Vec::new(),
             });
             st.active_run = Some(ActiveCuaRun {
                 cancel: cancel.clone(),
             });
-            (epoch, clear_auto)
+            epoch
         };
-
-        if clear_prev_auto_note {
-            let _ = self.handle.clear_annotations(None).await;
-        }
 
         let orch = Arc::clone(self);
         tokio::spawn(async move {
@@ -576,159 +437,12 @@ impl SessionOrchestrator {
         Ok(())
     }
 
-    /// Enqueue a subsequent clause onto the currently active voice task without cancelling
-    /// its in-flight `DeepSeek-V4.1` CUA turn! Returns `Ok(true)` if appended to an active task,
-    /// or `Ok(false)` if no unfinished task was active (caller should start a new task).
-    async fn try_append_subgoal_to_active_task(&self, call: &UiTaskControlCall) -> Result<bool> {
-        let subgoal_text = call
-            .args
-            .goal
-            .clone()
-            .filter(|g| !g.trim().is_empty())
-            .unwrap_or_else(|| call.authoritative_transcript.clone());
-        let trimmed = subgoal_text.trim().to_owned();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
-
-        let updated_task_record = {
-            let mut st = self.state.lock().await;
-            if st.active_run.is_none() {
-                return Ok(false);
-            }
-            let Some(task) = st.current_task.as_mut() else {
-                return Ok(false);
-            };
-            if task.lifecycle != TrackedTaskLifecycle::Executing {
-                return Ok(false);
-            }
-
-            if !task.full_goal.contains(&trimmed) {
-                task.full_goal = format!("{}，{}", task.full_goal, trimmed);
-            }
-            task.title = derive_task_title(&task.full_goal);
-            task.pending_subgoals.push_back(QueuedSubGoal {
-                call_id: call.call_id.clone(),
-                goal: trimmed.clone(),
-                completion_criteria: call.args.completion_criteria.clone(),
-                exact_text: call.args.exact_text.clone(),
-                authoritative_transcript: Some(call.authoritative_transcript.clone()),
-            });
-
-            let req = truncate_utf8_bytes(&task.full_goal, MAX_SPOKEN_SUMMARY_BYTES);
-            let record_tuple = (
-                TaskRecord::new_active(
-                    task.task_id,
-                    task.title.clone(),
-                    req,
-                    TaskSource::SpokenSummary,
-                    None,
-                ),
-                task.origin_event_id.clone(),
-                task.pending_subgoals.len(),
-            );
-
-            // If an intermediate `is_verification == true` HTTP request is currently waiting
-            // pre-TTFT (`0` tokens pushed to `OgTurnStreamer`), atomically cancel it so the CUA
-            // loop immediately coalesces into this newly appended sub-goal without wasting ~1.1s!
-            if let Some((vc, armed)) = st.pre_ttft_verify_cancel.take() {
-                if armed.swap(false, Ordering::AcqRel) {
-                    vc.cancel();
-                }
-            }
-
-            Some(record_tuple)
-        };
-
-        let Some((record, origin_ev, queue_depth)) = updated_task_record else {
-            return Ok(false);
-        };
-
-        info!(
-            stage = "cua_subgoal_enqueued",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            task_id = record.id,
-            queue_depth,
-            appended_subgoal = %trimmed,
-            "appended mid-utterance clause to active CUA task queue without preemption"
-        );
-
-        let _ = self.handle.upsert_task(record.clone(), origin_ev).await;
-        let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&record.title))
-            .await;
-        self.subgoal_notify.notify_waiters();
-        Ok(true)
-    }
-
-    async fn resume_paused_cua_task(self: &Arc<Self>, only_barge_in_pause: bool) -> Result<bool> {
-        let cancel = CancellationToken::new();
-        let maybe_epoch_and_title = {
-            let mut st = self.state.lock().await;
-            let allowed = match st.current_task.as_ref() {
-                None => return Ok(false),
-                Some(task) => {
-                    if only_barge_in_pause {
-                        task.lifecycle == TrackedTaskLifecycle::PausedForBargeIn
-                    } else {
-                        matches!(
-                            task.lifecycle,
-                            TrackedTaskLifecycle::PausedForBargeIn
-                                | TrackedTaskLifecycle::PausedExplicit
-                        )
-                    }
-                }
-            };
-            if !allowed {
-                return Ok(false);
-            }
-            if let Some(prev) = st.active_run.take() {
-                prev.cancel.cancel();
-            }
-            let title = {
-                let task = st.current_task.as_mut().expect("checked above");
-                task.lifecycle = TrackedTaskLifecycle::Executing;
-                task.title.clone()
-            };
-            st.generation_epoch += 1;
-            let epoch = st.generation_epoch;
-            st.active_run = Some(ActiveCuaRun {
-                cancel: cancel.clone(),
-            });
-            Some((epoch, title))
-        };
-
-        let Some((epoch, title)) = maybe_epoch_and_title else {
-            return Ok(false);
-        };
-
-        let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
-            .await;
-
-        let orch = Arc::clone(self);
-        tokio::spawn(async move {
-            if let Err(err) = orch.run_cua_loop(epoch, cancel).await {
-                let scrubbed = orch.config.redact(&err.to_string());
-                warn!(session_id = %orch.session_id, epoch, error = %scrubbed, "resumed CUA loop ended with error");
-                orch.fail_task_if_current(epoch, &scrubbed).await;
-            }
-        });
-
-        Ok(true)
-    }
-
     async fn run_cua_loop(self: &Arc<Self>, epoch: u64, cancel: CancellationToken) -> Result<()> {
-        // Scale turn budget generously across multi-clause pipelines.
         let max_turns = self.config.max_cua_turns.max(8);
         let mut consecutive_empty_turns = 0usize;
         let mut consecutive_parse_error_turns = 0usize;
         let mut consecutive_interrupted_turns = 0usize;
-        let mut subgoal_turn_count = 0usize;
-        let mut last_reply_cut_off = false;
+        let mut is_verification = false;
         let mut asked_to_confirm_finish = false;
 
         for _step in 0..max_turns {
@@ -767,75 +481,30 @@ impl SessionOrchestrator {
 
             let (
                 current_subgoal,
-                is_verification,
                 turn_enable_thinking,
                 turn_index,
                 user_prompt,
                 data_url,
                 messages,
-                turn_cancel,
-                pre_ttft_guard,
             ) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let mut coalesced_next: Option<QueuedSubGoal> = None;
                 let subgoal = {
-                    let Some(task) = st.current_task.as_mut() else {
+                    let Some(task) = st.current_task.as_ref() else {
                         return Ok(());
                     };
                     if task.lifecycle != TrackedTaskLifecycle::Executing {
                         return Ok(());
                     }
-
-                    // Intermediate Verification Coalescing (#106 fix):
-                    // When an action sub-goal finishes (`subgoal_turn_count > 0`) and `pending_subgoals`
-                    // ALREADY has a queued `Append` clause waiting, skip the standalone intermediate
-                    // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
-                    // on the fresh settled post-action frame (verifying once at the end of the task)!
-                    if subgoal_turn_count > 0
-                        && !last_reply_cut_off
-                        && !task.pending_subgoals.is_empty()
-                    {
-                        let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
-                        info!(
-                            stage = "cua_subgoal_dequeued",
-                            unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
-                            task_id = task.task_id,
-                            skipped_intermediate_verify = true,
-                            coalesced_subgoal = %coalesced.goal,
-                            "skipping intermediate standalone verification and advancing directly to coalesced sub-goal"
-                        );
-                        task.active_call_id = Some(coalesced.call_id.clone());
-                        task.active_subgoal = coalesced.goal.clone();
-                        task.commands_sent = false;
-                        task.last_turn_ntp_ms = None;
-                        subgoal_turn_count = 0;
-                        asked_to_confirm_finish = false;
-                        consecutive_empty_turns = 0;
-                        consecutive_parse_error_turns = 0;
-                        coalesced_next = Some(coalesced);
-                    }
-                    task.active_subgoal.clone()
+                    task.goal.clone()
                 };
-                if let Some(coalesced) = coalesced_next {
-                    if let Some(history) = st.cua_history.as_mut() {
-                        history.advance_to_subgoal(
-                            coalesced.goal,
-                            coalesced.completion_criteria,
-                            coalesced.exact_text,
-                            coalesced.authoritative_transcript,
-                        );
-                    }
-                }
 
-                let is_verify = subgoal_turn_count > 0;
                 let enable_thinking = DeepSeekCuaClient::select_adaptive_thinking(
                     &self.reasoning_effort,
                     &subgoal,
-                    is_verify,
+                    is_verification,
                 );
                 let history = st
                     .cua_history
@@ -845,17 +514,7 @@ impl SessionOrchestrator {
                 let (p, u, m) = history.build_messages(&cua_frame);
                 st.turn_peer_errors.clear();
 
-                let (tc, guard) = if is_verify {
-                    let vc = cancel.child_token();
-                    let armed = Arc::new(AtomicBool::new(true));
-                    st.pre_ttft_verify_cancel = Some((vc.clone(), Arc::clone(&armed)));
-                    (vc.clone(), Some((armed, vc)))
-                } else {
-                    st.pre_ttft_verify_cancel = None;
-                    (cancel.clone(), None)
-                };
-
-                (subgoal, is_verify, enable_thinking, idx, p, u, m, tc, guard)
+                (subgoal, enable_thinking, idx, p, u, m)
             };
 
             let turn_started_unix_ms = unix_now_ms();
@@ -886,7 +545,6 @@ impl SessionOrchestrator {
                 .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
             let mut delta_sink = LiveOgStreamerSink::new(
                 &mut streamer,
-                pre_ttft_guard,
                 self.config.resolved_coord_space(),
                 cua_frame.width,
                 cua_frame.height,
@@ -899,15 +557,10 @@ impl SessionOrchestrator {
                     &cua_frame,
                     messages,
                     turn_enable_thinking,
-                    turn_cancel,
+                    cancel.clone(),
                     &mut delta_sink,
                 )
                 .await;
-
-            {
-                let mut st = self.state.lock().await;
-                st.pre_ttft_verify_cancel = None;
-            }
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
@@ -958,34 +611,9 @@ impl SessionOrchestrator {
                             status: "cancelled".to_owned(),
                             raw_response_content: partial_content,
                             telemetry: Some(telemetry.clone()),
-                            client_execution_outcome: if !cancel.is_cancelled() {
-                                "coalesced_pre_ttft".to_owned()
-                            } else {
-                                "preempted".to_owned()
-                            },
+                            client_execution_outcome: "preempted".to_owned(),
                             peer_errors: Vec::new(),
                         });
-                    }
-                    if !cancel.is_cancelled() {
-                        // Cancelled cleanly pre-TTFT (0 DataChannel packets sent) because a new
-                        // `Append` clause arrived while waiting on intermediate verification!
-                        {
-                            let mut st = self.state.lock().await;
-                            if let Some(task) = st.current_task.as_mut() {
-                                // Post-action frame already settled; grab latest frame in 0.0ms!
-                                task.last_turn_ntp_ms = None;
-                            }
-                        }
-                        info!(
-                            stage = "cua_intermediate_verify_coalesced",
-                            unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
-                            task_id,
-                            turn = turn_index,
-                            elapsed_ms = round2(telemetry.total_ms),
-                            "coalesced pre-TTFT intermediate verification into newly appended sub-goal"
-                        );
-                        continue;
                     }
                     debug!(
                         session_id = %self.session_id,
@@ -1039,8 +667,6 @@ impl SessionOrchestrator {
                     return Err(err);
                 }
             };
-            // A step whose reply was cut off still needs its own check before the next step starts.
-            last_reply_cut_off = telemetry.reply_cut_off;
             if telemetry.reply_cut_off
                 && !summary.model_signaled_finish
                 && og_parse_errors.is_empty()
@@ -1122,7 +748,7 @@ impl SessionOrchestrator {
                     self.preempt_immediately(
                         PreemptReason::CommandInterrupted,
                         true,
-                        Some(TrackedTaskLifecycle::PausedExplicit),
+                        Some(TrackedTaskLifecycle::Paused),
                     )
                     .await;
                     let _ = self
@@ -1219,7 +845,7 @@ impl SessionOrchestrator {
                 continue;
             }
 
-            // Current sub-goal visually verified on post-action (or already-complete) screenshot!
+            // Goal visually verified on post-action (or already-complete) screenshot!
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
@@ -1244,25 +870,7 @@ impl SessionOrchestrator {
                         peer_errors: turn_peer_errors,
                     });
                 }
-                match self
-                    .advance_subgoal_or_wait_utterance(epoch, &cua_frame, user_prompt, data_url, &cancel)
-                    .await
-                {
-                    SubGoalTransition::NextSubGoalReady => {
-                        consecutive_empty_turns = 0;
-                        consecutive_parse_error_turns = 0;
-                        subgoal_turn_count = 0;
-                        asked_to_confirm_finish = false;
-                        continue;
-                    }
-                    SubGoalTransition::AllDone => {
-                        self.complete_task_if_current(epoch).await?;
-                        return Ok(());
-                    }
-                    SubGoalTransition::Aborted => {
-                        return Ok(());
-                    }
-                }
+                return self.complete_task_if_current(epoch).await;
             }
 
             if summary.emitted_commands == 0 {
@@ -1352,60 +960,30 @@ impl SessionOrchestrator {
                     if st.generation_epoch != epoch {
                         return Ok(());
                     }
-                    // Silence before any command is not success. A spoken request may still be
-                    // unfinished, so those wait below before failing.
-                    if !st.current_task.as_ref().is_some_and(|t| t.voice_triggered) {
-                        if consecutive_empty_turns >= 3 {
-                            drop(st);
-                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
-                            return Ok(());
-                        }
-                        if let Some(history) = st.cua_history.as_mut() {
-                            history.record_completed_turn(
-                                &cua_frame,
-                                user_prompt,
-                                data_url,
-                                raw_content,
-                                EMPTY_REPLY_NOTICE.to_owned(),
-                            );
-                        }
-                        continue;
+                    // Silence before any command is not success.
+                    if consecutive_empty_turns >= 3 {
+                        drop(st);
+                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                        return Ok(());
                     }
-                }
-                if consecutive_empty_turns >= 2 {
-                    match self
-                        .advance_subgoal_or_wait_utterance(
-                            epoch,
+                    if let Some(history) = st.cua_history.as_mut() {
+                        history.record_completed_turn(
                             &cua_frame,
                             user_prompt,
                             data_url,
-                            &cancel,
-                        )
-                        .await
-                    {
-                        SubGoalTransition::NextSubGoalReady => {
-                            consecutive_empty_turns = 0;
-                            consecutive_parse_error_turns = 0;
-                            subgoal_turn_count = 0;
-                            asked_to_confirm_finish = false;
-                            continue;
-                        }
-                        SubGoalTransition::AllDone if !commands_sent => {
-                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
-                            return Ok(());
-                        }
-                        SubGoalTransition::AllDone => {
-                            self.complete_task_if_current(epoch).await?;
-                            return Ok(());
-                        }
-                        SubGoalTransition::Aborted => return Ok(()),
+                            raw_content,
+                            EMPTY_REPLY_NOTICE.to_owned(),
+                        );
                     }
+                    continue;
+                }
+                if consecutive_empty_turns >= 2 {
+                    return self.complete_task_if_current(epoch).await;
                 }
                 continue;
             }
             consecutive_empty_turns = 0;
             consecutive_parse_error_turns = 0;
-            subgoal_turn_count += 1;
 
             let mut outcome_desc =
                 format_execution_outcome(&summary.results, summary.had_stale_context);
@@ -1433,8 +1011,7 @@ impl SessionOrchestrator {
                     peer_errors: turn_peer_errors,
                 });
             }
-            let (turn_has_annotations, turn_note_lines) =
-                inspect_og_annotations_and_notes(&raw_content);
+            let turn_note_lines = extract_og_note_lines(&raw_content);
             // Causal Post-Execution NTP Fence:
             // Compute the Mac NTP timestamp when execution ACTUALLY finished on the client
             // (`server_unix_ms + mac_ntp_offset_ms + render_margin_ms`), so Turn k+1 NEVER
@@ -1470,9 +1047,6 @@ impl SessionOrchestrator {
                     "computed STIME causal post-execution frame fence"
                 );
                 if let Some(task) = st.current_task.as_mut() {
-                    if turn_has_annotations {
-                        task.emitted_custom_annotations = true;
-                    }
                     for nl in turn_note_lines {
                         if !task.extracted_note_lines.contains(&nl) {
                             task.extracted_note_lines.push(nl);
@@ -1492,17 +1066,7 @@ impl SessionOrchestrator {
                     );
                 }
             }
-
-            // Issue 2a (#110 fix): When a voice-triggered task completes an action turn while the
-            // user is STILL mid-utterance (`!utterance_settled`) and no `Append` sub-goal has been
-            // enqueued yet, park cleanly until either the next `Append` clause arrives (so we skip
-            // intermediate verification and run the next clause directly!) or the utterance settles
-            // (eliminating back-to-back mid-speech verification bursts and DashScope HTTP 429 load).
-            if !is_verification
-                && !self.park_if_voice_utterance_still_ongoing(epoch, &cancel).await
-            {
-                return Ok(());
-            }
+            is_verification = true;
         }
 
         self.fail_task_if_current(
@@ -1511,178 +1075,6 @@ impl SessionOrchestrator {
         )
         .await;
         Ok(())
-    }
-
-    async fn park_if_voice_utterance_still_ongoing(
-        &self,
-        epoch: u64,
-        cancel: &CancellationToken,
-    ) -> bool {
-        const MAX_MID_UTTERANCE_PARK: Duration = Duration::from_secs(6);
-        let park_started = Instant::now();
-        let deadline = tokio::time::Instant::now() + MAX_MID_UTTERANCE_PARK;
-        let mut logged_park = false;
-
-        loop {
-            if cancel.is_cancelled() {
-                return false;
-            }
-            let notified = self.subgoal_notify.notified();
-            let should_park = {
-                let st = self.state.lock().await;
-                if st.generation_epoch != epoch {
-                    return false;
-                }
-                let Some(task) = st.current_task.as_ref() else {
-                    return false;
-                };
-                if task.lifecycle != TrackedTaskLifecycle::Executing {
-                    return false;
-                }
-                task.voice_triggered
-                    && task.pending_subgoals.is_empty()
-                    && (st.user_currently_speaking
-                        || !st.utterance_settled
-                        || st.omni_tool_in_flight)
-            };
-
-            if !should_park || tokio::time::Instant::now() >= deadline {
-                if logged_park {
-                    let has_queued = {
-                        let st = self.state.lock().await;
-                        st.current_task
-                            .as_ref()
-                            .is_some_and(|t| !t.pending_subgoals.is_empty())
-                    };
-                    info!(
-                        stage = "cua_resumed_after_mid_utterance_park",
-                        unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
-                        parked_ms = round2(park_started.elapsed().as_secs_f64() * 1000.0),
-                        has_queued_subgoals = has_queued,
-                        "resuming CUA loop after ongoing voice utterance advanced or settled"
-                    );
-                }
-                return true;
-            }
-
-            if !logged_park {
-                logged_park = true;
-                info!(
-                    stage = "cua_parked_for_ongoing_utterance",
-                    unix_ms = unix_now_ms(),
-                    session_id = %self.session_id,
-                    "parking intermediate verification while user continues speaking next clause"
-                );
-            }
-
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return false,
-                _ = notified => {}
-                _ = tokio::time::sleep(rem) => break,
-            }
-        }
-        true
-    }
-
-    /// Called when the current sub-goal emits `finish` (`0` mutating commands):
-    /// - If queued `Append` sub-goals are waiting, coalesces them into a single batch and returns
-    ///   `NextSubGoalReady` immediately (`0.0 ms` initial frame grab on the already-settled screen!).
-    /// - If the user is still dictating mid-utterance (`user_currently_speaking || !utterance_settled || omni_tool_in_flight`),
-    ///   waits silently without premature `Tina` TTS until either the next clause arrives or the
-    ///   utterance settles!
-    async fn advance_subgoal_or_wait_utterance(
-        &self,
-        epoch: u64,
-        verified_frame: &CuaFrameInput,
-        verified_prompt: String,
-        verified_data_url: String,
-        cancel: &CancellationToken,
-    ) -> SubGoalTransition {
-        let mut maybe_verify_inputs = Some((verified_prompt, verified_data_url));
-        let wait_deadline = tokio::time::Instant::now() + MAX_MULTI_CLAUSE_IDLE_WAIT;
-
-        loop {
-            if cancel.is_cancelled() {
-                return SubGoalTransition::Aborted;
-            }
-
-            // Prepare notification subscription BEFORE locking state to prevent lost wakeups!
-            let notified = self.subgoal_notify.notified();
-
-            let should_wait = {
-                let mut st = self.state.lock().await;
-                if st.generation_epoch != epoch {
-                    return SubGoalTransition::Aborted;
-                }
-                let utterance_pending = st.user_currently_speaking
-                    || !st.utterance_settled
-                    || st.omni_tool_in_flight;
-                let (has_pending, voice_triggered) = {
-                    let Some(task) = st.current_task.as_ref() else {
-                        return SubGoalTransition::Aborted;
-                    };
-                    if task.lifecycle != TrackedTaskLifecycle::Executing {
-                        return SubGoalTransition::Aborted;
-                    }
-                    (!task.pending_subgoals.is_empty(), task.voice_triggered)
-                };
-
-                if has_pending {
-                    let coalesced = {
-                        let task = st.current_task.as_mut().unwrap();
-                        let coalesced = drain_and_coalesce_subgoals(&mut task.pending_subgoals);
-                        info!(
-                            stage = "cua_subgoal_dequeued",
-                            unix_ms = unix_now_ms(),
-                            session_id = %self.session_id,
-                            task_id = task.task_id,
-                            coalesced_subgoal = %coalesced.goal,
-                            "advancing warm CUA loop to coalesced appended sub-goal"
-                        );
-                        task.active_call_id = Some(coalesced.call_id.clone());
-                        task.active_subgoal = coalesced.goal.clone();
-                        task.commands_sent = false;
-                        task.last_turn_ntp_ms = None;
-                        coalesced
-                    };
-                    if let Some(history) = st.cua_history.as_mut() {
-                        if let Some((vp, vu)) = maybe_verify_inputs.take() {
-                            history.record_completed_turn(
-                                verified_frame,
-                                vp,
-                                vu,
-                                "finish".to_owned(),
-                                "subgoal verified".to_owned(),
-                            );
-                        }
-                        history.advance_to_subgoal(
-                            coalesced.goal,
-                            coalesced.completion_criteria,
-                            coalesced.exact_text,
-                            coalesced.authoritative_transcript,
-                        );
-                    }
-                    return SubGoalTransition::NextSubGoalReady;
-                }
-
-                voice_triggered && utterance_pending
-            };
-
-            if !should_wait || tokio::time::Instant::now() >= wait_deadline {
-                return SubGoalTransition::AllDone;
-            }
-
-            let rem = wait_deadline.saturating_duration_since(tokio::time::Instant::now());
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return SubGoalTransition::Aborted,
-                _ = notified => {}
-                _ = tokio::time::sleep(rem) => return SubGoalTransition::AllDone,
-            }
-        }
     }
 
     async fn complete_task_if_current(&self, epoch: u64) -> Result<()> {
@@ -1699,23 +1091,13 @@ impl SessionOrchestrator {
             Some((
                 task.task_id,
                 task.title.clone(),
-                task.full_goal.clone(),
-                task.trailing_readout_note.clone(),
+                task.goal.clone(),
                 task.origin_event_id.clone(),
-                task.voice_triggered,
                 task.extracted_note_lines.clone(),
             ))
         };
 
-        if let Some((
-            task_id,
-            task_title,
-            full_goal,
-            readout_note,
-            origin_event_id,
-            voice_triggered,
-            extracted_notes,
-        )) = completed_info
+        if let Some((task_id, task_title, goal, origin_event_id, extracted_notes)) = completed_info
         {
             let _ = self
                 .handle
@@ -1725,11 +1107,10 @@ impl SessionOrchestrator {
                 .handle
                 .update_cursor_label(HUD_STATUS_LABEL_ID, None)
                 .await;
-            self.omni().notify_task_lifecycle_reset();
 
             let note_body = if !extracted_notes.is_empty() {
                 format!(
-                    "- **Task**: {full_goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
+                    "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
                     extracted_notes
                         .iter()
                         .map(|l| format!("- {l}"))
@@ -1737,7 +1118,7 @@ impl SessionOrchestrator {
                         .join("\n")
                 )
             } else {
-                format!("- **Task**: {full_goal}\n- **Status**: Completed")
+                format!("- **Task**: {goal}\n- **Status**: Completed")
             };
             self.persist_markdown_note(
                 &format!("note-task-{task_id}"),
@@ -1753,29 +1134,9 @@ impl SessionOrchestrator {
                 unix_ms = unix_now_ms(),
                 session_id = %self.session_id,
                 task_id,
-                goal = %full_goal,
-                voice_triggered,
+                goal = %goal,
                 "UI task completed cleanly"
             );
-
-            if voice_triggered || self.omni().audio_chunks_sent() > 0 {
-                // Push the latest post-verification screenshot (e.g. Calculator showing `5,754` or
-                // Ticket `#SD-2048` showing `✓ 已提交`) right before requesting Tina's spoken summary!
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
-                    self.maybe_offer_omni_thumbnail(&latest, true).await;
-                }
-                let announcement = if readout_note.is_some()
-                    || full_goal.contains("计算")
-                    || full_goal.contains("结果")
-                {
-                    format!(
-                        "Task completed: {full_goal}. Inspect the latest screen image and state the exact computed result shown on screen concisely."
-                    )
-                } else {
-                    format!("Task completed: {full_goal}")
-                };
-                self.omni().announce_system_update(announcement);
-            }
         }
         Ok(())
     }
@@ -1803,7 +1164,7 @@ impl SessionOrchestrator {
     }
 
     async fn fail_task_if_current(&self, epoch: u64, reason: &str) {
-        let failed_info = {
+        let task_id = {
             let mut st = self.state.lock().await;
             if st.generation_epoch != epoch {
                 return;
@@ -1813,30 +1174,19 @@ impl SessionOrchestrator {
                 return;
             };
             task.lifecycle = TrackedTaskLifecycle::Failed;
-            Some((task.task_id, task.full_goal.clone(), task.voice_triggered))
+            task.task_id
         };
 
-        if let Some((task_id, goal, voice_triggered)) = failed_info {
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-            let _ = self.handle.finish_task(task_id, None).await;
-            let _ = self
-                .handle
-                .send_error(reason, Some("cua_execution_error"), None)
-                .await;
-            self.omni().notify_task_lifecycle_reset();
-            warn!(session_id = %self.session_id, task_id, %reason, "UI task halted");
-            if voice_triggered || self.omni().audio_chunks_sent() > 0 {
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
-                    self.maybe_offer_omni_thumbnail(&latest, true).await;
-                }
-                self.omni().announce_system_update(format!(
-                    "Task '{goal}' stopped because of an error: {reason}. Inspect the current screen honestly and do not assume any unseen window opened."
-                ));
-            }
-        }
+        let _ = self
+            .handle
+            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+            .await;
+        let _ = self.handle.finish_task(task_id, None).await;
+        let _ = self
+            .handle
+            .send_error(reason, Some("cua_execution_error"), None)
+            .await;
+        warn!(session_id = %self.session_id, task_id, %reason, "UI task halted");
     }
 
     async fn record_and_emit_turn_telemetry(
@@ -1886,345 +1236,19 @@ impl SessionOrchestrator {
         }
     }
 
-    async fn maybe_offer_omni_thumbnail(&self, frame: &DecodedVideoFrame, force_on_speech: bool) {
-        if matches!(
-            self.config.voice_protocol,
-            VoiceProtocol::None | VoiceProtocol::LocalSpeech
-        ) {
-            return;
+    async fn handle_spoken_instruction(self: &Arc<Self>, text: String) -> Result<()> {
+        if is_stop_instruction(&text) {
+            self.cancel_current_task().await;
+            return Ok(());
         }
-        let should_encode = {
-            let mut st = self.state.lock().await;
-            if st.last_omni_thumb_ntp_ms == Some(frame.capture_ntp_ms) && !force_on_speech {
-                false
-            } else if force_on_speech {
-                st.last_omni_thumb_at = Some(Instant::now());
-                st.last_omni_thumb_ntp_ms = Some(frame.capture_ntp_ms);
-                true
-            } else {
-                let elapsed_ok = match st.last_omni_thumb_at {
-                    None => true,
-                    Some(prev) => {
-                        prev.elapsed() >= Duration::from_millis(self.config.omni_image_interval_ms)
-                    }
-                };
-                if elapsed_ok {
-                    st.last_omni_thumb_at = Some(Instant::now());
-                    st.last_omni_thumb_ntp_ms = Some(frame.capture_ntp_ms);
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-
-        if should_encode {
-            if let Ok(jpeg) =
-                frame.encode_jpeg_scaled(OMNI_THUMBNAIL_MAX_WIDTH, OMNI_THUMBNAIL_QUALITY)
-            {
-                if force_on_speech {
-                    self.omni().push_screen_jpeg_on_speech(jpeg);
-                } else {
-                    self.omni().push_screen_jpeg(jpeg);
-                }
-            }
-        }
-    }
-
-    async fn handle_omni_event(self: &Arc<Self>, event: OmniControlEvent) -> Result<()> {
-        match event {
-            OmniControlEvent::SessionReady { session_id } => {
-                debug!(
-                    skydive_session = %self.session_id,
-                    omni_session = %session_id,
-                    "Qwen-Omni Realtime session established"
-                );
-            }
-            OmniControlEvent::SpeechStarted { .. } => {
-                // Always flush any playing Tina TTS voiceover immediately on user speech
-                // (both Bridge speaker sidecar and WebRTC Opus playout queue).
-                if let Some(sidecar) = self.tts_sidecar.as_ref() {
-                    sidecar.on_tts_flush();
-                }
-                self.handle.clear_tts_queue();
-
-                let (continuing_multi_clause, preempt_typed_task) = {
-                    let mut st = self.state.lock().await;
-                    if st.utterance_settled {
-                        st.utterance_epoch += 1;
-                    }
-                    st.user_currently_speaking = true;
-                    st.utterance_settled = false;
-                    let continuing = st.current_task.as_ref().is_some_and(|t| {
-                        t.voice_triggered && t.lifecycle == TrackedTaskLifecycle::Executing
-                    });
-                    let preempt_typed = st.current_task.as_ref().is_some_and(|t| {
-                        !t.voice_triggered && t.lifecycle == TrackedTaskLifecycle::Executing
-                    });
-                    (continuing, preempt_typed)
-                };
-
-                if continuing_multi_clause {
-                    info!(
-                        stage = "mid_utterance_speech_continued",
-                        unix_ms = unix_now_ms(),
-                        session_id = %self.session_id,
-                        "continuing active voice CUA execution in parallel with ongoing user speech"
-                    );
-                } else if preempt_typed_task {
-                    self.preempt_immediately(
-                        PreemptReason::SpeechBargeInOnTypedTask,
-                        false,
-                        Some(TrackedTaskLifecycle::PausedForBargeIn),
-                    )
-                    .await;
-                }
-
-                if let Some(latest) = self.handle.latest_frame_unfiltered() {
-                    self.maybe_offer_omni_thumbnail(&latest, true).await;
-                }
-            }
-            OmniControlEvent::SpeechStopped { .. } => {
-                let mut st = self.state.lock().await;
-                st.user_currently_speaking = false;
-                drop(st);
-                self.subgoal_notify.notify_waiters();
-            }
-            OmniControlEvent::UserTranscriptCompleted { transcript, .. } => {
-                debug!(
-                    session_id = %self.session_id,
-                    transcript = %transcript,
-                    "Qwen-Omni user speech transcript completed"
-                );
-            }
-            OmniControlEvent::SpokenInstruction { text } => {
-                if crate::local_speech::is_stop_instruction(&text) {
-                    self.cancel_current_task().await;
-                    return Ok(());
-                }
-                self.preempt_immediately(PreemptReason::VoiceControlIntent, false, None)
-                    .await;
-                self.start_or_replace_cua_task(
-                    None,
-                    text,
-                    None,
-                    Vec::new(),
-                    None,
-                    TaskSource::Typed,
-                    false,
-                    None,
-                    None,
-                )
-                .await?;
-            }
-            OmniControlEvent::ToolCallStarted { call_id, name } => {
-                {
-                    let mut st = self.state.lock().await;
-                    st.omni_tool_in_flight = true;
-                }
-                debug!(
-                    session_id = %self.session_id,
-                    %call_id,
-                    %name,
-                    has_fresh_frame = self.handle.latest_frame().is_some(),
-                    "pre-warmed frame slot on Qwen-Omni ToolCallStarted"
-                );
-            }
-            OmniControlEvent::UiTaskControl(call) => {
-                self.apply_voice_task_control(call).await?;
-            }
-            OmniControlEvent::ScreenNoteControl(call) => {
-                self.apply_screen_note_control(call).await?;
-            }
-            OmniControlEvent::ToolCallCompleted { call_id, args, .. } => {
-                let mut st = self.state.lock().await;
-                st.omni_tool_in_flight = false;
-                let OrchestratorState {
-                    current_task,
-                    cua_history,
-                    ..
-                } = &mut *st;
-                if let (Some(task), Some(final_args)) = (current_task.as_mut(), args) {
-                    enrich_subgoal_metadata(task, cua_history.as_mut(), &call_id, final_args);
-                }
-                drop(st);
-                self.subgoal_notify.notify_waiters();
-            }
-            OmniControlEvent::TrailingReadoutRequested { note } => {
-                let mut st = self.state.lock().await;
-                if let Some(task) = st.current_task.as_mut() {
-                    task.trailing_readout_note = Some(note);
-                }
-            }
-            OmniControlEvent::UtteranceSettled => {
-                {
-                    let mut st = self.state.lock().await;
-                    st.user_currently_speaking = false;
-                    st.utterance_settled = true;
-                    st.omni_tool_in_flight = false;
-                }
-                self.subgoal_notify.notify_waiters();
-            }
-            OmniControlEvent::AssistantTranscriptDone { transcript } => {
-                debug!(
-                    session_id = %self.session_id,
-                    transcript = %transcript,
-                    "Qwen-Omni Tina voice transcript done"
-                );
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                    .await;
-                self.maybe_display_spoken_reply_as_screen_note(&transcript)
-                    .await;
-            }
-            OmniControlEvent::ResponseDone => {
-                let mut st = self.state.lock().await;
-                st.omni_tool_in_flight = false;
-                drop(st);
-                self.subgoal_notify.notify_waiters();
-            }
-            OmniControlEvent::Warning { message } => {
-                warn!(session_id = %self.session_id, %message, "Qwen-Omni warning");
-            }
-        }
-        Ok(())
-    }
-
-    async fn apply_voice_task_control(self: &Arc<Self>, call: UiTaskControlCall) -> Result<()> {
-        info!(
-            stage = "voice_task_control_dispatch",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            call_id = %call.call_id,
-            intent = call.args.intent.as_str(),
-            early_from_delta = call.early_from_delta,
-            goal = ?call.args.goal,
-            speech_stopped_to_tool_ms = ?call.speech_stopped_to_tool_ms,
-            "dispatching Qwen-Omni ui_task_control"
-        );
-
-        match call.args.intent {
-            UiTaskIntent::Append | UiTaskIntent::Start | UiTaskIntent::Replace => {
-                let (has_active_voice_task, is_same_utterance) = {
-                    let st = self.state.lock().await;
-                    match st.current_task.as_ref() {
-                        Some(t)
-                            if t.voice_triggered && t.lifecycle == TrackedTaskLifecycle::Executing =>
-                        {
-                            (true, st.utterance_epoch == t.origin_utterance_epoch)
-                        }
-                        _ => (false, false),
-                    }
-                };
-                let is_correction = is_correction_or_override_speech(&call.authoritative_transcript)
-                    || call
-                        .args
-                        .goal
-                        .as_deref()
-                        .is_some_and(is_correction_or_override_speech);
-                let is_continuation =
-                    is_explicit_continuation_speech(&call.authoritative_transcript);
-
-                // Seamless multi-clause pipelining ONLY when continuing clauses of the SAME
-                // ongoing utterance (`is_same_utterance`) or explicitly continuing ("然后/接着/继续/一直")
-                // without correction words. Any new standalone voice command or correction ("点歪了/不对/换")
-                // IMMEDIATELY preempts the active DeepSeek CUA turn (`< 50 µs` + `computer.stop`)!
-                let should_append_without_preempt = has_active_voice_task
-                    && call.args.intent != UiTaskIntent::Replace
-                    && !is_correction
-                    && (is_same_utterance || is_continuation);
-
-                if should_append_without_preempt
-                    && self.try_append_subgoal_to_active_task(&call).await?
-                {
-                    return Ok(());
-                }
-
-                self.preempt_immediately(PreemptReason::VoiceControlIntent, true, None)
-                    .await;
-                let goal = call
-                    .args
-                    .goal
-                    .filter(|g| !g.trim().is_empty())
-                    .unwrap_or_else(|| call.authoritative_transcript.clone());
-                self.start_or_replace_cua_task(
-                    Some(call.call_id),
-                    goal,
-                    call.args.completion_criteria,
-                    call.args.exact_text,
-                    Some(call.authoritative_transcript),
-                    TaskSource::SpokenSummary,
-                    true,
-                    None,
-                    None,
-                )
-                .await?;
-            }
-            UiTaskIntent::Pause => {
-                self.preempt_immediately(
-                    PreemptReason::VoiceControlIntent,
-                    false,
-                    Some(TrackedTaskLifecycle::PausedExplicit),
-                )
-                .await;
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, Some("Paused"))
-                    .await;
-                let title = self
-                    .state
-                    .lock()
-                    .await
-                    .current_task
-                    .as_ref()
-                    .map(|t| t.title.clone());
-                if let Some(t) = title {
-                    self.omni()
-                        .announce_system_update(format!("Paused task: {t}"));
-                }
-            }
-            UiTaskIntent::Resume => {
-                let resumed = self.resume_paused_cua_task(false).await?;
-                if !resumed {
-                    self.omni()
-                        .announce_system_update("There is no paused task to resume.");
-                }
-            }
-            UiTaskIntent::Cancel => {
-                self.cancel_current_task().await;
-            }
-            UiTaskIntent::Status => {
-                let status_summary = {
-                    let st = self.state.lock().await;
-                    match st.current_task.as_ref() {
-                        Some(t) => format!(
-                            "Current task '{}' is {:?} on turn {}.",
-                            t.title,
-                            t.lifecycle,
-                            st.cua_history
-                                .as_ref()
-                                .map(|h| h.next_turn_index().saturating_sub(1))
-                                .unwrap_or(0)
-                        ),
-                        None => "No UI task is currently active.".to_owned(),
-                    }
-                };
-                self.omni().announce_system_update(status_summary);
-                if call.args.resume_policy == Some(UiResumePolicy::ResumeAfterReply) {
-                    let _ = self.resume_paused_cua_task(true).await?;
-                }
-            }
-            UiTaskIntent::ContinueUnrelated => {
-                let _ = self.resume_paused_cua_task(true).await?;
-            }
-        }
-        Ok(())
+        self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
+            .await;
+        self.start_or_replace_cua_task(text, None, None).await
     }
 
     async fn cancel_current_task(&self) {
         self.preempt_immediately(
-            PreemptReason::VoiceControlIntent,
+            PreemptReason::SpokenInstruction,
             false,
             Some(TrackedTaskLifecycle::Cancelled),
         )
@@ -2233,21 +1257,15 @@ impl SessionOrchestrator {
             let mut st = self.state.lock().await;
             st.current_task.as_mut().map(|t| {
                 t.lifecycle = TrackedTaskLifecycle::Cancelled;
-                (t.task_id, t.title.clone())
+                t.task_id
             })
         };
-        self.omni().notify_task_lifecycle_reset();
         let _ = self
             .handle
             .update_cursor_label(HUD_STATUS_LABEL_ID, None)
             .await;
-        if let Some((task_id, title)) = task_to_close {
+        if let Some(task_id) = task_to_close {
             let _ = self.handle.finish_task(task_id, None).await;
-            self.omni()
-                .announce_system_update(format!("Cancelled task: {title}"));
-        } else {
-            self.omni()
-                .announce_system_update("Cancelled; no active UI task was running.");
         }
     }
 
@@ -2260,18 +1278,8 @@ impl SessionOrchestrator {
                     st.pending_bootstrap_prompt.take()
                 };
                 if let Some((text, submission_id)) = bootstrap_prompt {
-                    self.start_or_replace_cua_task(
-                        None,
-                        text,
-                        None,
-                        Vec::new(),
-                        None,
-                        TaskSource::Typed,
-                        false,
-                        submission_id,
-                        None,
-                    )
-                    .await?;
+                    self.start_or_replace_cua_task(text, submission_id, None)
+                        .await?;
                 } else if let Some(orphan_id) = self.handle.active_task_id().await {
                     let has_local_task = self.state.lock().await.current_task.is_some();
                     if !has_local_task {
@@ -2287,26 +1295,13 @@ impl SessionOrchestrator {
             } => {
                 self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None)
                     .await;
-                self.start_or_replace_cua_task(
-                    None,
-                    text,
-                    None,
-                    Vec::new(),
-                    None,
-                    TaskSource::Typed,
-                    false,
-                    submission_id,
-                    Some(event_id),
-                )
-                .await?;
+                self.start_or_replace_cua_task(text, submission_id, Some(event_id))
+                    .await?;
             }
             ClientEvent::AudioPcm16kMono { samples } => {
-                if self.omni().audio_chunks_sent() == 0 {
-                    if let Some(latest) = self.handle.latest_frame_unfiltered() {
-                        self.maybe_offer_omni_thumbnail(&latest, false).await;
-                    }
+                if let Some(speech) = self.speech.as_ref() {
+                    speech.push_audio_pcm16k_mono(samples);
                 }
-                self.omni().push_audio_pcm16k_mono(&samples);
             }
             ClientEvent::VideoFrame(frame) => {
                 if frame.capture_ntp_ms > 0 {
@@ -2317,7 +1312,6 @@ impl SessionOrchestrator {
                         sample_offset,
                     ));
                 }
-                self.maybe_offer_omni_thumbnail(&frame, false).await;
             }
             ClientEvent::CommandResults { results, .. } => {
                 if results.iter().any(|r| r.status == "interrupted") {
@@ -2338,7 +1332,7 @@ impl SessionOrchestrator {
                         .preempt_immediately(
                             PreemptReason::InputNack,
                             true,
-                            Some(TrackedTaskLifecycle::PausedExplicit),
+                            Some(TrackedTaskLifecycle::Paused),
                         )
                         .await;
                     if was_running {
@@ -2360,7 +1354,7 @@ impl SessionOrchestrator {
                 self.preempt_immediately(
                     PreemptReason::AudioClear,
                     true,
-                    Some(TrackedTaskLifecycle::PausedForBargeIn),
+                    Some(TrackedTaskLifecycle::Paused),
                 )
                 .await;
             }
@@ -2422,158 +1416,6 @@ impl SessionOrchestrator {
         Ok(())
     }
 
-    async fn apply_screen_note_control(
-        self: &Arc<Self>,
-        call: ScreenNoteControlCall,
-    ) -> Result<()> {
-        info!(
-            stage = "screen_note_control_dispatch",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            call_id = %call.call_id,
-            action = ?call.args.action,
-            title = ?call.args.title,
-            "dispatching Qwen-Omni screen_note_control"
-        );
-
-        match call.args.action {
-            ScreenNoteAction::ClearAnnotations => {
-                {
-                    let mut st = self.state.lock().await;
-                    st.has_auto_screen_note = false;
-                }
-                let _ = self.handle.clear_annotations(None).await;
-                self.omni()
-                    .announce_system_update("Cleared all on-screen notes and annotations.");
-            }
-            ScreenNoteAction::SaveNote | ScreenNoteAction::PrintNote => {
-                let raw_body = call
-                    .args
-                    .content
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| call.authoritative_transcript.clone());
-                let title = call
-                    .args
-                    .title
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Skydive Note".to_owned());
-
-                let (note_seq, owner_task_id) = {
-                    let mut st = self.state.lock().await;
-                    st.note_counter += 1;
-                    let owner = st.current_task.as_ref().map(|t| t.task_id);
-                    (st.note_counter, owner)
-                };
-                let file_id = format!("note-{note_seq}");
-
-                if call.args.action == ScreenNoteAction::PrintNote {
-                    let anchor = self.default_note_anchor(call.args.x, call.args.y);
-                    let wrapped = wrap_screen_note_text(&title, &raw_body, 36);
-                    let bg_color = call.args.color.as_deref().unwrap_or("#1D4ED8");
-                    let _ = self
-                        .handle
-                        .print_screen_note(
-                            anchor,
-                            &wrapped,
-                            Some(bg_color),
-                            None,
-                            Some(self.default_text1_size),
-                            None,
-                        )
-                        .await;
-                    let mut st = self.state.lock().await;
-                    // User explicitly requested this note on screen -> keep it visible (`has_auto_screen_note = false`).
-                    st.has_auto_screen_note = false;
-                }
-
-                self.persist_markdown_note(&file_id, owner_task_id, &title, &raw_body, None)
-                    .await;
-                self.omni()
-                    .announce_system_update(format!("Displayed and saved note: {title}"));
-            }
-        }
-        Ok(())
-    }
-
-    async fn maybe_display_spoken_reply_as_screen_note(&self, transcript: &str) {
-        let trimmed = transcript.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-
-        let (should_print, clear_prev, note_seq, owner_task_id, title) = {
-            let mut st = self.state.lock().await;
-            // Do not overlay an auto-note while CUA clicks are actively executing or if the
-            // completed task already drew custom ink/text1 notes itself.
-            if st.active_run.is_some() || st.user_currently_speaking {
-                return;
-            }
-            if st
-                .current_task
-                .as_ref()
-                .is_some_and(|t| t.emitted_custom_annotations)
-            {
-                return;
-            }
-            let clear_prev = st.has_auto_screen_note;
-            st.has_auto_screen_note = true;
-            st.note_counter += 1;
-            let seq = st.note_counter;
-            let (owner, title) = match st.current_task.as_ref() {
-                Some(t) => (Some(t.task_id), t.title.clone()),
-                None => (None, "Skydive Screen Answer".to_owned()),
-            };
-            (true, clear_prev, seq, owner, title)
-        };
-
-        if !should_print {
-            return;
-        }
-        if clear_prev {
-            let _ = self.handle.clear_annotations(None).await;
-        }
-
-        let anchor = self.default_note_anchor(None, None);
-        let wrapped = wrap_screen_note_text("", trimmed, 36);
-        if let Err(err) = self
-            .handle
-            .print_screen_note(
-                anchor,
-                &wrapped,
-                Some("#1E3A8A"),
-                None,
-                Some(self.default_text1_size),
-                None,
-            )
-            .await
-        {
-            debug!(%err, "failed printing automatic floating screen note");
-        }
-
-        let file_id = match owner_task_id {
-            Some(tid) => format!("note-task-{tid}"),
-            None => format!("note-qa-{note_seq}"),
-        };
-        self.persist_markdown_note(&file_id, owner_task_id, &title, trimmed, None)
-            .await;
-    }
-
-    fn default_note_anchor(&self, explicit_x: Option<i32>, explicit_y: Option<i32>) -> Point {
-        let (frame_w, frame_h) = self
-            .handle
-            .latest_frame_unfiltered()
-            .map(|f| (f.width as i32, f.height as i32))
-            .unwrap_or((1024, 576));
-        let default_x = (frame_w - 380).max(48);
-        let default_y = 88.min((frame_h - 80).max(48));
-        Point {
-            x: explicit_x.unwrap_or(default_x),
-            y: explicit_y.unwrap_or(default_y),
-        }
-    }
-
     async fn persist_markdown_note(
         &self,
         file_id: &str,
@@ -2617,67 +1459,6 @@ impl SessionOrchestrator {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SubGoalTransition {
-    NextSubGoalReady,
-    AllDone,
-    Aborted,
-}
-
-fn drain_and_coalesce_subgoals(queue: &mut VecDeque<QueuedSubGoal>) -> QueuedSubGoal {
-    let mut first = queue.pop_front().expect("non-empty subgoal queue");
-    while let Some(next) = queue.pop_front() {
-        first.call_id = next.call_id;
-        if next.goal.contains(&first.goal) {
-            first.goal = next.goal;
-        } else if !first.goal.contains(&next.goal) {
-            first.goal = format!("{}，然后 {}", first.goal, next.goal);
-        }
-        if let Some(nc) = next.completion_criteria {
-            first.completion_criteria = match first.completion_criteria.take() {
-                Some(prev) => Some(format!("{prev}; {nc}")),
-                None => Some(nc),
-            };
-        }
-        for lit in next.exact_text {
-            if !lit.is_empty() && !first.exact_text.contains(&lit) {
-                first.exact_text.push(lit);
-            }
-        }
-        if let Some(ntr) = next.authoritative_transcript {
-            first.authoritative_transcript = Some(ntr);
-        }
-    }
-    first
-}
-
-fn enrich_subgoal_metadata(
-    task: &mut TrackedTask,
-    cua_history: Option<&mut CuaConversationHistory>,
-    call_id: &str,
-    final_args: UiTaskControlArgs,
-) {
-    if task.active_call_id.as_deref() == Some(call_id) {
-        if let Some(history) = cua_history {
-            history.enrich_pending_metadata(final_args.completion_criteria, final_args.exact_text);
-        }
-        return;
-    }
-    for queued in &mut task.pending_subgoals {
-        if queued.call_id == call_id {
-            if queued.completion_criteria.is_none() {
-                queued.completion_criteria = final_args.completion_criteria;
-            }
-            for lit in final_args.exact_text {
-                if !lit.is_empty() && !queued.exact_text.contains(&lit) {
-                    queued.exact_text.push(lit);
-                }
-            }
-            break;
-        }
-    }
-}
-
 struct ArcSessionHandler(Arc<SessionOrchestrator>);
 
 #[async_trait]
@@ -2690,7 +1471,9 @@ impl SkyBridgeSessionHandler for ArcSessionHandler {
         self.0
             .preempt_immediately(PreemptReason::SessionClosed, false, None)
             .await;
-        self.0.omni().shutdown();
+        if let Some(speech) = self.0.speech.as_ref() {
+            speech.shutdown();
+        }
         if let Some(tracer) = self.0.tracer.as_ref() {
             tracer.flush_and_close().await;
         }
@@ -3054,21 +1837,18 @@ impl ResilientOgDeltaFilter {
 
 struct LiveOgStreamerSink<'a> {
     streamer: &'a mut OgTurnStreamer,
-    pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
     filter: ResilientOgDeltaFilter,
 }
 
 impl<'a> LiveOgStreamerSink<'a> {
     fn new(
         streamer: &'a mut OgTurnStreamer,
-        pre_ttft_guard: Option<(Arc<AtomicBool>, CancellationToken)>,
         coord_space: ResolvedCoordSpace,
         frame_width: u32,
         frame_height: u32,
     ) -> Self {
         Self {
             streamer,
-            pre_ttft_guard,
             filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
         }
     }
@@ -3096,11 +1876,6 @@ impl CuaDeltaSink for LiveOgStreamerSink<'_> {
     async fn on_delta(&mut self, delta: &str) -> Result<()> {
         if delta.is_empty() {
             return Ok(());
-        }
-        if let Some((armed, verify_cancel)) = &self.pre_ttft_guard {
-            if !armed.swap(false, Ordering::AcqRel) && verify_cancel.is_cancelled() {
-                return Ok(());
-            }
         }
         let forwarded = self.filter.push(delta);
         if !forwarded.is_empty() {
@@ -3136,102 +1911,11 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Detect explicit user course-correction / interruption utterances ("点歪了", "不对", "换一个", etc.)
-/// that MUST preempt an actively running GUI turn immediately even if Omni classified `intent = "append"`.
-fn is_correction_or_override_speech(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    const CORRECTION_CUES: &[&str] = &[
-        "点歪", "点错", "不对", "错了", "不是这个", "别点", "不要", "算了", "停一下", "停下",
-        "换一个", "换成", "改成", "改为", "重新", "重来", "wrong", "wait", "stop", "instead",
-        "not that",
-    ];
-    CORRECTION_CUES.iter().any(|cue| lower.contains(cue))
-}
-
-/// Detect explicit sequential continuation utterances ("然后...", "接着...", "继续...", "一直...")
-/// spoken as a follow-up step to an ongoing GUI task.
-fn is_explicit_continuation_speech(text: &str) -> bool {
-    let trimmed = text.trim().to_ascii_lowercase();
-    const CONTINUATION_PREFIXES: &[&str] = &[
-        "然后", "接着", "随后", "顺便", "再把", "继续", "一直", "then ", "and then", "keep ",
-        "continue",
-    ];
-    CONTINUATION_PREFIXES
-        .iter()
-        .any(|p| trimmed.starts_with(p))
-}
-
-fn wrap_screen_note_text(title: &str, body: &str, max_chars_per_line: usize) -> String {
-    let limit = max_chars_per_line.max(16);
-    let mut lines = Vec::new();
-    let clean_title = title.trim();
-    if !clean_title.is_empty() {
-        lines.push(clean_title.to_owned());
-    }
-    for raw_line in body.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut current = String::new();
-        let mut count = 0usize;
-        for ch in trimmed.chars() {
-            current.push(ch);
-            count += 1;
-            if count >= limit && (ch.is_whitespace() || matches!(ch, '，' | '。' | '；' | ',' | '.' | ';') || count >= limit + 4) {
-                lines.push(current.trim().to_owned());
-                current.clear();
-                count = 0;
-            }
-        }
-        if !current.trim().is_empty() {
-            lines.push(current.trim().to_owned());
-        }
-    }
-    lines.truncate(6);
-    lines.join("\n")
-}
-
-fn inspect_og_annotations_and_notes(raw_content: &str) -> (bool, Vec<String>) {
-    let mut has_annotations = false;
+fn extract_og_note_lines(raw_content: &str) -> Vec<String> {
     let mut notes = Vec::new();
     for line in raw_content.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let first_word = trimmed.split_whitespace().next().unwrap_or("");
-        if matches!(
-            first_word,
-            "text1"
-                | "note"
-                | "bg"
-                | "pen"
-                | "pen2"
-                | "pen3"
-                | "pen4"
-                | "pen5"
-                | "pen6"
-                | "pen7"
-                | "eraser"
-                | "erase"
-                | "selection"
-                | "label"
-                | "platter"
-                | "box"
-                | "fill"
-                | "rect"
-                | "circle"
-                | "arc"
-                | "line"
-                | "polyline"
-                | "canvas"
-        ) {
-            has_annotations = true;
-        }
         if matches!(first_word, "text1" | "note" | "label") {
             if let Some((_, text_part)) = trimmed.split_once(':') {
                 let clean = text_part.trim();
@@ -3241,7 +1925,7 @@ fn inspect_og_annotations_and_notes(raw_content: &str) -> (bool, Vec<String>) {
             }
         }
     }
-    (has_annotations, notes)
+    notes
 }
 
 /// Track the tightest upper-bound estimate of `(mac_capture_ntp_ms - server_unix_ms)`.
@@ -3312,47 +1996,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn correction_and_continuation_speech_classifiers_distinguish_interrupt_vs_append() {
-        assert!(is_correction_or_override_speech("点歪了。 创建一个新游戏。"));
-        assert!(is_correction_or_override_speech("不对，打开 Safari"));
-        assert!(!is_correction_or_override_speech("然后点击提交工单"));
-        assert!(is_explicit_continuation_speech("然后点击提交工单"));
-        assert!(is_explicit_continuation_speech("继续玩。"));
-        assert!(!is_explicit_continuation_speech("打开 Chrome 浏览器"));
-    }
-
-    #[test]
-    fn coalesces_multiple_queued_subgoals_preserving_literals_and_order() {
-        let mut q = VecDeque::new();
-        q.push_back(QueuedSubGoal {
-            call_id: "c2".into(),
-            goal: "在备注框输入 Skydive Virtual Screen OK".into(),
-            completion_criteria: Some("备注框已填入文本".into()),
-            exact_text: vec!["Skydive Virtual Screen OK".into()],
-            authoritative_transcript: Some("在备注框输入 Skydive Virtual Screen OK".into()),
-        });
-        q.push_back(QueuedSubGoal {
-            call_id: "c3".into(),
-            goal: "点击提交工单".into(),
-            completion_criteria: Some("工单已提交".into()),
-            exact_text: Vec::new(),
-            authoritative_transcript: Some("在备注框输入 Skydive Virtual Screen OK 然后点击提交工单".into()),
-        });
-
-        let merged = drain_and_coalesce_subgoals(&mut q);
-        assert!(q.is_empty());
-        assert_eq!(
-            merged.goal,
-            "在备注框输入 Skydive Virtual Screen OK，然后 点击提交工单"
-        );
-        assert_eq!(merged.exact_text, vec!["Skydive Virtual Screen OK"]);
-        assert_eq!(
-            merged.completion_criteria.as_deref(),
-            Some("备注框已填入文本; 工单已提交")
-        );
-    }
-
-    #[test]
     fn parses_real_skydive_offer_notes_context_and_extracts_og_notes() {
         let ctx = "Screen 1024×576, inspect 1504×846.\nDefault text1 SIZE=10.7\nDefault save folder: \"~/Documents/Skydive\"";
         let (save_dir, text1_size) = parse_offer_notes_config(Some(ctx));
@@ -3363,10 +2006,9 @@ mod tests {
                 .is_some_and(|p| p.to_string_lossy().ends_with("Documents/Skydive"))
         );
 
-        let (has_ann, lines) = inspect_og_annotations_and_notes(
+        let lines = extract_og_note_lines(
             "bg on #1D4ED8\ntext1 14 320,110:答案：137 × 42 = 5,754\ncircle 512,300,64 stroke #FF3B30 width 3\n",
         );
-        assert!(has_ann);
         assert_eq!(lines, vec!["答案：137 × 42 = 5,754"]);
     }
 

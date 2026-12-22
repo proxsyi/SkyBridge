@@ -1,6 +1,5 @@
 //! Thin adapter connecting `omni-deepseek-cascade` to `sky-bridge-server-kit`'s model-agnostic
-//! `SessionTracer` (`session_meta.json`, `cua_turns.jsonl`, `voice_events.jsonl`, `cua_frames.mp4`,
-//! `voice_frames.mp4`, `voice_mic.m4a`, `voice_tts.m4a`).
+//! `SessionTracer` (`session_meta.json`, `cua_turns.jsonl`, `cua_frames.mp4`).
 
 use crate::config::{loggable_url, AgentServerConfig};
 use crate::cua_client::{CuaFrameInput, DeepSeekTurnTelemetry};
@@ -53,8 +52,6 @@ impl SessionModelTracer {
             config.trace_max_sessions,
             config.dashscope_api_key.expose().to_owned(),
             session_id,
-            &config.omni_model,
-            &config.omni_voice,
             &config.cua_model,
             offer,
         ) {
@@ -71,14 +68,11 @@ impl SessionModelTracer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         trace_root: &Path,
         max_sessions: usize,
         api_key_for_redaction: String,
         session_id: &str,
-        omni_model: &str,
-        omni_voice: &str,
         cua_model: &str,
         offer: &BootstrapSessionOffer,
     ) -> std::io::Result<Self> {
@@ -95,8 +89,8 @@ impl SessionModelTracer {
                 session_id: session_id.to_owned(),
                 source: "agent_server".to_owned(),
                 agent_name: "omni-deepseek-cascade".to_owned(),
-                voice_model: omni_model.to_owned(),
-                voice_name: omni_voice.to_owned(),
+                voice_model: String::new(),
+                voice_name: String::new(),
                 cua_model: cua_model.to_owned(),
             },
             offer,
@@ -146,26 +140,6 @@ impl SessionModelTracer {
         });
     }
 
-    pub fn record_omni_outbound_json(&self, payload: Value) {
-        self.inner.record_voice_outbound_json(payload);
-    }
-
-    pub fn record_omni_outbound_image(&self, event_id: Option<String>, jpeg_bytes: Vec<u8>) {
-        self.inner.record_voice_outbound_image(event_id, jpeg_bytes);
-    }
-
-    pub fn record_omni_outbound_mic_pcm16k(&self, pcm_s16le: Vec<u8>) {
-        self.inner.record_voice_outbound_mic_pcm16k(pcm_s16le);
-    }
-
-    pub fn record_omni_inbound_json(&self, payload: Value) {
-        self.inner.record_voice_inbound_json(payload);
-    }
-
-    pub fn record_omni_inbound_tts_pcm24k(&self, pcm_s16le: Vec<u8>) {
-        self.inner.record_voice_inbound_tts_pcm24k(pcm_s16le);
-    }
-
     pub async fn flush_and_close(&self) {
         self.inner.flush_and_close().await;
     }
@@ -175,9 +149,9 @@ impl SessionModelTracer {
 mod tests {
     use super::*;
     use crate::cua_client::CuaConversationHistory;
-    use crate::omni_client::unix_now_ms;
     use serde_json::json;
     use sky_bridge_protocol::DecodedVideoFrame;
+    use sky_bridge_server_kit::unix_now_ms;
     use std::fs;
     use std::time::Instant;
 
@@ -231,14 +205,12 @@ mod tests {
             5,
             "sk-secret-should-be-redacted".to_owned(),
             "sess_unit_trace",
-            "qwen3.8-omni-flash-realtime",
-            "Tina",
             "deepseek-v4.1-flash-1214",
             &offer,
         )
         .expect("spawn tracer");
 
-        let mut history = CuaConversationHistory::new("打开 Chrome", None, Vec::new(), 2);
+        let mut history = CuaConversationHistory::new("打开 Chrome", 2);
         history.set_enabled_symbolic_hotkeys(offer.enabled_symbolic_hotkeys());
 
         let f1 = make_test_jpeg(640, 360, 40, 90, 180, 100_001);
@@ -291,14 +263,19 @@ mod tests {
             peer_errors: Vec::new(),
         });
 
-        tracer.record_omni_outbound_json(json!({
+        tracer.inner.record_voice_outbound_json(json!({
             "type": "session.update",
             "note": "Authorization: Bearer sk-secret-should-be-redacted"
         }));
-        tracer.record_omni_outbound_mic_pcm16k(vec![0u8; 640 * 5]);
-        tracer.record_omni_outbound_image(Some("evt_img_1".into()), f1.jpeg_bytes.clone());
-        tracer.record_omni_inbound_tts_pcm24k(vec![0u8; 960 * 5]);
-        tracer.record_omni_inbound_json(json!({ "type": "response.done" }));
+        tracer
+            .inner
+            .record_voice_outbound_mic_pcm16k(vec![0u8; 640 * 5]);
+        tracer
+            .inner
+            .record_voice_outbound_image(Some("evt_img_1".into()), f1.jpeg_bytes.clone());
+        tracer
+            .inner
+            .record_voice_inbound_json(json!({ "type": "response.done" }));
 
         tracer.flush_and_close().await;
 

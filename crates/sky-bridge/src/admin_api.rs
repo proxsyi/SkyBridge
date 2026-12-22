@@ -1,4 +1,3 @@
-use crate::local_audio::LocalAudioPlayer;
 use crate::profile_vault::{
     current_active_vault_profile, open_skydive_app, profile_key_for_mode,
     switch_vault_and_restart_skydive,
@@ -11,7 +10,6 @@ use crate::trajectories::{
     resolve_trajectory_media_path, serve_file_with_range, TrajectorySummary,
 };
 use crate::upstream_router::{BridgeRoutingMode, DynamicUpstreamTarget};
-use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -44,7 +42,6 @@ pub struct AgentServerPreset {
 pub struct PersistedBridgeConfig {
     pub mode: BridgeRoutingMode,
     pub upstream_url: String,
-    pub local_audio_enabled: bool,
     pub presets: Vec<AgentServerPreset>,
 }
 
@@ -53,7 +50,6 @@ impl Default for PersistedBridgeConfig {
         Self {
             mode: BridgeRoutingMode::Custom,
             upstream_url: DEFAULT_CUSTOM_UPSTREAM_URL.to_owned(),
-            local_audio_enabled: true,
             presets: vec![AgentServerPreset {
                 name: "Local Default Server (127.0.0.1:8765)".to_owned(),
                 url: "http://127.0.0.1:8765".to_owned(),
@@ -100,7 +96,6 @@ pub struct BridgeControlState {
     pub target: Arc<RwLock<DynamicUpstreamTarget>>,
     pub split_proxy: Option<Arc<RunningSplitProxy>>,
     pub route_lease: Arc<RouteLeaseClient>,
-    pub local_audio: Arc<LocalAudioPlayer>,
     pub app_support_dir: Option<PathBuf>,
     pub skydive_app_override: Option<PathBuf>,
     pub probe_client: reqwest::Client,
@@ -116,11 +111,6 @@ pub struct SwitchModeRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct AudioToggleRequest {
-    pub enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct PresetMutationRequest {
     pub action: String, // "add" | "remove"
     pub name: Option<String>,
@@ -131,7 +121,6 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
     Router::new()
         .route("/admin/v1/status", get(handle_status))
         .route("/admin/v1/switch", post(handle_switch))
-        .route("/admin/v1/audio", post(handle_audio_toggle))
         .route("/admin/v1/presets", post(handle_presets))
         .route("/admin/v1/open-client", post(handle_open_skydive))
         .route("/admin/v1/trajectories", get(handle_list_trajectories))
@@ -143,8 +132,6 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
             "/admin/v1/trajectories/{folder}/files/{filename}",
             get(handle_get_trajectory_file),
         )
-        .route("/bridge-sidecar/v1/tts-pcm24k", post(handle_sidecar_tts_pcm))
-        .route("/bridge-sidecar/v1/tts-flush", post(handle_sidecar_tts_flush))
         .with_state(state)
 }
 
@@ -266,8 +253,6 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             "watchdog_update_required": compatibility == Some(false),
             "cert_trusted": is_local_cert_trusted(),
             "boot_route_daemon_installed": is_boot_route_daemon_installed(),
-            "local_audio_enabled": state.local_audio.is_enabled(),
-            "audio_device_name": state.local_audio.device_name(),
             "intercepted_connections": intercepted,
             "passthrough_connections": passthrough,
             "trace_dir": trace_dir,
@@ -317,7 +302,6 @@ async fn handle_switch(
     if let Some(proxy) = state.split_proxy.as_ref() {
         proxy.set_intercept_enabled(req.mode == BridgeRoutingMode::Custom);
     }
-    state.local_audio.flush();
 
     // 1b. Synchronize on-demand `/etc/hosts` + `pf` route with the root Route Watchdog daemon
     //     (active ONLY in Custom mode while sky-bridge holds an open Unix socket lease;
@@ -375,23 +359,6 @@ async fn debug_or_warn_route_not_synced(route_lease: &RouteLeaseClient) {
     } else {
         info!("Route Watchdog daemon not installed yet; custom route will auto-activate after bootstrap");
     }
-}
-
-async fn handle_audio_toggle(
-    State(state): State<Arc<BridgeControlState>>,
-    Json(req): Json<AudioToggleRequest>,
-) -> impl IntoResponse {
-    state.local_audio.set_enabled(req.enabled);
-    let mut cfg = state.persisted.lock().await;
-    cfg.local_audio_enabled = req.enabled;
-    cfg.save(&state.config_path);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "local_audio_enabled": state.local_audio.is_enabled(),
-        })),
-    )
 }
 
 async fn handle_presets(
@@ -664,27 +631,6 @@ async fn handle_delete_trajectory(
         )
             .into_response()
     }
-}
-
-async fn handle_sidecar_tts_pcm(
-    State(state): State<Arc<BridgeControlState>>,
-    body: Bytes,
-) -> impl IntoResponse {
-    if !body.is_empty() {
-        let samples: Vec<i16> = body
-            .chunks_exact(2)
-            .map(|p| i16::from_le_bytes([p[0], p[1]]))
-            .collect();
-        state.local_audio.push_pcm24k_mono(&samples);
-    }
-    StatusCode::NO_CONTENT
-}
-
-async fn handle_sidecar_tts_flush(
-    State(state): State<Arc<BridgeControlState>>,
-) -> impl IntoResponse {
-    state.local_audio.flush();
-    StatusCode::NO_CONTENT
 }
 
 pub fn normalize_upstream_url(raw: &str) -> String {

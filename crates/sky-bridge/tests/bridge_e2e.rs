@@ -74,6 +74,18 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
     let support_dir = temp_dir.join("app_support");
     std::fs::create_dir_all(support_dir.join("Tasks/acct_01")).unwrap();
     let cfg_file = temp_dir.join("bridge_config.json");
+    // Settings saved by an older version still load, including the removed audio switch.
+    std::fs::write(
+        &cfg_file,
+        json!({
+            "mode": "official",
+            "upstream_url": "http://127.0.0.1:9",
+            "local_audio_enabled": true,
+            "presets": [{ "name": "Saved earlier", "url": "http://127.0.0.1:9" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let trace_dir = temp_dir.join("traces");
 
     // 1. Spawn Custom Agent Server A (`http://` + WebRTC)
@@ -82,7 +94,6 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
             click_point: Point { x: 222, y: 333 },
         }),
         AdaptiveFrameSampler::default(),
-        None,
     ));
     let router_a = axum_router(kit_backend_a, GatewayConfig::default());
     let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -97,7 +108,6 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
             click_point: Point { x: 444, y: 111 },
         }),
         AdaptiveFrameSampler::default(),
-        None,
     ));
     let router_b = axum_router(kit_backend_b, GatewayConfig::default());
     let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,8 +137,6 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
         app_support_dir: Some(support_dir.clone()),
         no_vault_isolation: false,
         skydive_app_path: None,
-        local_audio_playout: false,
-        audio_output_device: None,
         trace_dir: PathBuf::from(&trace_dir),
         json_logs: false,
     })
@@ -149,6 +157,7 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
         .unwrap();
     assert_eq!(status1["mode"], "custom");
     assert_eq!(status1["upstream_healthy"], true);
+    assert_eq!(status1["presets"][0]["name"], "Saved earlier");
     let vault_a = status1["active_vault_profile"].as_str().unwrap().to_owned();
     assert!(vault_a.starts_with("custom_"));
 
