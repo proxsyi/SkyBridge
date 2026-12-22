@@ -9,9 +9,10 @@ HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
 STANDALONE_BIN="${SKY_BRIDGE_MENUBAR_BIN_OUT:-$REPO_ROOT/target/release/sky-bridge-menubar}"
 BRIDGE_BIN="${SKY_BRIDGE_BIN:-$REPO_ROOT/target/release/sky-bridge}"
-DEMO_AGENT_BIN="${SKY_BRIDGE_DEMO_AGENT_BIN:-$REPO_ROOT/target/release/omni-deepseek-cascade}"
 
 mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR" "$(dirname "$STANDALONE_BIN")"
+# Remove the retired managed-agent helper when rebuilding over an older app bundle.
+rm -f "$HELPERS_DIR/omni-deepseek-cascade"
 cp "$SCRIPT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -n "${SKY_BRIDGE_VERSION:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SKY_BRIDGE_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
@@ -35,13 +36,6 @@ if [[ -x "$BRIDGE_BIN" ]]; then
   chmod +x "$HELPERS_DIR/sky-bridge"
 else
   echo "Warning: $BRIDGE_BIN not found; build sky-bridge first for a self-contained .app bundle." >&2
-fi
-
-if [[ -x "$DEMO_AGENT_BIN" ]]; then
-  cp "$DEMO_AGENT_BIN" "$HELPERS_DIR/omni-deepseek-cascade"
-  chmod +x "$HELPERS_DIR/omni-deepseek-cascade"
-else
-  echo "Info: $DEMO_AGENT_BIN not found; skipping optional Quick-Start Demo Server helper." >&2
 fi
 
 # 3. Compile SwiftUI / AppKit / AVFoundation / ServiceManagement menu bar & trajectory app
@@ -68,7 +62,7 @@ chmod +x "$MACOS_DIR/SkyBridgeMenuBar"
 # 3.5 Verify every bundled Mach-O binary is 100% self-contained (zero Homebrew/local dylib leaks)
 echo "Verifying bundled binaries have zero external non-system dylib dependencies..."
 DYLIB_LEAKS=""
-for bin in "$MACOS_DIR/SkyBridgeMenuBar" "$HELPERS_DIR/sky-bridge" "$HELPERS_DIR/omni-deepseek-cascade"; do
+for bin in "$MACOS_DIR/SkyBridgeMenuBar" "$HELPERS_DIR/sky-bridge"; do
   [[ -x "$bin" ]] || continue
   BAD_DEPS="$(/usr/bin/otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/|@loader_path/)' || true)"
   if [[ -n "$BAD_DEPS" ]]; then
@@ -88,9 +82,6 @@ if [[ -n "${SKY_BRIDGE_SIGN_IDENTITY:-}" ]]; then
   echo "Signing inner helper and .app bundle with '$SKY_BRIDGE_SIGN_IDENTITY' (Hardened Runtime) ..."
   if [[ -x "$HELPERS_DIR/sky-bridge" ]]; then
     /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$HELPERS_DIR/sky-bridge"
-  fi
-  if [[ -x "$HELPERS_DIR/omni-deepseek-cascade" ]]; then
-    /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$HELPERS_DIR/omni-deepseek-cascade"
   fi
   /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$MACOS_DIR/SkyBridgeMenuBar"
   /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$APP_BUNDLE"

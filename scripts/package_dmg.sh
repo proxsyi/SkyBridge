@@ -18,15 +18,14 @@ APP_BUNDLE="$REPO_ROOT/target/$APP_NAME"
 DMG_OUT="${SKY_BRIDGE_DMG_OUT:-$REPO_ROOT/target/SkyBridge-${VERSION}-${ARCH}.dmg}"
 VOL_NAME="SkyBridge"
 
-echo "=== [1/4] Building release sky-bridge & Quick-Start demo server (MACOSX_DEPLOYMENT_TARGET=14.0) ==="
-(cd "$REPO_ROOT" && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p sky-bridge -p omni-deepseek-cascade)
+echo "=== [1/4] Building release sky-bridge (MACOSX_DEPLOYMENT_TARGET=14.0) ==="
+(cd "$REPO_ROOT" && MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release -p sky-bridge)
 
 echo "=== [2/4] Assembling self-contained '$APP_NAME' ==="
 chmod +x "$REPO_ROOT/apps/SkyBridgeMenuBar/build_app.sh"
 SKY_BRIDGE_VERSION="$VERSION" \
 SKY_BRIDGE_MENUBAR_OUT="$APP_BUNDLE" \
 SKY_BRIDGE_BIN="$REPO_ROOT/target/release/sky-bridge" \
-SKY_BRIDGE_DEMO_AGENT_BIN="$REPO_ROOT/target/release/omni-deepseek-cascade" \
   "$REPO_ROOT/apps/SkyBridgeMenuBar/build_app.sh"
 
 # Verify bundle completeness
@@ -34,7 +33,6 @@ for req in \
   "$APP_BUNDLE/Contents/Info.plist" \
   "$APP_BUNDLE/Contents/MacOS/SkyBridgeMenuBar" \
   "$APP_BUNDLE/Contents/Helpers/sky-bridge" \
-  "$APP_BUNDLE/Contents/Helpers/omni-deepseek-cascade" \
   "$APP_BUNDLE/Contents/Resources/sky_bridge_route.sh" \
   "$APP_BUNDLE/Contents/Resources/AppIcon.icns"; do
   if [[ ! -e "$req" ]]; then
@@ -65,16 +63,13 @@ SkyBridge 安装与使用指南
      * 安装按需路由守护（Route Watchdog LaunchDaemon）：仅在开启自定义模式且 Bridge 存活时挂载 lo0 :443 -> :8443 与 hosts；关闭开关、退出 App、崩溃或重启时自动清理还原，绝不留死路由
      * 建议在菜单栏右下角「⋯」菜单中开启「登录时自动启动」
 
-3. Quick-Start 开箱体验（内置 Demo Server）
-   - 本安装包已内置独立解耦的 Qwen3.8-Omni + DeepSeek-V4.1-Flash 级联 Demo Server。
-   - 在状态栏弹窗中找到「内置 Demo Server (Quick-Start)」，点击钥匙图标粘贴您的百炼 DASHSCOPE_API_KEY 并点击「保存并启动」（Key 仅以 0600 权限保存在本机），即可自动切换至 http://127.0.0.1:8765 并立即体验。
-
-4. 连接自研 / 远端 Agent Server 与官方一键切换
-   - 如需对接您自己部署的 Agent Server，关闭「内置 Demo Server」开关，在状态栏填入您的 Server 地址（`http://` 或 `https://`，标准 `HTTP + WebRTC` 协议），打开主开关即可切换至自定义后端。
+3. 连接自研 / 远端 Agent Server 与官方一键切换
+   - 本安装包不包含 Agent Server，请先自行部署并启动。
+   - 在状态栏填入您的 Server 地址（`http://` 或 `https://`，标准 `HTTP + WebRTC` 协议），打开主开关即可切换至自定义后端。
    - 关闭主开关即可一键切回「官方直连」（全程 0 次密码弹窗，SQLite 状态库自动隔离）。
    - 点击「历史轨迹检视器」（⌘H）可逐帧回放视觉动作落点、时间轴与模型请求。
 
-5. 一键卸载
+4. 一键卸载
    - 点击菜单栏右下角「⋯」→「彻底卸载（含移除本地根证书）…」，再将 App 移至废纸篓即可完整还原系统配置。
 EOF
 

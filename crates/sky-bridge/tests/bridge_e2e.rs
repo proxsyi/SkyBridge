@@ -129,8 +129,6 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
         skydive_app_path: None,
         local_audio_playout: false,
         audio_output_device: None,
-        managed_agent_bin: None,
-        managed_agent_env_file: None,
         trace_dir: PathBuf::from(&trace_dir),
         json_logs: false,
     })

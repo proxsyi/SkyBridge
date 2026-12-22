@@ -1894,7 +1894,10 @@ impl SessionOrchestrator {
     }
 
     async fn maybe_offer_omni_thumbnail(&self, frame: &DecodedVideoFrame, force_on_speech: bool) {
-        if self.config.voice_protocol == VoiceProtocol::None {
+        if matches!(
+            self.config.voice_protocol,
+            VoiceProtocol::None | VoiceProtocol::LocalSpeech
+        ) {
             return;
         }
         let should_encode = {
@@ -2000,6 +2003,26 @@ impl SessionOrchestrator {
                     transcript = %transcript,
                     "Qwen-Omni user speech transcript completed"
                 );
+            }
+            OmniControlEvent::SpokenInstruction { text } => {
+                if crate::local_speech::is_stop_instruction(&text) {
+                    self.cancel_current_task().await;
+                    return Ok(());
+                }
+                self.preempt_immediately(PreemptReason::VoiceControlIntent, false, None)
+                    .await;
+                self.start_or_replace_cua_task(
+                    None,
+                    text,
+                    None,
+                    Vec::new(),
+                    None,
+                    TaskSource::Typed,
+                    false,
+                    None,
+                    None,
+                )
+                .await?;
             }
             OmniControlEvent::ToolCallStarted { call_id, name } => {
                 {
@@ -2176,32 +2199,7 @@ impl SessionOrchestrator {
                 }
             }
             UiTaskIntent::Cancel => {
-                self.preempt_immediately(
-                    PreemptReason::VoiceControlIntent,
-                    false,
-                    Some(TrackedTaskLifecycle::Cancelled),
-                )
-                .await;
-                let task_to_close = {
-                    let mut st = self.state.lock().await;
-                    st.current_task.as_mut().map(|t| {
-                        t.lifecycle = TrackedTaskLifecycle::Cancelled;
-                        (t.task_id, t.title.clone())
-                    })
-                };
-                self.omni().notify_task_lifecycle_reset();
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                    .await;
-                if let Some((task_id, title)) = task_to_close {
-                    let _ = self.handle.finish_task(task_id, None).await;
-                    self.omni()
-                        .announce_system_update(format!("Cancelled task: {title}"));
-                } else {
-                    self.omni()
-                        .announce_system_update("Cancelled; no active UI task was running.");
-                }
+                self.cancel_current_task().await;
             }
             UiTaskIntent::Status => {
                 let status_summary = {
@@ -2229,6 +2227,35 @@ impl SessionOrchestrator {
             }
         }
         Ok(())
+    }
+
+    async fn cancel_current_task(&self) {
+        self.preempt_immediately(
+            PreemptReason::VoiceControlIntent,
+            false,
+            Some(TrackedTaskLifecycle::Cancelled),
+        )
+        .await;
+        let task_to_close = {
+            let mut st = self.state.lock().await;
+            st.current_task.as_mut().map(|t| {
+                t.lifecycle = TrackedTaskLifecycle::Cancelled;
+                (t.task_id, t.title.clone())
+            })
+        };
+        self.omni().notify_task_lifecycle_reset();
+        let _ = self
+            .handle
+            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+            .await;
+        if let Some((task_id, title)) = task_to_close {
+            let _ = self.handle.finish_task(task_id, None).await;
+            self.omni()
+                .announce_system_update(format!("Cancelled task: {title}"));
+        } else {
+            self.omni()
+                .announce_system_update("Cancelled; no active UI task was running.");
+        }
     }
 
     async fn handle_client_event_arc(self: &Arc<Self>, event: ClientEvent) -> Result<()> {

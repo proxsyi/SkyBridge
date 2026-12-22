@@ -1,4 +1,4 @@
-//! Modular multi-provider registry for the built-in SkyBridge Demo Server.
+//! Modular multi-provider registry for the SkyBridge reference agent.
 //!
 //! Supports DashScope (default, backward compatible), OpenAI Realtime+Vision,
 //! Google Gemini Live+Vision, OpenRouter, Anthropic Claude, DeepSeek Direct,
@@ -22,7 +22,7 @@ pub const DEFAULT_ANTHROPIC_HTTP_URL: &str = "https://api.anthropic.com/v1/messa
 pub const DEFAULT_DEEPSEEK_HTTP_URL: &str = "https://api.deepseek.com/chat/completions";
 pub const DEFAULT_LOCAL_HTTP_URL: &str = "http://127.0.0.1:11434/v1/chat/completions";
 
-/// Supported Demo Server provider presets.
+/// Supported provider presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderId {
@@ -222,6 +222,8 @@ pub enum VoiceProtocol {
     DashScopeRealtime,
     OpenAiRealtime,
     GeminiLive,
+    /// On-device speech-to-text. Spoken instructions go to the main model.
+    LocalSpeech,
     None,
 }
 
@@ -231,6 +233,7 @@ impl VoiceProtocol {
             Self::DashScopeRealtime => "dashscope_realtime",
             Self::OpenAiRealtime => "openai_realtime",
             Self::GeminiLive => "gemini_live",
+            Self::LocalSpeech => "local_speech",
             Self::None => "none",
         }
     }
