@@ -166,11 +166,23 @@ impl TaskStateStore {
         task_id: u64,
         origin_event_id: Option<String>,
     ) -> Result<Option<(u64, Vec<ServerWireEvent>)>> {
+        self.finish_with_reason(task_id, origin_event_id, None)
+    }
+
+    pub(crate) fn finish_with_reason(
+        &mut self,
+        task_id: u64,
+        origin_event_id: Option<String>,
+        reason: Option<&str>,
+    ) -> Result<Option<(u64, Vec<ServerWireEvent>)>> {
         let Some(mut existing) = self.tasks.get(&task_id).cloned() else {
             return Ok(None);
         };
         let now = unix_now_sec();
         existing.state = TaskState::Done;
+        if let Some(message) = reason {
+            existing.reason = Some(message.to_owned());
+        }
         existing.changed = Some(now);
         existing.deactivated = Some(now);
         let res = self.upsert_task(existing, origin_event_id)?;

@@ -84,17 +84,11 @@ pub(crate) struct SessionInner {
     pub(crate) closed: AtomicBool,
 }
 
-const NTP_UNIX_EPOCH_OFFSET_MS: i64 = 2_208_988_800_000;
-
 fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn current_ntp_ms() -> i64 {
-    unix_now_ms().saturating_add(NTP_UNIX_EPOCH_OFFSET_MS)
 }
 
 /// Extract the remote client's primary video media SSRC from its SDP Offer (`m=video` section).
@@ -468,14 +462,11 @@ impl SessionInner {
             return Ok(());
         }
         self.wait_dc_open().await?;
-        let ntp_ms = self
-            .frames
-            .latest_fresh()
-            .map(|f| f.capture_ntp_ms)
-            .unwrap_or_else(current_ntp_ms);
+        // Only reference a picture the client actually sent. On cold start there is none.
+        let ntp_ms = self.frames.latest_fresh().map(|f| f.capture_ntp_ms);
         let update = CommandUpdate::Ready {
             command_id: format!("cmd_inspect_{}", &Uuid::new_v4().simple().to_string()[..8]),
-            input_video_capture_ntp_ms: Some(ntp_ms),
+            input_video_capture_ntp_ms: ntp_ms,
             command: CommandPayload::Inspect {},
         };
         let _ = self.send_command_updates(vec![update], false, None).await?;
@@ -554,10 +545,11 @@ impl SessionInner {
         &self,
         task_id: u64,
         origin_event_id: Option<String>,
+        reason: Option<&str>,
     ) -> Result<Option<u64>> {
         let maybe = {
             let mut store = self.tasks.lock().await;
-            store.finish_task(task_id, origin_event_id)?
+            store.finish_with_reason(task_id, origin_event_id, reason)?
         };
         if let Some((rev, events)) = maybe {
             for ev in &events {
@@ -1105,6 +1097,7 @@ pub async fn accept_webrtc_session(
                     );
                     tokio::spawn(run_inbound_opus_worker(track, inner_t, handler_t));
                 } else if mime.eq_ignore_ascii_case(MIME_TYPE_H264) {
+                    info!(stage = "screen_rtp_started", session_id = %inner_t.session_id, "First H.264 packet received");
                     inner_t
                         .remote_video_ssrc
                         .store(track.ssrc(), Ordering::Release);
@@ -1688,6 +1681,7 @@ async fn run_inbound_h264_worker(
     };
     let mut depacketizer = H264RtpDepacketizer::new();
     let mut logged_first_frame = false;
+    let mut first_unit = true;
 
     let mut stop = inner.stop_writes.subscribe();
     while !inner.closed.load(Ordering::Acquire) {
@@ -1705,6 +1699,10 @@ async fn run_inbound_h264_worker(
             &rtp_pkt.payload,
         );
         for (ts, annexb) in access_units {
+            if first_unit {
+                first_unit = false;
+                info!(stage = "screen_decode_started", session_id = %inner.session_id, "First H.264 unit assembled");
+            }
             let decoded: Result<Option<DecodedVideoFrame>> =
                 tokio::task::block_in_place(|| h264_decoder.decode_access_unit(ts, &annexb));
             match decoded {

@@ -1410,6 +1410,23 @@ mod tests {
         .await
         .unwrap();
 
+        let first_inspect = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut rx = sim.server_events_rx.lock().await;
+            while let Some(event) = rx.recv().await {
+                if let ServerWireEvent::ComputerCommands { updates, .. } = event {
+                    for update in updates {
+                        if let CommandUpdate::Ready {
+                            command: sky_bridge_protocol::CommandPayload::Inspect {},
+                            input_video_capture_ntp_ms, ..
+                        } = update {
+                            return input_video_capture_ntp_ms;
+                        }
+                    }
+                }
+            }
+            panic!("closed before inspect");
+        }).await.unwrap();
+        assert_eq!(first_inspect, None, "cannot reference an unseen picture");
         let mut last_inspect_count = 0usize;
         let mut task_done = false;
         for step in 0..60 {
@@ -1461,8 +1478,41 @@ mod tests {
         );
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
         assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 320, y: 640 });
-
         let _ = sim.close().await;
+
+        // Without video, the error must arrive before completion, with no inference.
+        let before = call_idx.load(Ordering::SeqCst);
+        let silent = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{server_addr}"),
+                initial_input: Some(vec!["private request".to_owned()]),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        ).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut rx = silent.server_events_rx.lock().await;
+            let mut errors = Vec::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    ServerWireEvent::Error { error } => errors.push(error.message),
+                    ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                        for task in update.upsert_tasks {
+                            if task.state == TaskState::Done {
+                                assert_eq!(errors, ["Screen frame timed out."]);
+                                assert_eq!(task.reason.as_deref(), Some("Screen frame timed out."));
+                                assert_eq!(task.request, "private request");
+                                return;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("closed without task completion");
+        }).await.unwrap();
+        assert_eq!(call_idx.load(Ordering::SeqCst), before);
+        let _ = silent.close().await;
         server_task.abort();
     }
 

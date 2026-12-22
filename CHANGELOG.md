@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cold screen requests no longer reference an unseen frame. Failed tasks send a short error before completion and retain it as the task reason.
+
 - Saved loopback profiles at `http://127.0.0.1:PORT/p/NAME/v1` now handle native signaling in-process when the exact model list has one matching ID. No separate server or API key is required. Health reflects discovery, not inference. Other connections retain native forwarding.
 
 - Added `--check-model` to check vision and action support with a generated image, without running commands.

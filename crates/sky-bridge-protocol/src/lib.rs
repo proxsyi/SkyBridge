@@ -233,7 +233,22 @@ impl SessionHandle {
         task_id: u64,
         origin_event_id: Option<String>,
     ) -> Result<Option<u64>> {
-        self.inner.finish_task(task_id, origin_event_id).await
+        self.inner.finish_task(task_id, origin_event_id, None).await
+    }
+
+    /// Report a short public error before closing its task. Keep the reason on the
+    /// final update even for clients that do not display transient errors.
+    pub async fn fail_task(
+        &self,
+        task_id: u64,
+        origin_event_id: Option<String>,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<Option<u64>> {
+        let notice = self.send_error(message, Some(code), origin_event_id.as_deref()).await;
+        let finished = self.inner.finish_task(task_id, origin_event_id, Some(message)).await?;
+        notice?;
+        Ok(finished)
     }
 
     /// Delete `task_id` from `TaskStateStore` (`delete_task_ids`) and emit `memory.update`.
