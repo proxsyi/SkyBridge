@@ -9,7 +9,7 @@ use serde::Serialize;
 use sky_bridge_agent_server::config::{
     AgentServerConfig, CliArgs, SecretApiKey, CUA_MODEL, DEFAULT_FRAME_SETTLE_THRESHOLD,
     DEFAULT_FRESH_FRAME_TIMEOUT_MS, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_CUA_TURNS,
-    DEFAULT_OMNI_IMAGE_INTERVAL_MS, DEFAULT_SLIDING_WINDOW_IMAGES, OMNI_MODEL, OMNI_VOICE,
+    DEFAULT_SLIDING_WINDOW_IMAGES,
 };
 use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
 use sky_bridge_agent_server::spawn_ephemeral_server;
@@ -18,7 +18,7 @@ use sky_bridge_protocol::sim_client::{
 };
 use sky_bridge_protocol::{
     CommandPayload, CommandResultItem, CommandUpdate, CoordinateAxis, Point, ServerWireEvent,
-    TaskSource, TaskState,
+    TaskState,
 };
 use tokio::net::TcpListener;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -276,7 +276,6 @@ struct SandboxState {
     begin_text_at: Option<Instant>,
     ready_text_at: Option<Instant>,
     cancelled_at: Option<Instant>,
-    custom_single_blue_button: Option<String>,
     all_updates: Vec<(Instant, CommandUpdate)>,
 }
 
@@ -293,7 +292,6 @@ impl Default for SandboxState {
             begin_text_at: None,
             ready_text_at: None,
             cancelled_at: None,
-            custom_single_blue_button: None,
             all_updates: Vec::new(),
         }
     }
@@ -305,15 +303,6 @@ impl SandboxState {
         // Top title bar
         c.fill_rect(0, 0, W as i32, 42, (24, 34, 56));
         c.draw_text(28, 13, "SkydiveBenchmarkSandbox", 2, (240, 244, 255));
-
-        if let Some(custom_lbl) = self.custom_single_blue_button.as_deref() {
-            // Single large centered blue button for Omni Visual Q&A (Workload 5b)
-            c.fill_rect(268, 210, 788, 370, (28, 92, 224));
-            c.stroke_rect(268, 210, 788, 370, 3, (16, 56, 148));
-            c.draw_text_centered(528, 290, custom_lbl, 4, (255, 255, 255));
-            c.draw_cursor(self.cursor);
-            return c.buf;
-        }
 
         let status = match self.last_clicked.as_deref() {
             Some(name) => format!("LAST CLICKED: {name}"),
@@ -801,24 +790,19 @@ async fn offline_webrtc_stateful_calculator_137x42_burst_zero_stale_context() {
         tls_cert: None,
         tls_key: None,
         provider: ProviderId::Dashscope,
-        voice_protocol: VoiceProtocol::DashScopeRealtime,
+        voice_protocol: VoiceProtocol::None,
         speech_helper: None,
         coordinate_space: CoordinateSpace::Auto,
         dashscope_api_key: SecretApiKey::new("offline_unit_test_key"),
         dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
-        dashscope_realtime_ws_url: "ws://127.0.0.1:9/unused".to_owned(),
-        omni_model: OMNI_MODEL.to_owned(),
-        omni_voice: OMNI_VOICE.to_owned(),
         cua_model: CUA_MODEL.to_owned(),
         frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
         max_settle_ms: 40,
         fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
         sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
         jpeg_quality: DEFAULT_JPEG_QUALITY,
-        omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
         max_cua_turns: DEFAULT_MAX_CUA_TURNS,
         json_logs: false,
-        bridge_sidecar_url: None,
         trace_dir: None,
         trace_max_sessions: 30,
     };
@@ -893,8 +877,6 @@ struct LiveBenchmarkSuiteReport {
     workload2_calculator_137x42: serde_json::Value,
     workload3_multiturn_livetyping_69ch: serde_json::Value,
     workload4_rapid_3button_burst: serde_json::Value,
-    workload5a_voice_driven_cua_and_tts: serde_json::Value,
-    workload5b_omni_visual_qa: serde_json::Value,
     workload5c_barge_in_preemption_and_recovery: serde_json::Value,
 }
 
@@ -915,14 +897,8 @@ fn load_live_config() -> Result<AgentServerConfig> {
         dashscope_http_url: Some(
             "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions".to_string(),
         ),
-        voice_ws_url: None,
-        dashscope_realtime_ws_url: Some(
-            "wss://dashscope.aliyuncs.com/api-ws/v1/realtime".to_string(),
-        ),
         voice_model: None,
         speech_helper: None,
-        omni_model: Some(OMNI_MODEL.to_string()),
-        omni_voice: Some(OMNI_VOICE.to_string()),
         sky_bridge_cua_model: None,
         cua_model: Some(CUA_MODEL.to_string()),
         coordinate_space: None,
@@ -931,23 +907,13 @@ fn load_live_config() -> Result<AgentServerConfig> {
         fresh_frame_timeout_ms: 350,
         sliding_window_images: 2,
         jpeg_quality: 85,
-        omni_image_interval_ms: 400,
         max_cua_turns: 4,
         json_logs: false,
-        bridge_sidecar_url: String::new(),
-        no_bridge_sidecar: true,
         trace_dir: PathBuf::from("logs/model_traces"),
         no_model_trace: true,
         trace_max_sessions: 30,
     };
     AgentServerConfig::from_cli(cli)
-}
-
-fn read_pcm_s16le(path: &Path) -> Vec<i16> {
-    let raw = std::fs::read(path).expect("missing pre-generated 48kHz stereo PCM file");
-    raw.chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
-        .collect()
 }
 
 async fn connect_sim(
@@ -1000,9 +966,6 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("skydive_bench"));
     std::fs::create_dir_all(&out_dir)?;
-    let audio_dir = std::env::var_os("SKY_BRIDGE_BENCH_AUDIO_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| out_dir.join("bench_audio"));
 
     // ========================================================================
     // Persistent WebRTC Session 1: Workloads 1 (Cold + Warm), 3, and 4 on Sandbox
@@ -1439,7 +1402,7 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
     let _ = calc_sim.close().await;
 
     // ========================================================================
-    // Session 3: WORKLOAD 5 — Full Voice-Driven CUA + Visual Q&A + Barge-In
+    // Session 3: Cold Typed Start, then WORKLOAD 5C — Barge-In
     // ========================================================================
     // Phase A: Cold Typed-Only Session (`initial_input = Some(...)`, ZERO upfront video frames until
     // the server sends `CommandPayload::Inspect {}`), verifying exact `Skydive.app` v26.1214.1002552
@@ -1534,186 +1497,8 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    // Give Omni WebSocket ~250ms to finish `session.created` + `session.updated`
+    v_state.lock().unwrap().textbox_focused = true;
     tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // --- WORKLOAD 5A: Spoken Command -> `ui_task_control` -> CUA Execution -> `Tina` Opus TTS Completion ---
-    let pcm_w5a = read_pcm_s16le(&audio_dir.join("w5a_click_and_type_48k_stereo.pcm"));
-    let silence_1s_48k_stereo = vec![0i16; 48_000 * 2];
-    v_sim.reset_tts_stats();
-
-    let w5a_t0 = Instant::now();
-    let speech_dur_ms = (pcm_w5a.len() as f64 / (48_000.0 * 2.0)) * 1000.0;
-    let sim_audio_5a = v_sim.clone();
-    let audio_send_task = tokio::spawn(async move {
-        sim_audio_5a
-            .stream_audio_pcm48k_stereo(&pcm_w5a, true)
-            .await?;
-        let speech_end = Instant::now();
-        sim_audio_5a
-            .stream_audio_pcm48k_stereo(&silence_1s_48k_stereo, true)
-            .await?;
-        Ok::<Instant, anyhow::Error>(speech_end)
-    });
-
-    let mut w5a_first_hud_label_ms = None;
-    let mut w5a_hud_labels = Vec::new();
-    let mut w5a_task_active_at: Option<Instant> = None;
-    let mut w5a_spoken_summary = String::new();
-    let mut w5a_first_ready_at: Option<Instant> = None;
-    let mut w5a_task_done_at: Option<Instant> = None;
-    let w5a_deadline = Instant::now() + Duration::from_secs(35);
-
-    while Instant::now() < w5a_deadline {
-        let maybe_ev = {
-            let mut rx = v_sim.server_events_rx.lock().await;
-            tokio::time::timeout(Duration::from_millis(30), rx.recv())
-                .await
-                .ok()
-                .flatten()
-        };
-        if let Some(ev) = maybe_ev {
-            let now = Instant::now();
-            match ev {
-                ServerWireEvent::ComputerLabelUpdated {
-                    title: Some(lbl), ..
-                } => {
-                    if w5a_first_hud_label_ms.is_none() {
-                        w5a_first_hud_label_ms = Some(w5a_t0.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    if w5a_hud_labels.last() != Some(&lbl) {
-                        w5a_hud_labels.push(lbl);
-                    }
-                }
-                ServerWireEvent::MemoryUpdate {
-                    update: Some(m), ..
-                } => {
-                    for t in &m.upsert_tasks {
-                        if t.state == TaskState::Active && w5a_task_active_at.is_none() {
-                            w5a_task_active_at = Some(now);
-                            if t.source == TaskSource::SpokenSummary {
-                                w5a_spoken_summary = t.request.clone();
-                            }
-                        }
-                        if t.state == TaskState::Done && w5a_task_done_at.is_none() {
-                            w5a_task_done_at = Some(now);
-                        }
-                    }
-                }
-                ServerWireEvent::ComputerCommands { updates, .. } => {
-                    if w5a_first_ready_at.is_none()
-                        && updates
-                            .iter()
-                            .any(|u| matches!(u, CommandUpdate::Ready { .. }))
-                    {
-                        w5a_first_ready_at = Some(now);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Once task is Done AND Tina's completion voiceover has begun arriving over WebRTC Opus, finish!
-        if let Some(done_t) = w5a_task_done_at {
-            if v_sim.received_tts_samples_48k() >= 9_600
-                || done_t.elapsed() > Duration::from_secs(5)
-            {
-                break;
-            }
-        }
-    }
-    // Let another 400ms of TTS packets accumulate cleanly
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let speech_end_5a = audio_send_task.await??;
-
-    let post_speech_to_task_ms = w5a_task_active_at.map(|t| {
-        round2(t.saturating_duration_since(speech_end_5a).as_secs_f64() * 1000.0)
-    });
-    let post_speech_to_first_cmd_ms = w5a_first_ready_at.map(|t| {
-        round2(t.saturating_duration_since(speech_end_5a).as_secs_f64() * 1000.0)
-    });
-    let post_done_to_first_tts_ms = match (w5a_task_done_at, v_sim.first_tts_at()) {
-        (Some(d), Some(tts)) => Some(round2(
-            tts.saturating_duration_since(d).as_secs_f64() * 1000.0,
-        )),
-        _ => None,
-    };
-    let w5a_snapshot = {
-        let st = v_state.lock().unwrap();
-        let clicked_names: Vec<String> =
-            st.clicked_buttons.iter().map(|(_, n, _)| n.clone()).collect();
-        serde_json::json!({
-            "spoken_clip_duration_ms": round2(speech_dur_ms),
-            "first_mid_speech_hud_label_ms": w5a_first_hud_label_ms.map(round2),
-            "hud_labels_sample": w5a_hud_labels.iter().take(6).collect::<Vec<_>>(),
-            "spoken_summary_task_request": w5a_spoken_summary,
-            "post_speech_to_ui_task_control_ms": post_speech_to_task_ms,
-            "post_speech_to_first_cua_ready_ms": post_speech_to_first_cmd_ms,
-            "clicked_targets": clicked_names,
-            "typed_text_lower": st.final_ready_text.to_ascii_lowercase(),
-            "task_completed": w5a_task_done_at.is_some(),
-            "post_task_done_to_first_opus_tts_ms": post_done_to_first_tts_ms,
-            "received_opus_tts_samples_48k_stereo": v_sim.received_tts_samples_48k(),
-            "received_opus_tts_duration_ms": round2(v_sim.received_tts_samples_48k() as f64 / 96.0),
-        })
-    };
-    println!("[Workload 5A Voice CUA] {}", serde_json::to_string(&w5a_snapshot)?);
-
-    // Let Tina's completion voiceover finish playing before Workload 5B
-    tokio::time::sleep(Duration::from_millis(2200)).await;
-
-    // --- WORKLOAD 5B: Multimodal Voice + Live Screen Visual Q&A (`"LAUNCH 742"`) ---
-    {
-        let mut st = v_state.lock().unwrap();
-        st.custom_single_blue_button = Some("LAUNCH 742".to_string());
-        st.clicked_buttons.clear();
-    }
-    // Stream 300ms silence (`audio_chunks_sent > 0`) + wait 600ms so ~1fps Omni thumbnail sends the live "LAUNCH 742" frame!
-    let silence_300ms = vec![0i16; (48_000 * 2 * 3) / 10];
-    v_sim.stream_audio_pcm48k_stereo(&silence_300ms, true).await?;
-    tokio::time::sleep(Duration::from_millis(650)).await;
-    v_sim.reset_tts_stats();
-
-    let pcm_w5b = read_pcm_s16le(&audio_dir.join("w5b_visual_qa_48k_stereo.pcm"));
-    let silence_900ms = vec![0i16; (48_000 * 2 * 9) / 10];
-    v_sim.stream_audio_pcm48k_stereo(&pcm_w5b, true).await?;
-    let w5b_speech_end = Instant::now();
-    v_sim.stream_audio_pcm48k_stereo(&silence_900ms, true).await?;
-
-    let w5b_wait_deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < w5b_wait_deadline {
-        if v_sim.received_tts_samples_48k() >= 48_000 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let w5b_tts_latency_ms = v_sim.first_tts_at().map(|t| {
-        round2(
-            t.saturating_duration_since(w5b_speech_end)
-                .as_secs_f64()
-                * 1000.0,
-        )
-    });
-    let w5b_snapshot = serde_json::json!({
-        "screen_button_label": "LAUNCH 742",
-        "post_speech_to_first_opus_tts_ms": w5b_tts_latency_ms,
-        "received_opus_tts_samples_48k_stereo": v_sim.received_tts_samples_48k(),
-        "received_opus_tts_duration_ms": round2(v_sim.received_tts_samples_48k() as f64 / 96.0),
-        "unintended_gui_clicks": v_state.lock().unwrap().clicked_buttons.len(),
-    });
-    println!("[Workload 5B Omni Visual Q&A] {}", serde_json::to_string(&w5b_snapshot)?);
-
-    // Restore 3-button sandbox layout for Workload 5C
-    {
-        let mut st = v_state.lock().unwrap();
-        st.custom_single_blue_button = None;
-        st.clicked_buttons.clear();
-        st.last_clicked = None;
-        st.textbox_focused = true;
-        st.live_text_buffer.clear();
-        st.final_ready_text.clear();
-    }
-    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     // --- WORKLOAD 5C: Mid-Turn Barge-In (`audio_clear` + `computer.input.nack`) & `+51 ms` Recovery ---
     {
@@ -1756,7 +1541,7 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
     v_sim.send_audio_clear().await?;
     v_sim.send_input_nack().await?;
 
-    // Check for `CommandUpdate::Cancelled` (if `begin` was unfinalized) and verify TTS queue flushed
+    // Check for `CommandUpdate::Cancelled` (if `begin` was unfinalized)
     let mut cancelled_latency_ms = None;
     let cancel_check_deadline = Instant::now() + Duration::from_millis(120);
     while Instant::now() < cancel_check_deadline {
@@ -1823,8 +1608,6 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
         workload2_calculator_137x42: w2_snapshot,
         workload3_multiturn_livetyping_69ch: w3_snapshot,
         workload4_rapid_3button_burst: w4_snapshot,
-        workload5a_voice_driven_cua_and_tts: w5a_snapshot,
-        workload5b_omni_visual_qa: w5b_snapshot,
         workload5c_barge_in_preemption_and_recovery: w5c_snapshot,
     };
 
@@ -1841,7 +1624,6 @@ async fn live_dashscope_5_workload_speed_and_effect_benchmarks() -> Result<()> {
         full_report.workload4_rapid_3button_burst["clicked_order"],
         serde_json::json!(["Target Gamma", "Target Beta", "Target Alpha"])
     );
-    assert_eq!(full_report.workload5a_voice_driven_cua_and_tts["task_completed"], true);
 
     Ok(())
 }
@@ -1852,19 +1634,11 @@ fn round2(v: f64) -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "connects to the live running skydive-agent-server daemon on 127.0.0.1:8765"]
-async fn live_running_daemon_voice_and_gui_e2e() -> Result<()> {
+async fn live_running_daemon_typed_e2e() -> Result<()> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let base_url = std::env::var("SKY_BRIDGE_LIVE_DAEMON_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
-    let audio_path = std::env::var_os("SKY_BRIDGE_BENCH_W5A_PCM")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir()
-                .join("skydive_bench/bench_audio/w5a_click_and_type_48k_stereo.pcm")
-        });
-    let pcm_w5a = read_pcm_s16le(&audio_path);
-    let silence_1s_48k_stereo = vec![0i16; 48_000 * 2];
 
     // Phase A: Cold Typed-Only Session (`initial_input = Some(...)`, ZERO upfront video frames until
     // the server sends `CommandPayload::Inspect {}`), verifying exact `Skydive.app` v26.1214.1002552
@@ -1938,161 +1712,5 @@ async fn live_running_daemon_voice_and_gui_e2e() -> Result<()> {
         assert!(clicked_alpha, "Cold typed session MUST click Target Alpha");
         assert!(typed_done, "Cold typed session MUST reach TaskState::Done");
     }
-
-    let v_state = Arc::new(StdMutex::new(SandboxState::default()));
-    let v_exec = Arc::new(SandboxExecutor {
-        state: v_state.clone(),
-        artificial_exec_delay_ms: 0,
-    });
-
-    let v_sim = connect_sim(&base_url, v_exec).await?;
-    let handshake_ms = round2(v_sim.handshake_ms);
-    let session_id = v_sim.session_id().to_string();
-
-    let v_pump_stop = Arc::new(AtomicBool::new(false));
-    let vp_sim = v_sim.clone();
-    let vp_st = v_state.clone();
-    let vp_flag = v_pump_stop.clone();
-    let vp_handle = tokio::spawn(async move {
-        while !vp_flag.load(Ordering::Acquire) {
-            let (rgb, cur) = {
-                let st = vp_st.lock().unwrap();
-                (st.render_rgb24(), (st.cursor.x, st.cursor.y))
-            };
-            let _ = vp_sim.send_video_frame_rgb24(W, H, &rgb, Some(cur)).await;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-
-    // Allow Omni Realtime WebSocket to complete `session.created` + `session.updated`
-    tokio::time::sleep(Duration::from_millis(350)).await;
-    v_sim.reset_tts_stats();
-
-    let t0 = Instant::now();
-    let sim_audio = v_sim.clone();
-    let audio_send_task = tokio::spawn(async move {
-        sim_audio.stream_audio_pcm48k_stereo(&pcm_w5a, true).await?;
-        let speech_end = Instant::now();
-        sim_audio
-            .stream_audio_pcm48k_stereo(&silence_1s_48k_stereo, true)
-            .await?;
-        Ok::<Instant, anyhow::Error>(speech_end)
-    });
-
-    let mut first_hud_ms = None;
-    let mut hud_labels = Vec::new();
-    let mut task_active_at: Option<Instant> = None;
-    let mut spoken_summary = String::new();
-    let mut first_ready_at: Option<Instant> = None;
-    let mut task_done_at: Option<Instant> = None;
-    let deadline = Instant::now() + Duration::from_secs(35);
-
-    while Instant::now() < deadline {
-        let maybe_ev = {
-            let mut rx = v_sim.server_events_rx.lock().await;
-            tokio::time::timeout(Duration::from_millis(30), rx.recv())
-                .await
-                .ok()
-                .flatten()
-        };
-        if let Some(ev) = maybe_ev {
-            let now = Instant::now();
-            match ev {
-                ServerWireEvent::ComputerLabelUpdated {
-                    title: Some(lbl), ..
-                } => {
-                    if first_hud_ms.is_none() {
-                        first_hud_ms = Some(round2(t0.elapsed().as_secs_f64() * 1000.0));
-                    }
-                    if hud_labels.last() != Some(&lbl) {
-                        hud_labels.push(lbl);
-                    }
-                }
-                ServerWireEvent::MemoryUpdate {
-                    update: Some(m), ..
-                } => {
-                    for t in &m.upsert_tasks {
-                        if t.state == TaskState::Active && task_active_at.is_none() {
-                            task_active_at = Some(now);
-                            if t.source == TaskSource::SpokenSummary {
-                                spoken_summary = t.request.clone();
-                            }
-                        }
-                        if t.state == TaskState::Done && task_done_at.is_none() {
-                            task_done_at = Some(now);
-                        }
-                    }
-                }
-                ServerWireEvent::ComputerCommands { updates, .. } => {
-                    if first_ready_at.is_none()
-                        && updates
-                            .iter()
-                            .any(|u| matches!(u, CommandUpdate::Ready { .. }))
-                    {
-                        first_ready_at = Some(now);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(done_t) = task_done_at {
-            if v_sim.received_tts_samples_48k() >= 9_600
-                || done_t.elapsed() > Duration::from_secs(5)
-            {
-                break;
-            }
-        }
-    }
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let speech_end = audio_send_task.await??;
-
-    let summary = {
-        let st = v_state.lock().unwrap();
-        let clicked: Vec<String> = st
-            .clicked_buttons
-            .iter()
-            .map(|(_, n, _)| n.clone())
-            .collect();
-        serde_json::json!({
-            "daemon_base_url": base_url,
-            "session_id": session_id,
-            "webrtc_handshake_ms": handshake_ms,
-            "first_mid_speech_hud_ms": first_hud_ms,
-            "hud_labels": hud_labels,
-            "spoken_summary": spoken_summary,
-            "post_speech_to_ui_task_control_ms": task_active_at.map(|t| round2(t.saturating_duration_since(speech_end).as_secs_f64() * 1000.0)),
-            "post_speech_to_first_cua_ready_ms": first_ready_at.map(|t| round2(t.saturating_duration_since(speech_end).as_secs_f64() * 1000.0)),
-            "clicked_targets": clicked,
-            "typed_text": st.final_ready_text,
-            "task_completed": task_done_at.is_some(),
-            "post_done_to_first_opus_tts_ms": match (task_done_at, v_sim.first_tts_at()) {
-                (Some(d), Some(tts)) => Some(round2(tts.saturating_duration_since(d).as_secs_f64() * 1000.0)),
-                _ => None,
-            },
-            "received_opus_tts_samples_48k_stereo": v_sim.received_tts_samples_48k(),
-            "received_opus_tts_duration_ms": round2(v_sim.received_tts_samples_48k() as f64 / 96.0),
-        })
-    };
-    println!("[Live Running Daemon Voice+GUI E2E] {}", serde_json::to_string_pretty(&summary)?);
-
-    v_pump_stop.store(true, Ordering::Release);
-    let _ = vp_handle.await;
-    let _ = v_sim.close().await;
-
-    assert_eq!(summary["task_completed"], true, "Expected voice-triggered CUA task to complete");
-    assert!(
-        summary["clicked_targets"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("Target Beta"))),
-        "Expected Target Beta click"
-    );
-    assert!(
-        summary["received_opus_tts_samples_48k_stereo"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 9_600,
-        "Expected 48 kHz Opus spoken completion voiceover from Tina"
-    );
     Ok(())
 }

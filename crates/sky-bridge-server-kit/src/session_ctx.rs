@@ -14,76 +14,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-/// Optional host-side audio observer hooked by `sky-bridge` (e.g. macOS CoreAudio physical speakers)
-/// without coupling any audio hardware logic into Agent Servers.
-pub trait TtsObserver: Send + Sync + 'static {
-    fn on_tts_pcm24k(&self, samples: &[i16]);
-    fn on_tts_flush(&self);
-}
-
-enum SidecarAudioCmd {
-    Pcm(Vec<u8>),
-    Flush,
-}
-
-/// Out-of-process TTS forwarder streaming `24 kHz` mono `s16le` PCM chunks to a local `sky-bridge`
-/// sidecar (`http://127.0.0.1:8766/bridge-sidecar/v1/tts-pcm24k`), keeping Agent Servers 100% free of
-/// OS audio hardware dependencies while still playing voice output through Mac physical speakers.
-pub struct HttpSidecarTtsObserver {
-    tx: mpsc::UnboundedSender<SidecarAudioCmd>,
-}
-
-impl HttpSidecarTtsObserver {
-    pub fn new(bridge_admin_base_url: impl Into<String>) -> Arc<Self> {
-        let base = bridge_admin_base_url.into().trim_end_matches('/').to_owned();
-        let pcm_url = format!("{base}/bridge-sidecar/v1/tts-pcm24k");
-        let flush_url = format!("{base}/bridge-sidecar/v1/tts-flush");
-        let client = reqwest::Client::builder()
-            .pool_max_idle_per_host(2)
-            .connect_timeout(Duration::from_millis(250))
-            .timeout(Duration::from_secs(2))
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        let (tx, mut rx) = mpsc::unbounded_channel::<SidecarAudioCmd>();
-        tokio::spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    SidecarAudioCmd::Pcm(bytes) => {
-                        let _ = client
-                            .post(&pcm_url)
-                            .header("content-type", "application/octet-stream")
-                            .body(bytes)
-                            .send()
-                            .await;
-                    }
-                    SidecarAudioCmd::Flush => {
-                        let _ = client.post(&flush_url).send().await;
-                    }
-                }
-            }
-        });
-        Arc::new(Self { tx })
-    }
-}
-
-impl TtsObserver for HttpSidecarTtsObserver {
-    fn on_tts_pcm24k(&self, samples: &[i16]) {
-        if samples.is_empty() {
-            return;
-        }
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
-        }
-        let _ = self.tx.send(SidecarAudioCmd::Pcm(bytes));
-    }
-
-    fn on_tts_flush(&self) {
-        let _ = self.tx.send(SidecarAudioCmd::Flush);
-    }
-}
-
 /// High-level normalized client events delivered to an Agent Server's `SkyBridgeAgent` loop.
 #[derive(Clone, Debug)]
 pub enum AgentInputEvent {
@@ -162,7 +92,6 @@ pub struct AgentSessionContext {
     capabilities: Arc<HostCapabilities>,
     handle: SessionHandle,
     sampler: AdaptiveFrameSampler,
-    tts_observer: Option<Arc<dyn TtsObserver>>,
     turn_peer_errors: Arc<StdMutex<Vec<String>>>,
 }
 
@@ -172,7 +101,6 @@ impl AgentSessionContext {
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
         sampler: AdaptiveFrameSampler,
-        tts_observer: Option<Arc<dyn TtsObserver>>,
     ) -> Self {
         let capabilities = Arc::new(HostCapabilities::from_offer(&offer));
         Self {
@@ -181,7 +109,6 @@ impl AgentSessionContext {
             capabilities,
             handle,
             sampler,
-            tts_observer,
             turn_peer_errors: Arc::new(StdMutex::new(Vec::new())),
         }
     }
@@ -246,7 +173,7 @@ impl AgentSessionContext {
     }
 
     /// Microsecond-grade atomic preemption:
-    /// 1. Flushes any host physical speaker TTS queue & WebRTC `48 kHz` Opus TTS queue.
+    /// 1. Flushes the WebRTC `48 kHz` Opus audio queue.
     /// 2. Cancels in-flight 3-phase `op: "begin"` commands (`op: "cancelled"`) and releases held modifiers.
     /// 3. Optionally sends `computer.stop` so `Skydive.app` halts any remaining queued commands.
     /// 4. Advances the `+51 ms` `ClientPictureFence` (`mark_nack_fence()`) when `advance_fence` is true.
@@ -267,19 +194,10 @@ impl AgentSessionContext {
     }
 
     pub async fn push_tts_pcm24k(&self, samples: &[i16]) -> Result<()> {
-        if samples.is_empty() {
-            return Ok(());
-        }
-        if let Some(obs) = self.tts_observer.as_ref() {
-            obs.on_tts_pcm24k(samples);
-        }
         self.handle.push_tts_pcm24k_mono(samples).await
     }
 
     pub fn clear_tts(&self) {
-        if let Some(obs) = self.tts_observer.as_ref() {
-            obs.on_tts_flush();
-        }
         self.handle.clear_tts_queue();
     }
 
@@ -411,20 +329,11 @@ pub trait SkyBridgeAgent: Send + Sync + 'static {
 pub struct AgentKitBackend<A: SkyBridgeAgent> {
     agent: Arc<A>,
     sampler: AdaptiveFrameSampler,
-    tts_observer: Option<Arc<dyn TtsObserver>>,
 }
 
 impl<A: SkyBridgeAgent> AgentKitBackend<A> {
-    pub fn new(
-        agent: Arc<A>,
-        sampler: AdaptiveFrameSampler,
-        tts_observer: Option<Arc<dyn TtsObserver>>,
-    ) -> Self {
-        Self {
-            agent,
-            sampler,
-            tts_observer,
-        }
+    pub fn new(agent: Arc<A>, sampler: AdaptiveFrameSampler) -> Self {
+        Self { agent, sampler }
     }
 
     pub fn agent(&self) -> &Arc<A> {
@@ -440,13 +349,7 @@ impl<A: SkyBridgeAgent> SkyBridgeAgentBackend for AgentKitBackend<A> {
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
     ) -> Result<Arc<dyn SkyBridgeSessionHandler>> {
-        let ctx = AgentSessionContext::new(
-            session_id,
-            offer,
-            handle,
-            self.sampler.clone(),
-            self.tts_observer.clone(),
-        );
+        let ctx = AgentSessionContext::new(session_id, offer, handle, self.sampler.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let agent = Arc::clone(&self.agent);
         let ctx_for_loop = ctx.clone();

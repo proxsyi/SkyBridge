@@ -9,7 +9,7 @@
 //! - `voice_events.jsonl`: Voice/orchestrator/protocol events (PCM audio streams collapsed into `audio://` markers).
 //! - `voice_frames.mp4` (or `voice_frames.mjpeg`): 1 fps session video.
 //! - `voice_mic.m4a`: 16 kHz mono AAC user microphone stream.
-//! - `voice_tts.m4a`: 24 kHz mono AAC assistant voice stream.
+//! - `voice_tts.m4a`: 24 kHz mono AAC assistant voice stream. Only in older recordings; still readable.
 //!
 //! Readers & HTTP endpoints remain 100% backward-compatible with v1 legacy archives
 //! (`deepseek_cua_turns.jsonl`, `omni_realtime_events.jsonl`, `omni_frames.mp4`, `omni_mic.m4a`, `omni_tts.m4a`).
@@ -136,7 +136,6 @@ enum TraceJob {
     },
     VoiceOutboundMicPcm16k(Vec<u8>),
     VoiceInboundJson(Value),
-    VoiceInboundTtsPcm24k(Vec<u8>),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -257,12 +256,6 @@ impl SessionTracer {
         let _ = self.tx.send(TraceJob::VoiceInboundJson(payload));
     }
 
-    pub fn record_voice_inbound_tts_pcm24k(&self, pcm_s16le: Vec<u8>) {
-        if !pcm_s16le.is_empty() {
-            let _ = self.tx.send(TraceJob::VoiceInboundTtsPcm24k(pcm_s16le));
-        }
-    }
-
     /// Flush all queued JSONL entries and finalize H.264/AAC MP4/M4A containers.
     pub async fn flush_and_close(&self) {
         let (done_tx, done_rx) = oneshot::channel();
@@ -293,12 +286,9 @@ struct TraceWorkerState {
     cua_video: Option<VideoStreamEncoder>,
     voice_video: Option<VideoStreamEncoder>,
     mic_audio: Option<AudioStreamEncoder>,
-    tts_audio: Option<AudioStreamEncoder>,
     cua_frame_cache: HashMap<(u64, usize), StoredVideoFrameRef>,
     mic_pcm_bytes_total: u64,
     mic_chunks_since_marker: u64,
-    tts_pcm_bytes_total: u64,
-    tts_chunks_since_marker: u64,
 }
 
 impl TraceWorkerState {
@@ -313,12 +303,9 @@ impl TraceWorkerState {
             cua_video: None,
             voice_video: None,
             mic_audio: None,
-            tts_audio: None,
             cua_frame_cache: HashMap::new(),
             mic_pcm_bytes_total: 0,
             mic_chunks_since_marker: 0,
-            tts_pcm_bytes_total: 0,
-            tts_chunks_since_marker: 0,
         }
     }
 
@@ -365,20 +352,6 @@ impl TraceWorkerState {
                     "type": "input_audio_buffer.append.coalesced",
                     "chunks": chunks,
                     "audio_ref": format!("audio://{VOICE_MIC_FILE_V2}#end_sec={end_sec:.3}")
-                }
-            });
-            self.write_voice_jsonl(&marker);
-        }
-        if self.tts_chunks_since_marker > 0 {
-            let end_sec = round3(self.tts_pcm_bytes_total as f64 / (24_000.0 * 2.0));
-            let chunks = std::mem::replace(&mut self.tts_chunks_since_marker, 0);
-            let marker = json!({
-                "unix_ms": unix_now_ms(),
-                "direction": "inbound",
-                "audio_stream": {
-                    "type": "response.audio.delta.coalesced",
-                    "chunks": chunks,
-                    "audio_ref": format!("audio://{VOICE_TTS_FILE_V2}#end_sec={end_sec:.3}")
                 }
             });
             self.write_voice_jsonl(&marker);
@@ -581,35 +554,6 @@ impl TraceWorkerState {
         }
     }
 
-    async fn handle_tts_pcm24k(&mut self, pcm: Vec<u8>) {
-        if self.tts_audio.is_none() {
-            self.tts_audio = AudioStreamEncoder::spawn(
-                self.ffmpeg_bin.as_deref(),
-                &self.session_dir.join(VOICE_TTS_FILE_V2),
-                24_000,
-            );
-        }
-        let start_sec = round3(self.tts_pcm_bytes_total as f64 / (24_000.0 * 2.0));
-        let is_segment_start = self.tts_chunks_since_marker == 0;
-        self.tts_pcm_bytes_total += pcm.len() as u64;
-        self.tts_chunks_since_marker += 1;
-        if let Some(enc) = self.tts_audio.as_mut() {
-            enc.push_pcm(&pcm).await;
-        }
-        if is_segment_start {
-            let marker = json!({
-                "unix_ms": unix_now_ms(),
-                "direction": "inbound",
-                "audio_stream": {
-                    "type": "response.audio.delta.started",
-                    "sample_rate_hz": 24000,
-                    "audio_ref": format!("audio://{VOICE_TTS_FILE_V2}#start_sec={start_sec:.3}")
-                }
-            });
-            self.write_voice_jsonl(&marker);
-        }
-    }
-
     async fn finalize(&mut self) {
         self.flush_pending_audio_markers();
         if let Some(mut w) = self.cua_jsonl.take() {
@@ -625,9 +569,6 @@ impl TraceWorkerState {
             v.close().await;
         }
         if let Some(mut a) = self.mic_audio.take() {
-            a.close().await;
-        }
-        if let Some(mut a) = self.tts_audio.take() {
             a.close().await;
         }
         debug!(
@@ -682,9 +623,6 @@ async fn run_trace_worker(
                     "event": val,
                 });
                 state.write_voice_jsonl(&line);
-            }
-            TraceJob::VoiceInboundTtsPcm24k(pcm) => {
-                state.handle_tts_pcm24k(pcm).await;
             }
             TraceJob::Shutdown(done_tx) => {
                 state.finalize().await;
@@ -1872,6 +1810,8 @@ mod tests {
         )
         .unwrap();
         fs::write(v2_dir.join("cua_frames.mp4"), b"0123456789abcdef").unwrap();
+        fs::write(v1_dir.join("omni_tts.m4a"), b"voice").unwrap();
+        fs::write(v2_dir.join("voice_tts.m4a"), b"voice").unwrap();
 
         let list = list_trajectories(&root);
         assert_eq!(list.len(), 2);
@@ -1884,6 +1824,8 @@ mod tests {
             list[1].files.cua_turns_jsonl.as_deref(),
             Some("deepseek_cua_turns.jsonl")
         );
+        assert_eq!(list[0].files.tts_audio.as_deref(), Some("voice_tts.m4a"));
+        assert_eq!(list[1].files.tts_audio.as_deref(), Some("omni_tts.m4a"));
 
         let mut hdrs = HeaderMap::new();
         hdrs.insert(header::RANGE, HeaderValue::from_static("bytes=4-9"));

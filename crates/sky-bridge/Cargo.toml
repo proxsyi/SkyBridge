@@ -3,7 +3,7 @@ name = "sky-bridge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Agent-server-independent macOS SkyBridge daemon (libproc per-app split-TLS, dynamic Official vs Custom Agent Server switcher, SQLite profile vault isolation, and CoreAudio speaker sidecar)"
+description = "Agent-server-independent macOS SkyBridge daemon (libproc per-app split-TLS, dynamic Official vs Custom Agent Server switcher, and SQLite profile vault isolation)"
 
 [lib]
 name = "sky_bridge"

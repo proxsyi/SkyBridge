@@ -25,8 +25,6 @@ struct BridgeStatusResponse: Codable {
     let watchdog_update_required: Bool?
     let cert_trusted: Bool?
     let boot_route_daemon_installed: Bool?
-    let local_audio_enabled: Bool?
-    let audio_device_name: String?
     let intercepted_connections: UInt64
     let passthrough_connections: UInt64
     let trace_dir: String
@@ -547,7 +545,6 @@ final class BridgeViewModel: ObservableObject {
             "--split-tls-addr", "127.0.0.1:8443",
             "--socks5-addr", "127.0.0.1:1086",
             "--admin-addr", "127.0.0.1:8766",
-            "--local-audio-playout",
             "--trace-dir", traceDir
         ]
         proc.arguments = args

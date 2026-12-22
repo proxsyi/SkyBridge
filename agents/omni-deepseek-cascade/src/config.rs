@@ -1,7 +1,6 @@
 use crate::providers::{
     CoordinateSpace, ProviderId, ResolvedCoordSpace, VoiceProtocol,
     DEFAULT_DASHSCOPE_HTTP_URL as PROVIDERS_DASHSCOPE_HTTP_URL,
-    DEFAULT_DASHSCOPE_REALTIME_WS_URL as PROVIDERS_DASHSCOPE_REALTIME_WS_URL,
 };
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -11,12 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_DASHSCOPE_HTTP_URL: &str = PROVIDERS_DASHSCOPE_HTTP_URL;
-pub const DEFAULT_DASHSCOPE_REALTIME_WS_URL: &str = PROVIDERS_DASHSCOPE_REALTIME_WS_URL;
-pub const OMNI_MODEL: &str = "qwen3.8-omni-flash-realtime";
 pub const CUA_MODEL: &str = "deepseek-v4.1-flash-1214";
-pub const OMNI_VOICE: &str = "Tina";
-pub const DEFAULT_OPENAI_VOICE: &str = "alloy";
-pub const DEFAULT_GEMINI_VOICE: &str = "Puck";
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8765;
 pub const DEFAULT_FRAME_SETTLE_THRESHOLD: f32 = 2.5;
@@ -24,11 +18,20 @@ pub const DEFAULT_MAX_SETTLE_MS: u64 = 120;
 pub const DEFAULT_FRESH_FRAME_TIMEOUT_MS: u64 = 550;
 pub const DEFAULT_SLIDING_WINDOW_IMAGES: usize = 2;
 pub const DEFAULT_JPEG_QUALITY: u8 = 85;
-pub const DEFAULT_OMNI_IMAGE_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_MAX_CUA_TURNS: usize = 16;
-pub const DEFAULT_BRIDGE_SIDECAR_URL: &str = "http://127.0.0.1:8766";
 pub const DEFAULT_TRACE_DIR: &str = "logs/model_traces";
 pub const DEFAULT_TRACE_MAX_SESSIONS: usize = 30;
+
+/// Settings of the removed cloud voice model. They may still be in an old `.env` file.
+const REMOVED_VOICE_SETTINGS: [&str; 7] = [
+    "OMNI_MODEL",
+    "OMNI_VOICE",
+    "DASHSCOPE_REALTIME_WS_URL",
+    "SKY_BRIDGE_VOICE_WS_URL",
+    "SKY_BRIDGE_OMNI_IMAGE_INTERVAL_MS",
+    "SKY_BRIDGE_SIDECAR_URL",
+    "SKY_BRIDGE_RECORD_TTS_DIR",
+];
 
 /// Wrapper around sensitive API credentials that never prints secret bytes in `Debug` or `Display`.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -107,16 +110,7 @@ pub struct CliArgs {
     #[arg(long, env = "DASHSCOPE_HTTP_URL", hide_env_values = true)]
     pub dashscope_http_url: Option<String>,
 
-    /// Optional custom Voice Realtime WebSocket endpoint override (`SKY_BRIDGE_VOICE_WS_URL`).
-    #[arg(long, env = "SKY_BRIDGE_VOICE_WS_URL", hide_env_values = true)]
-    pub voice_ws_url: Option<String>,
-
-    /// DashScope Realtime WebSocket endpoint (legacy override).
-    #[arg(long, env = "DASHSCOPE_REALTIME_WS_URL", hide_env_values = true)]
-    pub dashscope_realtime_ws_url: Option<String>,
-
-    /// Optional voice/realtime model override (`SKY_BRIDGE_VOICE_MODEL`; `"none"` disables voice,
-    /// `"local"` uses on-device speech-to-text with any provider).
+    /// `local` turns on on-device speech-to-text with any provider; `none` is the default.
     #[arg(long, env = "SKY_BRIDGE_VOICE_MODEL")]
     pub voice_model: Option<String>,
 
@@ -124,14 +118,6 @@ pub struct CliArgs {
     /// Defaults to `sky-bridge-speech` next to this program.
     #[arg(long, env = "SKY_BRIDGE_SPEECH_HELPER")]
     pub speech_helper: Option<PathBuf>,
-
-    /// Omni voice/multimodal model identifier (legacy override).
-    #[arg(long, env = "OMNI_MODEL")]
-    pub omni_model: Option<String>,
-
-    /// Realtime TTS voice name (`"Tina"` on DashScope, `"alloy"` on OpenAI, `"Puck"` on Gemini).
-    #[arg(long, env = "OMNI_VOICE")]
-    pub omni_voice: Option<String>,
 
     /// CUA vision model (`SKY_BRIDGE_CUA_MODEL`).
     #[arg(
@@ -181,21 +167,13 @@ pub struct CliArgs {
     )]
     pub sliding_window_images: usize,
 
-    /// JPEG encoding quality (`1..=100`) for CUA and Omni screen frames.
+    /// JPEG encoding quality (`1..=100`) for CUA screen frames.
     #[arg(
         long,
         env = "SKY_BRIDGE_JPEG_QUALITY",
         default_value_t = DEFAULT_JPEG_QUALITY
     )]
     pub jpeg_quality: u8,
-
-    /// Minimum interval in milliseconds between `~1 fps` Omni `input_image_buffer.append` frames.
-    #[arg(
-        long,
-        env = "SKY_BRIDGE_OMNI_IMAGE_INTERVAL_MS",
-        default_value_t = DEFAULT_OMNI_IMAGE_INTERVAL_MS
-    )]
-    pub omni_image_interval_ms: u64,
 
     /// Maximum closed-loop visual turns per CUA task before halting safely.
     #[arg(
@@ -208,19 +186,6 @@ pub struct CliArgs {
     /// Emit structured JSON logs instead of human-formatted logs.
     #[arg(long, env = "SKY_BRIDGE_JSON_LOGS", default_value_t = false)]
     pub json_logs: bool,
-
-    /// Optional local `sky-bridge` sidecar URL (`http://127.0.0.1:8766`) for forwarding 24 kHz TTS
-    /// audio to the Mac host's physical speakers (pass `--no-bridge-sidecar` to disable).
-    #[arg(
-        long,
-        env = "SKY_BRIDGE_SIDECAR_URL",
-        default_value = DEFAULT_BRIDGE_SIDECAR_URL
-    )]
-    pub bridge_sidecar_url: String,
-
-    /// Disable forwarding 24 kHz TTS audio to local `sky-bridge` sidecar.
-    #[arg(long, default_value_t = false)]
-    pub no_bridge_sidecar: bool,
 
     /// Local directory for persisting video-compressed model requests & responses.
     #[arg(long, env = "SKY_BRIDGE_TRACE_DIR", default_value = DEFAULT_TRACE_DIR)]
@@ -248,10 +213,7 @@ impl fmt::Debug for CliArgs {
             .field("api_key", &"[REDACTED]")
             .field("dashscope_api_key", &"[REDACTED]")
             .field("voice_model", &self.voice_model)
-            .field("omni_model", &self.omni_model)
-            .field("omni_voice", &self.omni_voice)
             .field("cua_model", &self.cua_model)
-            .field("bridge_sidecar_url", &self.bridge_sidecar_url)
             .field("trace_dir", &self.trace_dir)
             .finish()
     }
@@ -272,12 +234,6 @@ pub struct AgentServerConfig {
     pub dashscope_api_key: SecretApiKey,
     /// Active provider CUA HTTP endpoint URL.
     pub dashscope_http_url: String,
-    /// Active provider Realtime Voice WebSocket URL (empty when `voice_protocol == None`).
-    pub dashscope_realtime_ws_url: String,
-    /// Active voice/realtime model identifier (empty when `voice_protocol == None`).
-    pub omni_model: String,
-    /// Active voice name (`Tina` for DashScope, `alloy` for OpenAI, `Puck` for Gemini).
-    pub omni_voice: String,
     /// Active CUA vision model identifier.
     pub cua_model: String,
     pub frame_settle_threshold: f32,
@@ -285,10 +241,8 @@ pub struct AgentServerConfig {
     pub fresh_frame_timeout_ms: u64,
     pub sliding_window_images: usize,
     pub jpeg_quality: u8,
-    pub omni_image_interval_ms: u64,
     pub max_cua_turns: usize,
     pub json_logs: bool,
-    pub bridge_sidecar_url: Option<String>,
     pub trace_dir: Option<PathBuf>,
     pub trace_max_sessions: usize,
 }
@@ -370,34 +324,28 @@ impl AgentServerConfig {
             })
             .unwrap_or_else(|| provider.default_cua_model().to_owned());
 
-        let raw_voice_model = non_empty(args.voice_model)
+        let voice_protocol = match non_empty(args.voice_model)
             .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_VOICE_MODEL", &dotenv_vars))
-            .or_else(|| {
-                if provider == ProviderId::Dashscope {
-                    non_empty(args.omni_model)
-                        .or_else(|| lookup_env_or_dotenv("OMNI_MODEL", &dotenv_vars))
-                } else {
-                    None
+        {
+            None => {
+                // Without a choice, an old setup would start up and silently ignore speech.
+                let leftover = REMOVED_VOICE_SETTINGS
+                    .into_iter()
+                    .filter(|key| lookup_env_or_dotenv(key, &dotenv_vars).is_some())
+                    .collect::<Vec<_>>();
+                if !leftover.is_empty() {
+                    bail!(
+                        "cloud voice was removed; delete {}, or set --voice-model or SKY_BRIDGE_VOICE_MODEL to local or none",
+                        leftover.join(", ")
+                    );
                 }
-            });
-
-        let (voice_protocol, omni_model) = match raw_voice_model {
-            Some(m) if is_voice_disabled_sentinel(&m) => (VoiceProtocol::None, String::new()),
-            Some(m) if m.trim().eq_ignore_ascii_case("local") => {
-                (VoiceProtocol::LocalSpeech, String::new())
+                VoiceProtocol::None
             }
-            Some(m) => {
-                let proto = provider.default_voice_protocol();
-                if proto == VoiceProtocol::None {
-                    (VoiceProtocol::None, String::new())
-                } else {
-                    (proto, m)
-                }
-            }
-            None => match provider.default_voice_model() {
-                Some(def) => (provider.default_voice_protocol(), def.to_owned()),
-                None => (VoiceProtocol::None, String::new()),
-            },
+            Some(m) if is_voice_disabled_sentinel(&m) => VoiceProtocol::None,
+            Some(m) if m.eq_ignore_ascii_case("local") => VoiceProtocol::LocalSpeech,
+            Some(_) => bail!(
+                "cloud voice was removed; set --voice-model or SKY_BRIDGE_VOICE_MODEL to local or none"
+            ),
         };
 
         let speech_helper = if voice_protocol == VoiceProtocol::LocalSpeech {
@@ -415,37 +363,6 @@ impl AgentServerConfig {
             None
         };
 
-        let voice_ws_url = if matches!(
-            voice_protocol,
-            VoiceProtocol::None | VoiceProtocol::LocalSpeech
-        ) {
-            String::new()
-        } else {
-            non_empty(args.voice_ws_url)
-                .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_VOICE_WS_URL", &dotenv_vars))
-                .or_else(|| {
-                    if provider == ProviderId::Dashscope {
-                        non_empty(args.dashscope_realtime_ws_url).or_else(|| {
-                            lookup_env_or_dotenv("DASHSCOPE_REALTIME_WS_URL", &dotenv_vars)
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| provider.default_voice_ws_url().map(str::to_owned))
-                .unwrap_or_default()
-        };
-
-        let default_voice_name = match voice_protocol {
-            VoiceProtocol::DashScopeRealtime => OMNI_VOICE,
-            VoiceProtocol::OpenAiRealtime => DEFAULT_OPENAI_VOICE,
-            VoiceProtocol::GeminiLive => DEFAULT_GEMINI_VOICE,
-            VoiceProtocol::LocalSpeech | VoiceProtocol::None => "",
-        };
-        let omni_voice = non_empty(args.omni_voice)
-            .or_else(|| lookup_env_or_dotenv("OMNI_VOICE", &dotenv_vars))
-            .unwrap_or_else(|| default_voice_name.to_owned());
-
         let raw_coord_space = non_empty(args.coordinate_space)
             .or_else(|| lookup_env_or_dotenv("SKY_BRIDGE_COORDINATE_SPACE", &dotenv_vars))
             .unwrap_or_else(|| "auto".to_owned());
@@ -460,13 +377,6 @@ impl AgentServerConfig {
             .parse()
             .with_context(|| format!("invalid bind host IP address '{}'", args.host))?;
 
-        let bridge_sidecar_url =
-            if args.no_bridge_sidecar || args.bridge_sidecar_url.trim().is_empty() {
-                None
-            } else {
-                Some(args.bridge_sidecar_url.trim().to_owned())
-            };
-
         let cfg = Self {
             host,
             port: args.port,
@@ -478,19 +388,14 @@ impl AgentServerConfig {
             coordinate_space,
             dashscope_api_key: SecretApiKey::new(raw_api_key),
             dashscope_http_url: cua_http_url,
-            dashscope_realtime_ws_url: voice_ws_url,
-            omni_model,
-            omni_voice,
             cua_model,
             frame_settle_threshold: args.frame_settle_threshold,
             max_settle_ms: args.max_settle_ms,
             fresh_frame_timeout_ms: args.fresh_frame_timeout_ms,
             sliding_window_images: args.sliding_window_images,
             jpeg_quality: args.jpeg_quality,
-            omni_image_interval_ms: args.omni_image_interval_ms,
             max_cua_turns: args.max_cua_turns,
             json_logs: args.json_logs,
-            bridge_sidecar_url,
             trace_dir: if args.no_model_trace || args.trace_dir.as_os_str().is_empty() {
                 None
             } else {
@@ -512,10 +417,6 @@ impl AgentServerConfig {
 
     pub fn cua_http_url(&self) -> &str {
         &self.dashscope_http_url
-    }
-
-    pub fn voice_ws_url(&self) -> &str {
-        &self.dashscope_realtime_ws_url
     }
 
     pub fn resolved_coord_space(&self) -> ResolvedCoordSpace {
@@ -551,21 +452,6 @@ impl AgentServerConfig {
                 bail!(
                     "no runnable speech helper at '{}'; run scripts/build_speech_helper.sh or set SKY_BRIDGE_SPEECH_HELPER",
                     helper.display()
-                );
-            }
-        }
-        if self.voice_protocol == VoiceProtocol::DashScopeRealtime {
-            if self.omni_voice.eq_ignore_ascii_case("Cherry") {
-                bail!(
-                    "OMNI_VOICE 'Cherry' is forbidden on {} (triggers WebSocket 1007 InvalidParameter); use 'Tina'",
-                    self.omni_model
-                );
-            }
-            if self.omni_voice != OMNI_VOICE {
-                bail!(
-                    "unsupported OMNI_VOICE '{}'; verified DashScope voice must be '{}'",
-                    self.omni_voice,
-                    OMNI_VOICE
                 );
             }
         }
@@ -791,24 +677,19 @@ mod tests {
             tls_cert: None,
             tls_key: None,
             provider: ProviderId::Dashscope,
-            voice_protocol: VoiceProtocol::DashScopeRealtime,
+            voice_protocol: VoiceProtocol::None,
             speech_helper: None,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::new("unit_test_dummy_key"),
             dashscope_http_url: DEFAULT_DASHSCOPE_HTTP_URL.to_owned(),
-            dashscope_realtime_ws_url: DEFAULT_DASHSCOPE_REALTIME_WS_URL.to_owned(),
-            omni_model: OMNI_MODEL.to_owned(),
-            omni_voice: OMNI_VOICE.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
             sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
-            omni_image_interval_ms: DEFAULT_OMNI_IMAGE_INTERVAL_MS,
             max_cua_turns: DEFAULT_MAX_CUA_TURNS,
             json_logs: false,
-            bridge_sidecar_url: None,
             trace_dir: None,
             trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
         }
@@ -840,20 +721,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cherry_voice_on_dashscope_and_allows_keyless_local_provider() {
+    fn allows_keyless_local_provider() {
         let mut cfg = base_test_config();
-        cfg.omni_voice = "Cherry".to_owned();
-        assert!(cfg.validate().is_err());
-
-        cfg.omni_voice = OMNI_VOICE.to_owned();
         assert!(cfg.validate().is_ok());
 
-        // Local provider allows empty API key & VoiceProtocol::None without failing validation.
+        // Local provider allows an empty API key.
         cfg.provider = ProviderId::Local;
-        cfg.voice_protocol = VoiceProtocol::None;
         cfg.dashscope_api_key = SecretApiKey::new("");
-        cfg.omni_model.clear();
-        cfg.omni_voice.clear();
         cfg.dashscope_http_url = ProviderId::Local.default_cua_http_url().to_owned();
         cfg.cua_model = ProviderId::Local.default_cua_model().to_owned();
         assert!(cfg.validate().is_ok());
@@ -863,7 +737,6 @@ mod tests {
     fn openai_compatible_requires_endpoint_and_model_but_not_a_key() {
         let mut cfg = base_test_config();
         cfg.provider = ProviderId::OpenAiCompatible;
-        cfg.voice_protocol = VoiceProtocol::None;
         cfg.dashscope_api_key = SecretApiKey::default();
         cfg.dashscope_http_url = cfg.provider.default_cua_http_url().to_owned();
         cfg.cua_model = "vision-model".to_owned();
@@ -976,5 +849,69 @@ mod tests {
         assert_eq!(cfg.resolved_coord_space(), ResolvedCoordSpace::Pixels);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn config_with_env_file(contents: &str, extra: &[&str]) -> Result<AgentServerConfig> {
+        let path = std::env::temp_dir().join(format!("sb-voice-{}.env", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).unwrap();
+        let mut args = vec![
+            "omni-deepseek-cascade",
+            "--api-key",
+            "test-key",
+            "--env-file",
+            path.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let result = AgentServerConfig::from_cli(CliArgs::parse_from(args));
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    #[test]
+    fn requested_cloud_voice_model_stops_startup() {
+        for provider in ["dashscope", "openai", "gemini", "anthropic"] {
+            let args = ["--provider", provider];
+            let from_file =
+                config_with_env_file("SKY_BRIDGE_VOICE_MODEL=old-realtime-model\n", &args);
+            let from_flag = config_with_env_file(
+                "",
+                &[&args[..], &["--voice-model", "gpt-realtime"]].concat(),
+            );
+            for result in [from_file, from_flag] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("cloud voice was removed"), "{error}");
+                assert!(error.contains("local or none"), "{error}");
+            }
+            // An off value on the command line still wins over an old file, and off is the default.
+            for (contents, extra) in [
+                (
+                    "SKY_BRIDGE_VOICE_MODEL=old-realtime-model\n",
+                    &["--voice-model", "off"][..],
+                ),
+                ("", &[]),
+            ] {
+                let cfg = config_with_env_file(contents, &[&args[..], extra].concat()).unwrap();
+                assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
+            }
+        }
+    }
+
+    #[test]
+    fn leftover_cloud_voice_settings_stop_startup_until_voice_is_chosen() {
+        let old = "OMNI_MODEL=hidden-model\nOMNI_VOICE=hidden-voice\n\
+                   DASHSCOPE_REALTIME_WS_URL=wss://hidden.example\n";
+        let error = config_with_env_file(old, &[]).unwrap_err().to_string();
+        for text in [
+            "OMNI_MODEL",
+            "OMNI_VOICE",
+            "DASHSCOPE_REALTIME_WS_URL",
+            "local or none",
+        ] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(!error.contains("hidden"), "{error}");
+
+        let cfg = config_with_env_file(old, &["--voice-model", "none"]).unwrap();
+        assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
     }
 }

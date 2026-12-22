@@ -319,9 +319,6 @@ pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it 
 #[derive(Clone, Debug)]
 pub struct CuaConversationHistory {
     goal: String,
-    completion_criteria: Option<String>,
-    exact_text: Vec<String>,
-    authoritative_transcript: Option<String>,
     session_context: Option<String>,
     enabled_symbolic_hotkeys: Option<Vec<String>>,
     coord_space: ResolvedCoordSpace,
@@ -331,20 +328,9 @@ pub struct CuaConversationHistory {
 }
 
 impl CuaConversationHistory {
-    pub fn new(
-        goal: impl Into<String>,
-        completion_criteria: Option<String>,
-        exact_text: Vec<String>,
-        sliding_window_images: usize,
-    ) -> Self {
+    pub fn new(goal: impl Into<String>, sliding_window_images: usize) -> Self {
         Self {
             goal: goal.into(),
-            completion_criteria: completion_criteria.filter(|s| !s.trim().is_empty()),
-            exact_text: exact_text
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect(),
-            authoritative_transcript: None,
             session_context: None,
             enabled_symbolic_hotkeys: None,
             coord_space: ResolvedCoordSpace::Pixels,
@@ -358,12 +344,6 @@ impl CuaConversationHistory {
         self.coord_space = coord_space;
     }
 
-    pub fn set_authoritative_transcript(&mut self, transcript: Option<String>) {
-        self.authoritative_transcript = transcript
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-    }
-
     pub fn set_session_context(&mut self, context: Option<String>) {
         self.session_context = context
             .map(|s| s.trim().to_owned())
@@ -374,59 +354,16 @@ impl CuaConversationHistory {
         self.enabled_symbolic_hotkeys = hotkeys;
     }
 
-    pub fn enrich_pending_metadata(
-        &mut self,
-        completion_criteria: Option<String>,
-        exact_text: Vec<String>,
-    ) {
-        if self.completion_criteria.is_none() {
-            self.completion_criteria = completion_criteria.filter(|s| !s.trim().is_empty());
-        }
-        for item in exact_text {
-            if !item.is_empty() && !self.exact_text.contains(&item) {
-                self.exact_text.push(item);
-            }
-        }
-    }
-
-    /// Advance the active sub-goal for multi-clause voice dictation while preserving prior
-    /// executed turns and KV-cached prefix screenshots!
-    pub fn advance_to_subgoal(
-        &mut self,
-        new_subgoal: impl Into<String>,
-        completion_criteria: Option<String>,
-        exact_text: Vec<String>,
-        authoritative_transcript: Option<String>,
-    ) {
-        self.settle_notices();
-        self.goal = new_subgoal.into();
-        self.completion_criteria = completion_criteria.filter(|s| !s.trim().is_empty());
-        self.exact_text = exact_text
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.set_authoritative_transcript(authoritative_transcript);
-    }
-
-    /// Start a brand-new `ui_task_control` or typed user task inside the SAME live WebRTC session,
+    /// Start a brand-new typed or spoken user task inside the SAME live WebRTC session,
     /// preserving ALL prior turns and visual memory across sequential requests.
     pub fn start_next_task_preserving_context(
         &mut self,
         new_goal: impl Into<String>,
-        completion_criteria: Option<String>,
-        exact_text: Vec<String>,
-        authoritative_transcript: Option<String>,
         previous_task_outcome: &str,
     ) {
         self.settle_notices();
         let prev_goal = self.goal.clone();
         self.goal = new_goal.into();
-        self.completion_criteria = completion_criteria.filter(|s| !s.trim().is_empty());
-        self.exact_text = exact_text
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.set_authoritative_transcript(authoritative_transcript);
         if !self.turns.is_empty() {
             self.pending_task_transition_notice = Some(format!(
                 "[New User Request in Ongoing Session — Previous task \"{prev_goal}\" ({previous_task_outcome}). All prior screenshots, actions, and visual observations remain in your conversation context above; reuse exact details you already saw whenever relevant.]"
@@ -455,25 +392,6 @@ impl CuaConversationHistory {
             sections.push(notice.to_owned());
         }
         sections.push(format!("Task Goal: {}", self.goal));
-        if let Some(tr) = self.authoritative_transcript.as_deref() {
-            if tr != self.goal {
-                sections.push(format!("Authoritative User Speech Transcript: {tr}"));
-            }
-        }
-        if let Some(criteria) = self.completion_criteria.as_deref() {
-            sections.push(format!("Completion Criteria: {criteria}"));
-        }
-        if !self.exact_text.is_empty() {
-            let literals = self
-                .exact_text
-                .iter()
-                .map(|s| format!("`{s}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            sections.push(format!(
-                "Exact literal text to type verbatim (do not alter characters or add quotes): {literals}"
-            ));
-        }
         if let Some(ctx) = self.session_context.as_deref() {
             let clean_ctx = sanitize_host_session_context(ctx);
             sections.push(format!("Host Session Context:\n{clean_ctx}"));
@@ -868,12 +786,7 @@ mod tests {
 
     #[test]
     fn history_keeps_at_most_k_two_images_and_1to1_pixel_grounding() {
-        let mut history = CuaConversationHistory::new(
-            "Click Target Beta, then type hello",
-            Some("hello is visible".into()),
-            vec!["hello".into()],
-            2,
-        );
+        let mut history = CuaConversationHistory::new("Click Target Beta, then type hello", 2);
 
         let f1 = CuaFrameInput {
             width: 1056,
@@ -921,7 +834,7 @@ mod tests {
         assert!(CUA_SYSTEM_PROMPT.contains("Multi-Display Composite Frame & Thumbnail Switching"));
         assert!(CUA_SYSTEM_PROMPT.contains("red outline"));
 
-        let mut history = CuaConversationHistory::new("切到副屏查看 Chrome", None, Vec::new(), 2);
+        let mut history = CuaConversationHistory::new("切到副屏查看 Chrome", 2);
         let real_ctx = "Display IDs in thumbnail order (left,top,right,bottom in desktop points):\n1=(0,0,1512,982) SIZE=12.5\n2=(-174,-1080,1746,0) SIZE=9.8\nDefault save folder: \"~/Documents/Skydive\"";
         history.set_session_context(Some(real_ctx.to_owned()));
 
@@ -950,7 +863,7 @@ mod tests {
 
     #[test]
     fn norm1000_prompt_and_coordinate_rescaling_work_accurately() {
-        let mut history = CuaConversationHistory::new("Click center", None, Vec::new(), 2);
+        let mut history = CuaConversationHistory::new("Click center", 2);
         history.set_coord_space(ResolvedCoordSpace::Norm1000);
         let prompt = history.build_turn_prompt(1000, 600);
         assert!(prompt.contains("0..1000 NORMALIZED GRID"));
