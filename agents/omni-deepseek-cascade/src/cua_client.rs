@@ -303,6 +303,25 @@ pub enum CuaStreamOutcome {
     },
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static READING_ERROR_BODY: std::sync::Arc<tokio::sync::Notify>;
+}
+
+/// Only cancellation returns None; unreadable error bodies still use the HTTP status.
+pub(crate) async fn read_error_body(
+    response: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    #[cfg(test)]
+    let _ = READING_ERROR_BODY.try_with(|signal| signal.notify_one());
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        body = response.text() => Some(body.unwrap_or_default()),
+    }
+}
+
 /// The request failed before any reply text, in a way that may pass. Holds the redacted error.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -793,6 +812,96 @@ pub fn sanitize_host_session_context(ctx: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn openrouter_cancels_stalled_error_body() {
+        check_stalled_error_body(|url| {
+            CuaClient::OpenAiCompat(
+                DeepSeekCuaClient::with_vendor(
+                    url,
+                    Default::default(),
+                    "fixture".into(),
+                    crate::deepseek_client::OpenAiCompatVendor::OpenRouter,
+                )
+                .unwrap(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn anthropic_cancels_stalled_error_body() {
+        check_stalled_error_body(|url| {
+            CuaClient::Anthropic(
+                AnthropicCuaClient::with_params(url, Default::default(), "fixture".into()).unwrap(),
+            )
+        })
+        .await;
+    }
+
+    async fn check_stalled_error_body(make_client: impl FnOnce(String) -> CuaClient) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = make_client(format!("http://{}", listener.local_addr().unwrap()));
+        let frame = CuaFrameInput {
+            width: 640,
+            height: 360,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![],
+        };
+        let cancel = CancellationToken::new();
+        let mut sink = FnDeltaSink(|_: &str| panic!("unexpected delta"));
+        let reading = std::sync::Arc::new(Notify::new());
+        let turn = READING_ERROR_BODY.scope(
+            reading.clone(),
+            client.stream_turn_with_thinking(
+                7,
+                &frame,
+                vec![json!({"role": "user", "content": "click"})],
+                false,
+                cancel.clone(),
+                &mut sink,
+            ),
+        );
+        tokio::pin!(turn);
+        let stall = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 1]).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 64\r\n\r\nreasoning")
+                .await
+                .unwrap();
+            // Both futures share a task: the read must yield Pending before we can cancel.
+            reading.notified().await;
+            socket
+        };
+        let _socket = tokio::select! {
+            result = &mut turn => panic!("turn ended before cancellation: {result:?}"),
+            socket = timeout(Duration::from_secs(5), stall) => socket.expect("error body not reached"),
+        };
+        cancel.cancel();
+        let outcome = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("unexpected retry"),
+            result = timeout(Duration::from_millis(500), turn) => {
+                result.expect("cancellation blocked on error body").unwrap()
+            }
+        };
+        let CuaStreamOutcome::Cancelled {
+            partial_content,
+            telemetry,
+        } = outcome
+        else {
+            panic!("expected cancellation");
+        };
+        assert!(partial_content.is_empty());
+        assert_eq!(telemetry.turn_index, 7);
+        assert!(telemetry.total_ms > 0.0);
+    }
 
     fn count_images_in_messages(messages: &[Value]) -> usize {
         messages
