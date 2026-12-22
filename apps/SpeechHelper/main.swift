@@ -116,6 +116,7 @@ func run() async throws {
   }
   // Loads the model before the first instruction.
   await (try Utterance(id: 0, locale: locale)).discard()
+  reply(["ready": true])
 
   var current: Utterance?
   for await frame in incoming {

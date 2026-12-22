@@ -5,7 +5,7 @@
 //!
 //! Helper input frames are `tag, utterance id (u32 LE), length (u32 LE), payload`. The tags are
 //! `a` (16 kHz mono PCM16 audio), `e` (end of speech) and `x` (discard). It answers with one JSON
-//! line for each `e`: `{"id": 1, "text": "..."}`.
+//! line for each `e`: `{"id": 1, "text": "..."}`. It sends `{"ready": true}` once it has loaded.
 
 use crate::omni_client::{ActorCommand, OmniControlEvent, OmniSessionBridge};
 use anyhow::{Context, Result};
@@ -27,13 +27,16 @@ const FRAME: usize = 320;
 const START_FRAMES: usize = 3;
 const END_FRAMES: usize = 40;
 const PREROLL_SAMPLES: usize = 15 * FRAME;
-const MAX_SPEECH_FRAMES: usize = 1_500;
+/// Longer speech is ignored, because acting on part of an instruction could be wrong.
+const MAX_SPEECH_FRAMES: usize = 3_000;
 const MIN_SPEECH_RMS: f32 = 200.0;
 const NOISE_RATIO: f32 = 3.0;
 /// Ends speech when the client stops sending audio instead of sending silence.
 const AUDIO_GAP: Duration = Duration::from_millis(800);
 /// An instruction that arrives later than this may no longer match the screen.
 const MAX_RESULT_AGE: Duration = Duration::from_secs(5);
+/// A loaded helper that takes longer than this is stuck.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u32 = 3;
 
@@ -41,6 +44,7 @@ const MAX_FAILURES: u32 = 3;
 enum Segment {
     Audio(Vec<i16>),
     End,
+    TooLong,
 }
 
 /// Finds speech by comparing loudness with the recent background level.
@@ -52,6 +56,8 @@ struct Segmenter {
     quiet_frames: usize,
     speech_frames: usize,
     speaking: bool,
+    /// Ignores the rest of a dropped sentence until the speaker pauses.
+    muted: bool,
 }
 
 impl Segmenter {
@@ -64,6 +70,7 @@ impl Segmenter {
             quiet_frames: 0,
             speech_frames: 0,
             speaking: false,
+            muted: false,
         }
     }
 
@@ -71,6 +78,13 @@ impl Segmenter {
         let floor = self.floor;
         *self = Self::new();
         self.floor = floor;
+    }
+
+    /// Drops the current sentence, including the part that has not been spoken yet.
+    fn drop_sentence(&mut self) {
+        let mid_sentence = self.speaking || self.muted || self.loud_frames > 0;
+        self.reset();
+        self.muted = mid_sentence;
     }
 
     fn push(&mut self, samples: &[i16]) -> Vec<Segment> {
@@ -95,6 +109,14 @@ impl Segmenter {
             (self.floor.max(1.0) * 1.002).min(rms)
         };
 
+        if self.muted {
+            self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
+            if self.quiet_frames >= END_FRAMES {
+                self.reset();
+            }
+            return;
+        }
+
         if !self.speaking {
             self.preroll.extend(frame);
             let extra = self.preroll.len().saturating_sub(PREROLL_SAMPLES);
@@ -112,15 +134,20 @@ impl Segmenter {
         out.push(Segment::Audio(frame.to_vec()));
         self.speech_frames += 1;
         self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
-        if self.quiet_frames >= END_FRAMES || self.speech_frames >= MAX_SPEECH_FRAMES {
+        if self.quiet_frames >= END_FRAMES {
             self.reset();
             out.push(Segment::End);
+        } else if self.speech_frames >= MAX_SPEECH_FRAMES {
+            self.drop_sentence();
+            out.push(Segment::TooLong);
         }
     }
 }
 
 #[derive(Deserialize)]
 struct HelperReply {
+    #[serde(default)]
+    ready: bool,
     id: Option<u32>,
     text: Option<String>,
     error: Option<String>,
@@ -130,6 +157,7 @@ struct Helper {
     _child: Child,
     stdin: ChildStdin,
     replies: mpsc::Receiver<HelperReply>,
+    ready: bool,
 }
 
 impl Helper {
@@ -145,12 +173,25 @@ impl Helper {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("could not start speech helper {}", path.display()))?;
         let stdin = child.stdin.take().context("speech helper has no input")?;
         let stdout = child.stdout.take().context("speech helper has no output")?;
+        let stderr = child.stderr.take().context("speech helper has no errors")?;
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut shown = 0;
+            // Keep reading after the limit so the helper cannot block on a full pipe.
+            while let Ok(Some(line)) = lines.next_line().await {
+                if shown < 5 {
+                    let line: String = line.chars().take(200).collect();
+                    warn!(%line, "speech helper message");
+                    shown += 1;
+                }
+            }
+        });
         let (tx, replies) = mpsc::channel(16);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -166,6 +207,7 @@ impl Helper {
             _child: child,
             stdin,
             replies,
+            ready: false,
         })
     }
 
@@ -192,6 +234,8 @@ struct LocalSpeech {
     id: u32,
     /// Finished speech still waiting for text, oldest first.
     waiting: VecDeque<(u32, Instant)>,
+    /// When the newest audio arrived, not when it was handled.
+    last_audio: Instant,
 }
 
 impl LocalSpeech {
@@ -208,7 +252,7 @@ impl LocalSpeech {
     fn helper_failed(&mut self, reason: &str) {
         self.helper = None;
         self.waiting.clear();
-        self.segmenter.reset();
+        self.segmenter.drop_sentence();
         self.id += 1;
         self.failures += 1;
         if self.failures >= MAX_FAILURES {
@@ -226,12 +270,34 @@ impl LocalSpeech {
         }
     }
 
-    async fn audio(&mut self, samples: &[i16]) {
+    async fn audio(&mut self, samples: &[i16], queued: Instant) {
+        if queued.saturating_duration_since(self.last_audio) >= AUDIO_GAP {
+            if self.segmenter.speaking {
+                self.end_speech().await;
+            }
+            self.segmenter.reset();
+        }
+        self.last_audio = queued;
+        if let (Some(helper), Some((_, ended))) = (&self.helper, self.waiting.front()) {
+            if helper.ready && ended.elapsed() > REPLY_TIMEOUT {
+                self.helper_failed("the helper stopped answering");
+            } else if !helper.ready && ended.elapsed() > MAX_RESULT_AGE {
+                // Still loading, and this would be too late to use. Do not let audio pile up.
+                self.segmenter.push(samples);
+                self.drop_speech().await;
+                return;
+            }
+        }
         self.ensure_helper();
         for segment in self.segmenter.push(samples) {
             match segment {
                 Segment::Audio(samples) => self.send(b'a', &samples).await,
                 Segment::End => self.end_speech().await,
+                Segment::TooLong => {
+                    warn!("ignored speech that was too long to be one instruction");
+                    self.send(b'x', &[]).await;
+                    self.id += 1;
+                }
             }
             if self.helper.is_none() {
                 break;
@@ -241,24 +307,35 @@ impl LocalSpeech {
 
     async fn end_speech(&mut self) {
         self.segmenter.reset();
-        self.waiting.push_back((self.id, Instant::now()));
+        self.waiting.push_back((self.id, self.last_audio));
         self.send(b'e', &[]).await;
         self.id += 1;
     }
 
     async fn discard(&mut self) {
         self.waiting.clear();
+        self.drop_speech().await;
+    }
+
+    async fn drop_speech(&mut self) {
         if self.segmenter.speaking {
             self.send(b'x', &[]).await;
             self.id += 1;
         }
-        self.segmenter.reset();
+        self.segmenter.drop_sentence();
     }
 
     /// Returns the text when it is still wanted and recent enough to act on.
     fn accept(&mut self, reply: HelperReply) -> Option<String> {
         if let Some(error) = reply.error {
             warn!(%error, "speech helper reported a problem");
+        }
+        if reply.ready {
+            if let Some(helper) = self.helper.as_mut() {
+                helper.ready = true;
+            }
+            self.waiting
+                .retain(|(_, ended)| ended.elapsed() <= MAX_RESULT_AGE);
         }
         let id = reply.id?;
         let index = self
@@ -301,18 +378,21 @@ pub(crate) async fn run_local_speech_actor(
         segmenter: Segmenter::new(),
         id: 1,
         waiting: VecDeque::new(),
+        last_audio: Instant::now(),
     };
     // Start early so the first instruction does not wait for the recognizer to load.
     speech.ensure_helper();
-    let mut last_audio = Instant::now();
     loop {
         let speaking = speech.segmenter.speaking;
+        let gap = speech.last_audio + AUDIO_GAP;
         tokio::select! {
+            // Queued commands first: a cancel must win over an older result, and queued audio
+            // means the speaker has not gone quiet.
+            biased;
             command = commands.recv() => match command {
-                Some(ActorCommand::PushAudio16k(samples)) => {
+                Some(ActorCommand::PushAudio16k(samples, queued)) => {
                     audio_chunks.fetch_add(1, Ordering::AcqRel);
-                    last_audio = Instant::now();
-                    speech.audio(&samples).await;
+                    speech.audio(&samples, queued).await;
                 }
                 Some(ActorCommand::CancelResponse) => speech.discard().await,
                 Some(ActorCommand::Shutdown) | None => break,
@@ -328,7 +408,7 @@ pub(crate) async fn run_local_speech_actor(
                 }
                 None => speech.helper_failed("the helper exited"),
             },
-            _ = tokio::time::sleep_until(last_audio + AUDIO_GAP), if speaking => {
+            _ = tokio::time::sleep_until(gap), if speaking => {
                 speech.end_speech().await;
             }
         }
@@ -385,10 +465,29 @@ mod tests {
         assert_eq!(ended.last(), Some(&Segment::End));
         assert_eq!(ended.iter().filter(|s| **s == Segment::End).count(), 1);
         // Steady noise may start once, but must stop counting as speech.
-        segmenter.push(&tone(900.0, 2 * MAX_SPEECH_FRAMES));
+        let noise = segmenter.push(&tone(900.0, 2 * MAX_SPEECH_FRAMES));
+        assert!(!noise.contains(&Segment::TooLong));
         assert!(!segmenter.speaking);
         assert!(segmenter.push(&tone(900.0, 200)).is_empty());
         segmenter.push(&tone(9_000.0, 10));
         assert!(segmenter.speaking, "speech is still heard over the noise");
+    }
+
+    #[test]
+    fn ignores_the_rest_of_a_dropped_sentence() {
+        let sound = |level: i16, frames: usize| vec![level; frames * FRAME];
+        let mut segmenter = Segmenter::new();
+        segmenter.push(&sound(6_000, 20));
+        assert!(segmenter.speaking);
+        segmenter.drop_sentence();
+        assert!(
+            segmenter.push(&sound(6_000, 20)).is_empty(),
+            "same sentence"
+        );
+        assert!(segmenter.push(&sound(0, END_FRAMES - 1)).is_empty());
+        assert!(segmenter.push(&sound(6_000, 5)).is_empty(), "short pause");
+        assert!(segmenter.push(&sound(0, END_FRAMES)).is_empty());
+        segmenter.push(&sound(6_000, 5));
+        assert!(segmenter.speaking, "a new sentence is heard");
     }
 }

@@ -407,6 +407,10 @@ impl AgentServerConfig {
                         .map(PathBuf::from)
                 })
                 .or_else(|| Some(std::env::current_exe().ok()?.with_file_name("sky-bridge-speech")))
+                // A bare name would be checked here but run from PATH.
+                .map(std::path::absolute)
+                .transpose()
+                .context("invalid speech helper path")?
         } else {
             None
         };
@@ -540,9 +544,12 @@ impl AgentServerConfig {
         }
         if self.voice_protocol == VoiceProtocol::LocalSpeech {
             let helper = self.speech_helper.as_deref().unwrap_or(Path::new(""));
-            if !helper.is_file() {
+            let runnable = helper.metadata().is_ok_and(|m| {
+                m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+            });
+            if !runnable {
                 bail!(
-                    "speech helper not found at '{}'; run scripts/build_speech_helper.sh or set SKY_BRIDGE_SPEECH_HELPER",
+                    "no runnable speech helper at '{}'; run scripts/build_speech_helper.sh or set SKY_BRIDGE_SPEECH_HELPER",
                     helper.display()
                 );
             }

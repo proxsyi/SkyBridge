@@ -21,8 +21,9 @@ Set the language as an environment variable; it is not read from a `.env` file. 
 
 **How it behaves**
 
-- An instruction ends after 0.8 seconds of silence, or after 30 seconds of speech.
+- An instruction ends after 0.8 seconds of silence. Speech longer than 60 seconds without a pause is ignored.
 - A new instruction replaces the current task, like a new typed prompt. If you pause for longer than 0.8 seconds in the middle of a sentence, the second half replaces the first.
+- Typing a prompt while you speak drops that sentence. The rest of it is ignored until you pause for 0.8 seconds. The same happens if the helper stops partway through a sentence.
 - The current task keeps running until your new instruction has been recognized. For an immediate stop, use the app's own controls.
 - Saying only "stop", "cancel", "never mind" or a close variant ends the current task. These phrases are English only.
 - Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.

@@ -296,7 +296,8 @@ impl OmniClientConfig {
 
 pub(crate) enum ActorCommand {
     EnsureConnected,
-    PushAudio16k(Vec<i16>),
+    /// Samples and when they arrived.
+    PushAudio16k(Vec<i16>, tokio::time::Instant),
     PushScreenJpeg { jpeg: Vec<u8>, force_interval: bool },
     CancelResponse,
     ResetTaskUtteranceContext,
@@ -377,9 +378,10 @@ impl OmniRealtimeClient {
 
     pub fn push_audio_pcm16k_mono(&self, samples: &[i16]) {
         if !samples.is_empty() {
-            let _ = self
-                .cmd_tx
-                .send(ActorCommand::PushAudio16k(samples.to_vec()));
+            let _ = self.cmd_tx.send(ActorCommand::PushAudio16k(
+                samples.to_vec(),
+                tokio::time::Instant::now(),
+            ));
         }
     }
 
@@ -1124,7 +1126,7 @@ async fn run_omni_actor(
                     state.pending_jpeg = Some(jpeg);
                     continue;
                 }
-                ActorCommand::PushAudio16k(samples) => {
+                ActorCommand::PushAudio16k(samples, _) => {
                     append_i16_le(&mut state.pcm16k_byte_buf, &samples);
                     match connect_and_flush_initial(&config, &mut state, &audio_chunks_sent).await {
                         Ok(ws) => ws_opt = Some(ws),
@@ -1217,7 +1219,7 @@ async fn handle_actor_command_connected(
             state.utterance_accumulated_transcript.clear();
             Ok(())
         }
-        ActorCommand::PushAudio16k(samples) => {
+        ActorCommand::PushAudio16k(samples, _) => {
             append_i16_le(&mut state.pcm16k_byte_buf, &samples);
             flush_pcm16k_chunks(ws, state, audio_chunks_sent).await?;
             flush_pending_jpeg_if_allowed(config, ws, state, audio_chunks_sent, false).await?;
