@@ -56,8 +56,8 @@ pub use h264_sei::{
     unix_ns_to_ntp_q32_32,
 };
 pub use og_compiler::{
-    OgCompiledLine, OgTurnStreamer, OgTurnSummary, build_screen_note_ink_commands, compile_og_line,
-    sanitize_ink_label_lines,
+    OgCompiledLine, OgTurnStreamer, OgTurnSummary, TurnCommandTimes,
+    build_screen_note_ink_commands, compile_og_line, sanitize_ink_label_lines,
 };
 pub use task_store::{TaskStateStore, truncate_utf8_bytes};
 
@@ -193,13 +193,13 @@ impl SessionHandle {
         &self,
         updates: Vec<CommandUpdate>,
     ) -> Result<Option<oneshot::Receiver<CommandBatchOutcome>>> {
-        let (_seq, rx) = self.inner.send_command_updates(updates, true).await?;
+        let (_seq, rx) = self.inner.send_command_updates(updates, true, None).await?;
         Ok(rx)
     }
 
     /// Send a `computer.commands` packet without registering a `computer.command.results` waiter; returns assigned `batch_seq`.
     pub async fn send_command_updates_nowait(&self, updates: Vec<CommandUpdate>) -> Result<u64> {
-        let (seq, _) = self.inner.send_command_updates(updates, false).await?;
+        let (seq, _) = self.inner.send_command_updates(updates, false, None).await?;
         Ok(seq)
     }
 

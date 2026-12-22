@@ -116,8 +116,183 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    /// JSON logs of every test in this program. Tests read only their own session.
+    static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+    struct LogWriter;
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOGS.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_logs() {
+        let _ = tracing_subscriber::fmt()
+            .json()
+            .with_writer(|| LogWriter)
+            .try_init();
+    }
+
+    /// Fields of the lifecycle events of one session, oldest first.
+    fn lifecycle_events(session_id: &str) -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(&LOGS.lock().unwrap())
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].take())
+            .filter(|event| event["session_id"] == session_id && event["stage"].is_string())
+            .collect()
+    }
+
+    /// Streams video until the task logs this stage, then returns all events of the session.
+    async fn wait_for_stage(
+        sim: &SkyBridgeSimClient,
+        task_id: u64,
+        stage: &str,
+    ) -> Vec<serde_json::Value> {
+        for i in 0..200 {
+            let events = lifecycle_events(sim.session_id());
+            if events
+                .iter()
+                .any(|event| event["stage"] == stage && event["task_id"] == task_id)
+            {
+                return events;
+            }
+            let rgb = vec![(80 + (i % 10)) as u8; 640 * 360 * 3];
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("task {task_id} never logged {stage}");
+    }
+
+    /// Every end logged for a task, as `stage reason`.
+    fn task_ends(events: &[serde_json::Value], task_id: u64) -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event["task_id"] == task_id)
+            .filter_map(|event| {
+                let stage = event["stage"].as_str()?;
+                let ends = [
+                    "cua_task_completed",
+                    "cua_task_failed",
+                    "cua_task_cancelled",
+                    "cua_task_replaced",
+                ];
+                ends.contains(&stage)
+                    .then(|| format!("{stage} {}", event["reason"].as_str().unwrap()))
+            })
+            .collect()
+    }
+
+    /// Only the two older events that already held the instruction may contain private text.
+    fn assert_no_private_text(events: &[serde_json::Value], private: &[&str]) {
+        for event in events {
+            if event["stage"] == "cua_turn_start" || event["stage"] == "cua_task_completed" {
+                continue;
+            }
+            let text = event.to_string().to_lowercase();
+            for word in private {
+                assert!(!text.contains(&word.to_lowercase()), "{word:?} in {text}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webrtc_e2e_replaced_and_closed_tasks_end_exactly_once() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        // The model never answers, so every task is still running when something ends it.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { std::future::pending::<String>().await }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+
+        sim.send_text_prompt("First secret").await.unwrap();
+        wait_for_stage(&sim, 1, "cua_turn_start").await;
+        sim.send_text_prompt("Second secret").await.unwrap();
+        wait_for_stage(&sim, 2, "cua_turn_start").await;
+        // A blank instruction stops the task without starting another.
+        sim.send_text_prompt("  ").await.unwrap();
+        wait_for_stage(&sim, 2, "cua_task_cancelled").await;
+        sim.send_text_prompt("Third secret").await.unwrap();
+        wait_for_stage(&sim, 3, "cua_turn_start").await;
+        sim.send_client_event(&sky_bridge_protocol::ClientWireEvent::SessionClose {
+            event_id: "close".into(),
+        })
+        .await
+        .unwrap();
+        wait_for_stage(&sim, 3, "cua_task_cancelled").await;
+        let events = wait_for_stage(&sim, 3, "cua_turn_done").await;
+
+        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
+        assert_eq!(
+            task_ends(&events, 2),
+            ["cua_task_cancelled empty_instruction"]
+        );
+        assert_eq!(task_ends(&events, 3), ["cua_task_cancelled session_closed"]);
+        let turns: Vec<_> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_done")
+            .collect();
+        assert_eq!(turns.len(), 3);
+        for turn in turns {
+            assert_eq!(turn["outcome"], "cancelled");
+            assert!(turn["frame_wait_ms"].is_number() && turn["turn_ms"].is_number());
+            for missing in ["ttft_ms", "first_command_ms", "first_result_ms", "total_ms"] {
+                assert!(
+                    turn.get(missing).is_none(),
+                    "{missing} did not happen: {turn}"
+                );
+            }
+        }
+        assert_no_private_text(&events, &["secret"]);
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_closed_loop_click_and_3phase_livetyping_zero_stale_context() {
+        capture_logs();
         let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let llm_addr = mock_llm.local_addr().unwrap();
         let turn_counter = Arc::new(AtomicUsize::new(0));
@@ -264,6 +439,53 @@ mod tests {
             CommandUpdate::Delta { field, .. } if field == "text"
         )));
 
+        // The whole task can be followed in the logs, from arrival to one end.
+        let events = wait_for_stage(&sim, 1, "cua_task_completed").await;
+        let at = |stage: &str| {
+            events
+                .iter()
+                .position(|event| event["stage"] == stage)
+                .unwrap_or_else(|| panic!("no {stage} event"))
+        };
+        let steps = [
+            "session_ready",
+            "instruction_received",
+            "cua_task_started",
+            "cua_turn_start",
+            "model_first_response",
+            "first_command_sent",
+            "cua_turn_done",
+            "cua_task_completed",
+        ];
+        assert!(steps.windows(2).all(|pair| at(pair[0]) < at(pair[1])));
+        assert!(steps[1..]
+            .iter()
+            .all(|stage| events[at(stage)]["task_id"] == 1));
+        assert_eq!(task_ends(&events, 1), ["cua_task_completed model_finished"]);
+        let turns: Vec<_> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_done")
+            .collect();
+        // The steps follow each other, so together they cannot take longer than the turn.
+        let parts: f64 = [
+            "frame_wait_ms",
+            "ttft_ms",
+            "first_command_ms",
+            "first_result_ms",
+        ]
+        .iter()
+        .map(|part| turns[0][*part].as_f64().unwrap())
+        .sum();
+        assert!(parts <= turns[0]["turn_ms"].as_f64().unwrap() + 0.1);
+        let last = turns.last().unwrap();
+        assert!(last["ttft_ms"].is_number());
+        assert!(last.get("first_command_ms").is_none() && last.get("first_result_ms").is_none());
+        let model_host = llm_addr.to_string();
+        assert_no_private_text(
+            &events,
+            &["click center", "hello", "move528", "unit_test", &model_host],
+        );
+
         let _ = sim.close().await;
         server_task.abort();
     }
@@ -282,6 +504,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_mid_typing_input_nack_emits_cancelled_and_recovers_post_fence() {
+        capture_logs();
         let mock_llm = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let llm_addr = mock_llm.local_addr().unwrap();
         let turn_counter = Arc::new(AtomicUsize::new(0));
@@ -431,6 +654,12 @@ mod tests {
         assert!(recovered_done, "expected replacement task after nack to finish cleanly");
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
         assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 200, y: 150 });
+        let events = wait_for_stage(&sim, 2, "cua_task_completed").await;
+        assert_eq!(
+            task_ends(&events, 1),
+            ["cua_task_cancelled computer.input.nack"]
+        );
+        assert_eq!(task_ends(&events, 2), ["cua_task_completed model_finished"]);
 
         let _ = sim.close().await;
         server_task.abort();
@@ -1361,6 +1590,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
+        capture_logs();
         use std::os::unix::fs::PermissionsExt;
         // Stands in for the recognizer: the first speech is an instruction, the second is "Stop."
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
@@ -1472,6 +1702,30 @@ while (read(STDIN, my $head, 9) == 9) {
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         assert_eq!(bodies.lock().unwrap().len(), requests, "stop ends the task");
         assert!(!bodies.lock().unwrap().iter().any(|b| b.contains("Stop.")));
+
+        let events = lifecycle_events(sim.session_id());
+        let speech: Vec<_> = events
+            .iter()
+            .filter(|event| event["utterance"] == 1)
+            .collect();
+        let stages: Vec<_> = speech
+            .iter()
+            .map(|event| event["stage"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "local_speech_started",
+                "local_speech_ended",
+                "local_speech_final",
+                "instruction_received"
+            ]
+        );
+        assert!(speech[1]["speech_ms"].as_u64().unwrap() > 0);
+        assert_eq!(speech[2]["text_chars"], "Click the center".len());
+        assert_eq!(speech[3]["task_id"], 1);
+        assert_eq!(task_ends(&events, 1), ["cua_task_cancelled spoken_stop"]);
+        assert_no_private_text(&events, &["click the center", "stop."]);
 
         video.abort();
         let _ = sim.close().await;
