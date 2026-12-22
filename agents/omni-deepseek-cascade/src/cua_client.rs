@@ -305,8 +305,8 @@ struct CompletedCuaTurn {
 /// Shown to the model after a reply with no command, before any command has run.
 pub(crate) const EMPTY_REPLY_NOTICE: &str = "your reply contained no command, so nothing happened. Reply with at least one command";
 
-/// Shown to the model when it reports success before running any command.
-pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has been run for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
+/// Shown to the model when it reports success before any command has run.
+pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has completed for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
 
 /// KV-cache-friendly conversation history for one active GUI task.
 ///

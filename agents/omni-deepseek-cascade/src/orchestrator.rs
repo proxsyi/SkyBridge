@@ -14,7 +14,7 @@ use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use anyhow::Result;
 use async_trait::async_trait;
 use sky_bridge_protocol::{
-    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, DecodedVideoFrame,
+    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, CommandResultItem, DecodedVideoFrame,
     MAX_SPOKEN_SUMMARY_BYTES, OgTurnStreamer, Point, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource,
 };
@@ -169,8 +169,8 @@ struct TrackedTask {
     pending_subgoals: VecDeque<QueuedSubGoal>,
     trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
-    /// A command was sent for the active sub-goal. Kept across pauses and interrupted turns.
-    commands_sent: bool,
+    /// The client ran a command for the active sub-goal. Kept across pauses and interrupted turns.
+    commands_ran: bool,
     lifecycle: TrackedTaskLifecycle,
     emitted_custom_annotations: bool,
     extracted_note_lines: Vec<String>,
@@ -549,7 +549,7 @@ impl SessionOrchestrator {
                 pending_subgoals: VecDeque::new(),
                 trailing_readout_note: None,
                 last_turn_ntp_ms: None,
-                commands_sent: false,
+                commands_ran: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 emitted_custom_annotations: false,
                 extracted_note_lines: Vec::new(),
@@ -810,7 +810,7 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
-                        task.commands_sent = false;
+                        task.commands_ran = false;
                         task.last_turn_ntp_ms = None;
                         subgoal_turn_count = 0;
                         asked_to_confirm_finish = false;
@@ -1049,16 +1049,16 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_sent) = {
+            let (mut turn_peer_errors, commands_ran) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let commands_sent = st.current_task.as_mut().is_some_and(|task| {
-                    task.commands_sent |= summary.emitted_commands > 0;
-                    task.commands_sent
+                let commands_ran = st.current_task.as_mut().is_some_and(|task| {
+                    task.commands_ran |= summary.results.iter().any(command_ran);
+                    task.commands_ran
                 });
-                (std::mem::take(&mut st.turn_peer_errors), commands_sent)
+                (std::mem::take(&mut st.turn_peer_errors), commands_ran)
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -1174,7 +1174,7 @@ impl SessionOrchestrator {
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
-                && !commands_sent
+                && !commands_ran
                 && !asked_to_confirm_finish
             {
                 asked_to_confirm_finish = true;
@@ -1347,17 +1347,15 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
-                if !commands_sent {
-                    let mut st = self.state.lock().await;
-                    if st.generation_epoch != epoch {
+                // Silence before any command has run is not success.
+                if !commands_ran {
+                    if consecutive_empty_turns >= 3 {
+                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
                         return Ok(());
                     }
-                    // Silence before any command is not success. A spoken request may still be
-                    // unfinished, so those wait below before failing.
-                    if !st.current_task.as_ref().is_some_and(|t| t.voice_triggered) {
-                        if consecutive_empty_turns >= 3 {
-                            drop(st);
-                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                    {
+                        let mut st = self.state.lock().await;
+                        if st.generation_epoch != epoch {
                             return Ok(());
                         }
                         if let Some(history) = st.cua_history.as_mut() {
@@ -1369,8 +1367,12 @@ impl SessionOrchestrator {
                                 EMPTY_REPLY_NOTICE.to_owned(),
                             );
                         }
-                        continue;
                     }
+                    // The rest of a spoken request may be what the model needs.
+                    if !self.park_if_voice_utterance_still_ongoing(epoch, &cancel).await {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 if consecutive_empty_turns >= 2 {
                     match self
@@ -1389,10 +1391,6 @@ impl SessionOrchestrator {
                             subgoal_turn_count = 0;
                             asked_to_confirm_finish = false;
                             continue;
-                        }
-                        SubGoalTransition::AllDone if !commands_sent => {
-                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
-                            return Ok(());
                         }
                         SubGoalTransition::AllDone => {
                             self.complete_task_if_current(epoch).await?;
@@ -1644,7 +1642,7 @@ impl SessionOrchestrator {
                         );
                         task.active_call_id = Some(coalesced.call_id.clone());
                         task.active_subgoal = coalesced.goal.clone();
-                        task.commands_sent = false;
+                        task.commands_ran = false;
                         task.last_turn_ntp_ms = None;
                         coalesced
                     };
@@ -2712,7 +2710,13 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
-const NOTHING_RAN_REASON: &str = "the model did not run any command for this goal";
+const NOTHING_RAN_REASON: &str = "no command ran for this goal";
+
+/// Skipped, interrupted and unreported commands do not count. Accepts the same success words as
+/// the protocol layer.
+fn command_ran(result: &CommandResultItem) -> bool {
+    matches!(result.status.as_str(), "" | "succeeded" | "completed" | "ok")
+}
 
 /// Shown to the model on the turn after a cut-off reply.
 const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";

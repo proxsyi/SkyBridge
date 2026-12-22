@@ -1239,9 +1239,32 @@ mod tests {
         }
     }
 
-    /// `finish` before any command gets one second look instead of completing the task.
+    /// `finish` before any command has run gets one second look. A skipped command does not count.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_finish_before_any_command_is_checked_again() {
+        use sky_bridge_protocol::sim_client::ActionExecutor;
+        use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
+        /// Skips key presses, as the client does for a command based on an old screen.
+        struct SkipPress(Arc<RecordingActionExecutor>);
+        #[async_trait::async_trait]
+        impl ActionExecutor for SkipPress {
+            async fn on_preview_or_delta(&self, update: &CommandUpdate) {
+                self.0.on_preview_or_delta(update).await;
+            }
+            async fn execute_ready(
+                &self,
+                id: &str,
+                ntp: Option<i64>,
+                command: &CommandPayload,
+            ) -> CommandResultItem {
+                let mut result = self.0.execute_ready(id, ntp, command).await;
+                if matches!(command, CommandPayload::Press { .. }) {
+                    result.status = "skipped".to_owned();
+                    result.code = Some("stale_context".to_owned());
+                }
+                result
+            }
+        }
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock.local_addr().unwrap();
         let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
@@ -1254,8 +1277,9 @@ mod tests {
                     let mut seen = seen.lock().await;
                     seen.push(String::from_utf8_lossy(&body).into_owned());
                     let content = match seen.len() {
-                        6.. => "",
-                        2 => "move300,200\nclick left\n",
+                        7.. => "",
+                        1 => "press f1\n",
+                        3 => "move300,200\nclick left\n",
                         _ => "finish\n",
                     };
                     let event = serde_json::json!({"choices": [{
@@ -1302,7 +1326,7 @@ mod tests {
                 base_url: format!("http://{addr}"),
                 ..SimConnectOptions::default()
             },
-            executor.clone(),
+            Arc::new(SkipPress(executor.clone())),
         )
         .await
         .unwrap();
@@ -1315,20 +1339,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
             let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
-            if bodies.lock().await.len() >= 3 {
+            if bodies.lock().await.len() >= 4 {
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         {
             let bodies = bodies.lock().await;
-            assert_eq!(bodies.len(), 3, "the finish after a click must be accepted");
-            assert!(bodies[1].contains("finish not accepted yet"));
+            assert_eq!(bodies.len(), 4, "the finish after a click must be accepted");
+            assert!(bodies[2].contains("finish not accepted yet"));
         }
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
 
         // An already finished goal is accepted on the second look, and then silence fails.
-        for (prompt, requests) in [("Already done", 5), ("Say nothing", 8), ("Next goal", 11)] {
+        for (prompt, requests) in [("Already done", 6), ("Say nothing", 9), ("Next goal", 12)] {
             sim.send_text_prompt(prompt).await.unwrap();
             for i in 0..100 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1342,13 +1366,13 @@ mod tests {
             assert_eq!(bodies.lock().await.len(), requests, "{prompt}");
         }
         let bodies = bodies.lock().await;
-        assert!(!bodies[5].contains("finish not accepted yet"), "notice leaked");
-        assert!(bodies[7].contains("contained no command"));
-        assert!(!bodies[8].contains("contained no command"), "notice leaked");
+        assert!(!bodies[6].contains("finish not accepted yet"), "notice leaked");
+        assert!(bodies[8].contains("contained no command"));
+        assert!(!bodies[9].contains("contained no command"), "notice leaked");
         let mut events = sim.server_events_rx.lock().await;
         let mut failed = false;
         while let Ok(event) = events.try_recv() {
-            failed |= format!("{event:?}").contains("did not run any command");
+            failed |= format!("{event:?}").contains("no command ran for this goal");
         }
         drop(events);
         assert!(failed, "silence must fail the task");
