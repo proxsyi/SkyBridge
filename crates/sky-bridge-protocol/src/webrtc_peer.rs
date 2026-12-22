@@ -64,6 +64,9 @@ pub(crate) struct SessionInner {
     pub(crate) dc_open: AtomicBool,
     pub(crate) dc_open_notify: Notify,
     pub(crate) dc_send_lock: Mutex<()>,
+    stop_writes: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    stall_write: bool,
     pub(crate) next_batch_seq: AtomicU64,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
@@ -136,8 +139,24 @@ impl SessionInner {
     /// Closes the connection and drops its callbacks. They hold this session, which holds the
     /// connection, so without this no session would ever leave memory.
     async fn close_connection(&self) {
+        // DataChannel::close needs the same internal mutex as send_text. Wake
+        // stalled writers first, even when the peer initiated the disconnect.
+        self.stop_writes.send_replace(true);
         self.dc_open_notify.notify_waiters();
-        let _ = self.pc.close().await;
+        // The peer marks itself closed before its first await. Cancelling that future
+        // would permanently skip the remaining transports, even if we retried close.
+        let peer = self.pc.clone();
+        let session_id = self.session_id.clone();
+        let teardown = tokio::spawn(async move {
+            if let Err(error) = peer.close().await {
+                warn!(%session_id, %error, "Peer teardown failed");
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(2), teardown).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(session_id = %self.session_id, %error, "Peer task failed"),
+            Err(_) => warn!(session_id = %self.session_id, "Peer teardown continuing in background"),
+        }
         self.pc
             .on_peer_connection_state_change(Box::new(|_| Box::pin(async {})));
         self.pc.on_track(Box::new(|_, _, _| Box::pin(async {})));
@@ -170,23 +189,31 @@ impl SessionInner {
 
     pub(crate) async fn send_wire_event(&self, event: &ServerWireEvent) -> Result<()> {
         self.wait_dc_open().await?;
-        let json = serde_json::to_string(event)?;
-        if json.len() > MAX_DATACHANNEL_EVENT_BYTES {
-            bail!(
-                "ServerWireEvent exceeds 64 KiB DataChannel cap ({} bytes)",
-                json.len()
-            );
+        self.send_wire_event_already_open(event).await
+    }
+
+    async fn until_stopped<T>(&self, operation: impl std::future::Future<Output = T>) -> Result<T> {
+        let mut stop = self.stop_writes.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => bail!("WebRTC session closed during send"),
+            value = operation => Ok(value),
         }
-        let _guard = self.dc_send_lock.lock().await;
-        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
-        self.dc
-            .send_text(json)
-            .await
-            .map_err(|e| anyhow!("RTCDataChannel::send_text failed: {e}"))?;
+    }
+
+    async fn write_text(&self, json: String) -> Result<()> {
+        let write = async {
+            #[cfg(test)]
+            if self.stall_write {
+                std::future::pending::<()>().await;
+            }
+            self.dc.send_text(json).await
+        };
+        self.until_stopped(write).await??;
         Ok(())
     }
 
-    pub(crate) async fn send_wire_event_already_open(&self, event: &ServerWireEvent) -> Result<()> {
+    async fn send_wire_event_already_open(&self, event: &ServerWireEvent) -> Result<()> {
         let json = serde_json::to_string(event)?;
         if json.len() > MAX_DATACHANNEL_EVENT_BYTES {
             bail!(
@@ -194,13 +221,14 @@ impl SessionInner {
                 json.len()
             );
         }
-        let _guard = self.dc_send_lock.lock().await;
+        let _guard = self.until_stopped(self.dc_send_lock.lock()).await?;
+        if self.closed.load(Ordering::Acquire) {
+            bail!("WebRTC session closed before event send");
+        }
         dump_datachannel_wire(&self.session_id, "server_to_client", &json);
-        self.dc
-            .send_text(json)
+        self.write_text(json)
             .await
-            .map_err(|e| anyhow!("RTCDataChannel::send_text failed: {e}"))?;
-        Ok(())
+            .context("RTCDataChannel::send_text failed")
     }
 
     fn track_begins(begins: &mut BTreeSet<String>, updates: &[CommandUpdate]) {
@@ -237,6 +265,19 @@ impl SessionInner {
             .collect();
         let has_terminal = !expected_ids.is_empty();
         let register = has_terminal && wait_for_results;
+        // Only cleanup already in line ahead of the final notice may drain on close.
+        let cleanup = !wait_for_results
+            && !self.closed.load(Ordering::Acquire)
+            && updates.iter().all(|update| {
+                matches!(
+                    update,
+                    CommandUpdate::Cancelled { .. }
+                        | CommandUpdate::Ready {
+                            command: CommandPayload::Release {} | CommandPayload::Stop {},
+                            ..
+                        }
+                )
+            });
         if !register {
             // An abort must see a queued Begin even while another send is in progress.
             let mut begins = self.in_flight_begins.lock().await;
@@ -245,7 +286,10 @@ impl SessionInner {
 
         // Hold `dc_send_lock` across `batch_seq` allocation AND `dc.send_text` so packets
         // ALWAYS hit SCTP stream 0 in strictly consecutive 1-indexed order (1, 2, 3, ...).
-        let _guard = self.dc_send_lock.lock().await;
+        let _guard = self.until_stopped(self.dc_send_lock.lock()).await?;
+        if self.closed.load(Ordering::Acquire) && !cleanup {
+            bail!("WebRTC session closed before command registration");
+        }
         // Decide admission before consuming a sequence number or changing cleanup state.
         // A queued cancellation or release must still be able to use the next number.
         let (begins, registration) = if register {
@@ -319,7 +363,7 @@ impl SessionInner {
         );
         dump_datachannel_wire(&self.session_id, "server_to_client", &json);
         let sent_at = Instant::now();
-        if let Err(e) = self.dc.send_text(json).await {
+        if let Err(e) = self.write_text(json).await {
             if has_terminal && wait_for_results {
                 self.pending_batches.lock().await.remove(&batch_seq);
             }
@@ -947,6 +991,9 @@ pub async fn accept_webrtc_session(
         dc_open: AtomicBool::new(false),
         dc_open_notify: Notify::new(),
         dc_send_lock: Mutex::new(()),
+        stop_writes: tokio::sync::watch::channel(false).0,
+        #[cfg(test)]
+        stall_write: false,
         next_batch_seq: AtomicU64::new(1), // 1-indexed
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
@@ -1069,6 +1116,9 @@ pub async fn accept_webrtc_session(
                     ?requested_state_revision,
                     "DataChannel dcid=0 opened; sent session.created"
                 );
+                if inner_o.closed.load(Ordering::Acquire) {
+                    return;
+                }
                 inner_o.dc_open.store(true, Ordering::Release);
                 inner_o.dc_open_notify.notify_waiters();
                 if inner_o.frames.latest_unfiltered().is_none() {
@@ -1354,9 +1404,8 @@ async fn handle_datachannel_message(
                 session_id = %inner.session_id,
                 "Skydive client sent graceful session.close"
             );
-            if close_session_inner(inner, SessionCloseReason::ClientClosed).await? {
-                let _ = handler.on_closed("client_closed".to_string()).await;
-            }
+            close_with_notice(inner, SessionCloseReason::ClientClosed, Some(handler.clone()))
+                .await?;
         }
         ClientWireEvent::ComputerInspectStarted { .. } => {
             debug!(
@@ -1498,6 +1547,7 @@ fn spawn_silent_audio(
         let samples_per_packet = OPUS_20MS_FRAMES_48K * 2; // 1920 interleaved stereo i16s
         let silence = vec![0i16; samples_per_packet];
 
+        let mut stop = inner.stop_writes.subscribe();
         while !inner.closed.load(Ordering::Acquire) {
             ticker.tick().await;
             if inner.closed.load(Ordering::Acquire) {
@@ -1509,8 +1559,14 @@ fn spawn_silent_audio(
                     duration: Duration::from_millis(20),
                     ..Default::default()
                 };
-                if audio_track.write_sample(&sample).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                    result = audio_track.write_sample(&sample) => {
+                        if result.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -1528,8 +1584,14 @@ async fn run_inbound_opus_worker(
     };
     let mut chunker = Stereo48kToMono16kChunker::new();
 
+    let mut stop = inner.stop_writes.subscribe();
     while !inner.closed.load(Ordering::Acquire) {
-        let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+        let packet = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => break,
+            packet = track.read_rtp() => packet,
+        };
+        let Ok((rtp_pkt, _)) = packet else {
             break;
         };
         if rtp_pkt.payload.is_empty() {
@@ -1565,8 +1627,14 @@ async fn run_inbound_h264_worker(
     let mut depacketizer = H264RtpDepacketizer::new();
     let mut logged_first_frame = false;
 
+    let mut stop = inner.stop_writes.subscribe();
     while !inner.closed.load(Ordering::Acquire) {
-        let Ok((rtp_pkt, _)) = track.read_rtp().await else {
+        let packet = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => break,
+            packet = track.read_rtp() => packet,
+        };
+        let Ok((rtp_pkt, _)) = packet else {
             break;
         };
         let access_units = depacketizer.push_rtp(
@@ -1621,6 +1689,14 @@ pub(crate) async fn close_session_inner(
     inner: &Arc<SessionInner>,
     reason: SessionCloseReason,
 ) -> Result<bool> {
+    close_with_notice(inner, reason, None).await
+}
+
+async fn close_with_notice(
+    inner: &Arc<SessionInner>,
+    reason: SessionCloseReason,
+    client_handler: Option<Arc<dyn SkyBridgeSessionHandler>>,
+) -> Result<bool> {
     {
         // Wake result receivers before the close packet can block on another send.
         let mut pending = inner.pending_batches.lock().await;
@@ -1629,15 +1705,33 @@ pub(crate) async fn close_session_inner(
         }
         pending.clear();
     }
-    if inner.dc_open.load(Ordering::Acquire) {
-        let _ = inner
-            .send_wire_event_already_open(&ServerWireEvent::SessionClosed {
-                reason,
-                frame_token_totals: None,
-            })
-            .await;
-    }
-    inner.close_connection().await;
+    // Once we claim shutdown, dropping the caller must not cancel teardown.
+    let inner = Arc::clone(inner);
+    tokio::spawn(async move {
+        if inner.dc_open.load(Ordering::Acquire) {
+            // Give the current write and the final packet one shared grace period.
+            // Never resume ordered SCTP traffic after cancelling a partial write.
+            let notice = async {
+                let _guard = inner.dc_send_lock.lock().await;
+                // Stop later FIFO waiters before releasing the lock, even on write failure.
+                inner.stop_writes.send_replace(true);
+                let event = ServerWireEvent::SessionClosed {
+                    reason,
+                    frame_token_totals: None,
+                };
+                if let Ok(json) = serde_json::to_string(&event) {
+                    dump_datachannel_wire(&inner.session_id, "server_to_client", &json);
+                    let _ = inner.dc.send_text(json).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(500), notice).await;
+        }
+        inner.close_connection().await;
+        if let Some(handler) = client_handler {
+            let _ = handler.on_closed("client_closed".to_owned()).await;
+        }
+    })
+    .await?;
     Ok(true)
 }
 
@@ -1754,6 +1848,8 @@ mod session_end_tests {
             dc_open: AtomicBool::new(true),
             dc_open_notify: Notify::new(),
             dc_send_lock: Mutex::new(()),
+            stop_writes: tokio::sync::watch::channel(false).0,
+            stall_write: false,
             next_batch_seq: AtomicU64::new(2),
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
@@ -1847,6 +1943,107 @@ mod session_end_tests {
         assert_eq!(inner.open_press.lock().unwrap().as_deref(), Some("held"));
         assert!(close.await.unwrap());
         assert!(inner.pending_batches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_abort_cleanup_precedes_close_notice() {
+        let inner = open_test_session().await;
+        inner.in_flight_begins.lock().await.insert("started".into());
+        *inner.open_press.lock().unwrap() = Some("held".into());
+        let guard = inner.dc_send_lock.lock().await;
+        let mut cleanup = Box::pin(inner.abort_in_flight());
+        assert!(futures_util::poll!(&mut cleanup).is_pending());
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut stop = Box::pin(handle.send_stop());
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        let mut close = Box::pin(close_session_inner(
+            &inner,
+            SessionCloseReason::ClientClosed,
+        ));
+        assert!(futures_util::poll!(&mut close).is_pending());
+        drop(guard);
+        // The synthetic channel is unconnected, but cleanup must reach the write.
+        assert!(cleanup.await.is_err());
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 3);
+        assert!(stop.await.is_err());
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 4);
+        assert!(close.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn slow_peer_close_continues_after_shutdown_deadline() {
+        let inner = open_test_session().await;
+        let resume = Arc::new(Notify::new());
+        let gate = resume.clone();
+        let (done, mut events) = mpsc::unbounded_channel();
+        inner.pc.on_peer_connection_state_change(Box::new(move |state| {
+            let gate = gate.clone();
+            let done = done.clone();
+            Box::pin(async move {
+                if state == RTCPeerConnectionState::Closed {
+                    let _ = done.send("entered");
+                    gate.notified().await;
+                    let _ = done.send("finished");
+                }
+            })
+        }));
+        tokio::time::timeout(Duration::from_secs(4), inner.close_connection())
+            .await
+            .expect("shutdown must return while peer teardown is blocked");
+        assert_eq!(events.try_recv().unwrap(), "entered");
+        resume.notify_one();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap(),
+            Some("finished")
+        );
+    }
+
+    #[tokio::test]
+    async fn client_close_releases_stalled_write_and_queued_command() {
+        let mut inner = open_test_session().await;
+        Arc::get_mut(&mut inner).unwrap().stall_write = true;
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            events,
+            SessionHandle {
+                inner: inner.clone(),
+            },
+        ));
+        let command = || {
+            vec![CommandUpdate::Ready {
+                command: CommandPayload::Inspect {},
+                command_id: "inspect".into(),
+                input_video_capture_ntp_ms: None,
+            }]
+        };
+        let mut active = Box::pin(inner.send_command_updates(command(), true, None));
+        assert!(futures_util::poll!(&mut active).is_pending());
+        assert!(inner.pending_batches.lock().await.contains_key(&2));
+        let mut queued = Box::pin(inner.send_command_updates(command(), false, None));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let close = handle_datachannel_message(
+            &inner,
+            &handler,
+            DataChannelMessage {
+                is_string: true,
+                data: Bytes::from_static(br#"{"type":"session.close"}"#),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (closed, active, queued) = tokio::join!(close, active, queued);
+            closed.unwrap();
+            assert!(active.is_err() && queued.is_err());
+            assert!(matches!(
+                seen.recv().await,
+                Some(Seen::Closed(reason)) if reason == "client_closed"
+            ));
+        })
+        .await
+        .expect("shutdown stranded a sender or the close callback");
+        assert!(inner.pending_batches.lock().await.is_empty());
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 3);
     }
 
     /// The session must end once and then leave memory.
