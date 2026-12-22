@@ -202,6 +202,14 @@ pub struct CliArgs {
         default_value_t = DEFAULT_TRACE_MAX_SESSIONS
     )]
     pub trace_max_sessions: usize,
+
+    /// Log this server's CPU, memory and WebRTC traffic every N seconds. Off by default.
+    #[arg(
+        long,
+        env = "SKY_BRIDGE_RESOURCE_LOG_SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub resource_log_seconds: Option<u64>,
 }
 
 impl fmt::Debug for CliArgs {

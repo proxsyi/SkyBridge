@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sky_bridge_protocol::RunningSplitProxy;
+use sky_bridge_server_kit::{unix_now_ms, ResourceSample, ResourceSampler};
 use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
@@ -100,6 +101,7 @@ pub struct BridgeControlState {
     pub skydive_app_override: Option<PathBuf>,
     pub probe_client: reqwest::Client,
     pub trace_dir: PathBuf,
+    pub resources: std::sync::Mutex<ResourceSampler>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +122,7 @@ pub struct PresetMutationRequest {
 pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
     Router::new()
         .route("/admin/v1/status", get(handle_status))
+        .route("/admin/v1/resources", get(handle_resources))
         .route("/admin/v1/switch", post(handle_switch))
         .route("/admin/v1/presets", post(handle_presets))
         .route("/admin/v1/open-client", post(handle_open_skydive))
@@ -259,6 +262,24 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             "trajectory_count": trajectory_count,
         })),
     )
+}
+
+#[derive(Serialize)]
+struct ResourcesResponse {
+    ok: bool,
+    unix_ms: u64,
+    #[serde(flatten)]
+    sample: Option<ResourceSample>,
+}
+
+/// CPU and memory of this process. CPU percent covers the time since the previous request.
+async fn handle_resources(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
+    let sample = state.resources.lock().unwrap().sample();
+    Json(ResourcesResponse {
+        ok: true,
+        unix_ms: unix_now_ms(),
+        sample,
+    })
 }
 
 async fn handle_switch(

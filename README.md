@@ -79,6 +79,8 @@ Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:876
 
 The agent uses one main vision model and takes typed instructions. To speak instead, turn on [on-device speech](docs/local-speech.md) with `--voice-model local`. **Breaking change:** cloud voice models and spoken replies were removed; [see what to change](docs/local-speech.md).
 
+To log the server's own CPU, memory and WebRTC traffic, see [resource usage](docs/resource-usage.md).
+
 To keep an agent's history in the Trajectory Inspector of an app installed in `/Applications` on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
 
 </details>
