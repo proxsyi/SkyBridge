@@ -1632,7 +1632,6 @@ mod tests {
                     let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
                     let items = if turn == 1 {
                         vec![
-                            // Delay completion slightly so our simulated PeerError arrives during Turn 1 execution
                             (0, "data: {\"choices\":[{\"delta\":{\"content\":\"hotkey spotlight\\nsleep 120\\n\"}}]}\n\n"),
                             (0, "data: [DONE]\n\n"),
                         ]
@@ -1684,7 +1683,38 @@ mod tests {
         };
 
         let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
-        let executor = Arc::new(RecordingActionExecutor::default());
+        use sky_bridge_protocol::sim_client::ActionExecutor;
+        use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
+
+        // The recorder does not sleep. Send the error before the hotkey result.
+        #[derive(Default)]
+        struct HotkeyFixture {
+            recorder: RecordingActionExecutor,
+            pending: tokio::sync::Mutex<Option<String>>,
+            sent: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl ActionExecutor for HotkeyFixture {
+            async fn on_preview_or_delta(&self, update: &CommandUpdate) {
+                self.recorder.on_preview_or_delta(update).await;
+            }
+
+            async fn execute_ready(
+                &self,
+                id: &str,
+                ntp: Option<i64>,
+                command: &CommandPayload,
+            ) -> CommandResultItem {
+                if matches!(command, CommandPayload::Hotkey { .. }) {
+                    *self.pending.lock().await = Some(id.to_owned());
+                    tokio::time::timeout(Duration::from_secs(2), self.sent.notified())
+                        .await
+                        .expect("hotkey error was not injected");
+                }
+                self.recorder.execute_ready(id, ntp, command).await
+            }
+        }
+        let executor = Arc::new(HotkeyFixture::default());
         let sim = SkyBridgeSimClient::connect(
             SimConnectOptions {
                 base_url: format!("http://{server_addr}"),
@@ -1702,17 +1732,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         sim.send_text_prompt("打开 Chrome").await.unwrap();
 
-        // Emit a real `ClientWireEvent::Error` (`PeerError`) during Turn 1's `sleep 120` window!
-        let mut injected_peer_error = false;
         let mut task_done = false;
         for i in 0..50 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            if !injected_peer_error && !executor.updates.lock().await.is_empty() {
-                injected_peer_error = true;
+            if let Some(id) = executor.pending.lock().await.take() {
                 sim.send_client_event(&sky_bridge_protocol::ClientWireEvent::Error {
                     event_id: "err_spot_1".into(),
                     code: "command_failed".into(),
-                    command_id: Some("cmd_1_1".into()),
+                    command_id: Some(id),
                     message: Some(
                         "Could not execute spotlight: Enable spotlight in System Settings".into(),
                     ),
@@ -1720,6 +1747,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+                executor.sent.notify_one();
             }
             let rgb_next = vec![(80 + (i % 8)) as u8; 640 * 360 * 3];
             let _ = sim.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
@@ -1741,8 +1769,8 @@ mod tests {
         assert!(task_done, "task must recover after PeerError and complete cleanly");
         let t2_req = turn2_body_captured.lock().await.clone();
         assert!(
-            t2_req.contains("Could not execute spotlight"),
-            "Turn 2 prompt must include Turn 1 Client PeerError diagnostic; got: {t2_req}"
+            t2_req.contains("Could not execute spotlight: Enable spotlight in System Settings"),
+            "Turn 2 prompt must include Turn 1 Client PeerError diagnostic"
         );
 
         let _ = sim.close().await;
