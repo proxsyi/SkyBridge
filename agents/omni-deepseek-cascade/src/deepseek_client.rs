@@ -4,7 +4,7 @@
 //! mandatory-reasoning fallback), DeepSeek Direct (`thinking: {type: disabled}`), and
 //! Local/OpenAI-compatible servers (Ollama, LM Studio, vLLM — keyless supported).
 
-use crate::config::{redact_secrets, AgentServerConfig, SecretApiKey};
+use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry};
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -119,6 +119,10 @@ impl DeepSeekCuaClient {
 
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_endpoint_secrets(text, self.api_key.expose(), &self.endpoint_url)
     }
 
     pub fn vendor(&self) -> OpenAiCompatVendor {
@@ -279,14 +283,14 @@ impl DeepSeekCuaClient {
                             break 'retry resp;
                         }
                         let err_body = resp.text().await.unwrap_or_default();
-                        let scrubbed = redact_secrets(&err_body, self.api_key.expose());
+                        let scrubbed = self.redact(&err_body);
 
                         // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
                         // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
                         if self.vendor == OpenAiCompatVendor::OpenRouter
                             && status.as_u16() == 400
                             && !openrouter_reasoning_fallback_used
-                            && scrubbed.to_ascii_lowercase().contains("reasoning")
+                            && err_body.to_ascii_lowercase().contains("reasoning")
                         {
                             openrouter_reasoning_fallback_used = true;
                             body["reasoning"] = json!({ "effort": "low", "exclude": true });
@@ -335,8 +339,8 @@ impl DeepSeekCuaClient {
                     }
                     Err(transport_err) => {
                         let scrubbed =
-                            redact_secrets(&transport_err.without_url().to_string(), self.api_key.expose());
-                        let err = anyhow::anyhow!("CUA HTTP request failed: {scrubbed}");
+                            self.redact(&transport_err.without_url().to_string());
+                        let err = anyhow::anyhow!("CUA HTTP request to {} failed: {scrubbed}", loggable_url(&self.endpoint_url));
                         if attempt + 1 >= MAX_PRE_STREAM_ATTEMPTS {
                             return Err(err);
                         }
@@ -390,7 +394,7 @@ impl DeepSeekCuaClient {
                 break;
             };
             let chunk = chunk_res.map_err(|err| {
-                let scrubbed = redact_secrets(&err.without_url().to_string(), self.api_key.expose());
+                let scrubbed = self.redact(&err.without_url().to_string());
                 anyhow::anyhow!("CUA SSE stream read error: {scrubbed}")
             })?;
             sse_buffer.extend_from_slice(&chunk);
@@ -436,7 +440,7 @@ impl DeepSeekCuaClient {
                 .map_err(|err| {
                     anyhow::anyhow!(
                         "CUA SSE stream read error: {}",
-                        redact_secrets(&err.to_string(), self.api_key.expose())
+                        self.redact(&err.to_string())
                     )
                 })?;
             }
@@ -460,7 +464,7 @@ impl DeepSeekCuaClient {
                     .map_err(|err| {
                         anyhow::anyhow!(
                             "CUA SSE stream read error: {}",
-                            redact_secrets(&err.to_string(), self.api_key.expose())
+                            self.redact(&err.to_string())
                         )
                     })?;
                 }
