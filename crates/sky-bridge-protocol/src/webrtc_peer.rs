@@ -134,6 +134,19 @@ pub fn parse_offer_video_ssrc(offer_sdp: &str) -> Option<u32> {
 }
 
 impl SessionInner {
+    /// Closes the connection and drops its callbacks. They hold this session, which holds the
+    /// connection, so without this no session would ever leave memory.
+    async fn close_connection(&self) {
+        self.dc_open_notify.notify_waiters();
+        let _ = self.pc.close().await;
+        self.pc
+            .on_peer_connection_state_change(Box::new(|_| Box::pin(async {})));
+        self.pc.on_track(Box::new(|_, _, _| Box::pin(async {})));
+        self.dc.on_open(Box::new(|| Box::pin(async {})));
+        self.dc.on_message(Box::new(|_| Box::pin(async {})));
+        self.dc.on_close(Box::new(|| Box::pin(async {})));
+    }
+
     pub(crate) async fn wait_dc_open(&self) -> Result<()> {
         if self.dc_open.load(Ordering::Acquire) {
             return Ok(());
@@ -998,11 +1011,7 @@ pub async fn accept_webrtc_session(
                         | RTCPeerConnectionState::Failed
                         | RTCPeerConnectionState::Disconnected
                 ) {
-                    if !inner_s.closed.swap(true, Ordering::AcqRel) {
-                        inner_s.dc_open_notify.notify_waiters();
-                        let _ = inner_s.pc.close().await;
-                        let _ = handler_s.on_closed(format!("{state:?}")).await;
-                    }
+                    end_session(&inner_s, &handler_s, format!("{state:?}"));
                 }
             })
         }));
@@ -1075,11 +1084,7 @@ pub async fn accept_webrtc_session(
             let inner_c = Arc::clone(&inner_close);
             let handler_c = Arc::clone(&handler_close);
             Box::pin(async move {
-                if !inner_c.closed.swap(true, Ordering::AcqRel) {
-                    inner_c.dc_open_notify.notify_waiters();
-                    let _ = inner_c.pc.close().await;
-                    let _ = handler_c.on_closed("datachannel_closed".to_owned()).await;
-                }
+                end_session(&inner_c, &handler_c, "datachannel_closed".to_owned());
             })
         }));
     }
@@ -1117,17 +1122,30 @@ struct SessionSetup {
 
 impl Drop for SessionSetup {
     fn drop(&mut self) {
-        if self.finished || self.inner.closed.swap(true, Ordering::AcqRel) {
-            return;
+        if !self.finished {
+            end_session(&self.inner, &self.handler, "setup_failed".to_owned());
         }
-        let inner = Arc::clone(&self.inner);
-        let handler = Arc::clone(&self.handler);
-        tokio::spawn(async move {
-            inner.dc_open_notify.notify_waiters();
-            let _ = inner.pc.close().await;
-            let _ = handler.on_closed("setup_failed".to_owned()).await;
-        });
     }
+}
+
+/// Ends a session once, whichever of its callbacks notices first.
+///
+/// This runs in its own task because closing the connection from inside one of its callbacks makes
+/// it wait for that same callback.
+fn end_session(
+    inner: &Arc<SessionInner>,
+    handler: &Arc<dyn SkyBridgeSessionHandler>,
+    reason: String,
+) {
+    if inner.closed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let inner = Arc::clone(inner);
+    let handler = Arc::clone(handler);
+    tokio::spawn(async move {
+        inner.close_connection().await;
+        let _ = handler.on_closed(reason).await;
+    });
 }
 
 async fn handle_datachannel_message(
@@ -1314,8 +1332,9 @@ async fn handle_datachannel_message(
                 session_id = %inner.session_id,
                 "Skydive client sent graceful session.close"
             );
-            let _ = close_session_inner(inner, SessionCloseReason::ClientClosed).await;
-            let _ = handler.on_closed("client_closed".to_string()).await;
+            if close_session_inner(inner, SessionCloseReason::ClientClosed).await? {
+                let _ = handler.on_closed("client_closed".to_string()).await;
+            }
         }
         ClientWireEvent::ComputerInspectStarted { .. } => {
             debug!(
@@ -1581,12 +1600,13 @@ async fn run_inbound_h264_worker(
     }
 }
 
+/// Returns whether this call ended the session. It may already have ended.
 pub(crate) async fn close_session_inner(
     inner: &Arc<SessionInner>,
     reason: SessionCloseReason,
-) -> Result<()> {
+) -> Result<bool> {
     if inner.closed.swap(true, Ordering::AcqRel) {
-        return Ok(());
+        return Ok(false);
     }
     if inner.dc_open.load(Ordering::Acquire) {
         let _ = inner
@@ -1596,9 +1616,8 @@ pub(crate) async fn close_session_inner(
             })
             .await;
     }
-    inner.dc_open_notify.notify_waiters();
-    let _ = inner.pc.close().await;
-    Ok(())
+    inner.close_connection().await;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1654,40 +1673,73 @@ mod channel_capture_tests {
 }
 
 #[cfg(test)]
-mod failed_negotiation_tests {
+mod session_end_tests {
     use super::*;
+    use crate::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
+    use std::sync::Weak;
     use tokio::sync::mpsc;
 
+    enum Seen {
+        Started(Weak<SessionInner>),
+        Closed(String),
+    }
+
     /// Reports the start and the end of each session.
-    struct Recorder(mpsc::UnboundedSender<&'static str>);
+    struct Backend(mpsc::UnboundedSender<Seen>);
+
+    /// Keeps the session handle, as real agents do.
+    struct Handler(mpsc::UnboundedSender<Seen>, #[allow(dead_code)] SessionHandle);
 
     #[async_trait::async_trait]
-    impl SkyBridgeSessionHandler for Recorder {
+    impl SkyBridgeSessionHandler for Handler {
         async fn on_event(&self, _event: ClientEvent) -> Result<()> {
             Ok(())
         }
 
-        async fn on_closed(&self, _reason: String) -> Result<()> {
-            let _ = self.0.send("closed");
+        async fn on_closed(&self, reason: String) -> Result<()> {
+            let _ = self.0.send(Seen::Closed(reason));
             Ok(())
         }
     }
 
     #[async_trait::async_trait]
-    impl SkyBridgeAgentBackend for Recorder {
+    impl SkyBridgeAgentBackend for Backend {
         async fn on_session_started(
             &self,
             _session_id: String,
             _offer: BootstrapSessionOffer,
-            _handle: SessionHandle,
+            handle: SessionHandle,
         ) -> Result<Arc<dyn SkyBridgeSessionHandler>> {
-            let _ = self.0.send("started");
-            Ok(Arc::new(Recorder(self.0.clone())))
+            let _ = self.0.send(Seen::Started(Arc::downgrade(&handle.inner)));
+            Ok(Arc::new(Handler(self.0.clone(), handle)))
         }
     }
 
-    #[tokio::test]
-    async fn session_is_closed_once_when_setup_fails_or_is_abandoned() {
+    async fn started(seen: &mut mpsc::UnboundedReceiver<Seen>) -> Weak<SessionInner> {
+        match seen.recv().await {
+            Some(Seen::Started(session)) => session,
+            _ => panic!("the session did not start"),
+        }
+    }
+
+    /// The session must end once and then leave memory.
+    async fn assert_ends(seen: &mut mpsc::UnboundedReceiver<Seen>, session: Weak<SessionInner>) {
+        let reason = match tokio::time::timeout(Duration::from_secs(30), seen.recv()).await {
+            Ok(Some(Seen::Closed(reason))) => reason,
+            _ => panic!("the session never ended"),
+        };
+        for _ in 0..100 {
+            if session.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(seen.try_recv().is_err(), "ended twice, first: {reason}");
+        assert_eq!(session.strong_count(), 0, "still in memory after: {reason}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_ends_once_when_setup_fails_or_is_abandoned() {
         let api = build_webrtc_api_for_offer_with_mode("", false, None).unwrap();
         let client = api.new_peer_connection(Default::default()).await.unwrap();
         client.create_data_channel("test", None).await.unwrap();
@@ -1696,28 +1748,74 @@ mod failed_negotiation_tests {
         for (offer, abandon) in [("not an offer".to_owned(), false), (valid, true)] {
             let (events, mut seen) = mpsc::unbounded_channel();
             let config = GatewayConfig::default();
-            let setup = accept_webrtc_session(
+            let mut setup = Box::pin(accept_webrtc_session(
                 offer,
                 BootstrapSessionOffer::default(),
                 &config,
-                Arc::new(Recorder(events)),
-            );
-            if abandon {
-                // The app goes away as soon as the session has started.
+                Arc::new(Backend(events)),
+            ));
+            let session = if abandon {
+                // The request is dropped at the first wait after the session has started.
                 tokio::select! {
                     biased;
-                    event = seen.recv() => assert_eq!(event, Some("started")),
-                    result = setup => panic!("setup finished first: {}", result.is_ok()),
+                    session = started(&mut seen) => session,
+                    result = &mut setup => panic!("setup finished first: {}", result.is_ok()),
                 }
             } else {
-                assert!(setup.await.is_err());
-                assert_eq!(seen.recv().await, Some("started"));
-            }
-            let closed = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
-            assert_eq!(closed, Ok(Some("closed")), "abandon={abandon}");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(seen.try_recv().is_err(), "closed twice");
+                assert!((&mut setup).await.is_err());
+                started(&mut seen).await
+            };
+            drop(setup);
+            assert_ends(&mut seen, session).await;
         }
         client.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_ends_once_when_the_client_leaves_or_vanishes() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let router = crate::axum_router(Arc::new(Backend(events)), GatewayConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        for ending in ["goodbye", "hang up", "vanish"] {
+            // The client runs apart from the server, so it can stop without saying goodbye.
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = runtime
+                .spawn(SkyBridgeSimClient::connect(
+                    SimConnectOptions {
+                        base_url: format!("http://{addr}"),
+                        ..SimConnectOptions::default()
+                    },
+                    Arc::new(RecordingActionExecutor::default()),
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            let session = started(&mut seen).await;
+            let goodbye = ClientWireEvent::SessionClose {
+                event_id: "bye".to_owned(),
+            };
+            match ending {
+                "goodbye" => client.send_client_event(&goodbye).await.unwrap(),
+                "hang up" => client.close().await.unwrap(),
+                _ => {}
+            }
+            if ending == "vanish" {
+                runtime.shutdown_background();
+                assert_ends(&mut seen, session).await;
+            } else {
+                assert_ends(&mut seen, session).await;
+                runtime.shutdown_background();
+            }
+        }
+        server.abort();
     }
 }
