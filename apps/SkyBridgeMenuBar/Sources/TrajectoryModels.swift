@@ -156,6 +156,11 @@ struct CuaTurnRecordItem: Identifiable, Hashable {
         !peerErrors.isEmpty || status.hasPrefix("error")
     }
 
+    /// The request failed and was tried again, so nothing ran.
+    var isRetried: Bool {
+        status.hasPrefix("retried")
+    }
+
     var isPreempted: Bool {
         executionOutcome.contains("interrupt") || executionOutcome.contains("preempt")
     }
@@ -1399,6 +1404,7 @@ final class TrajectoryStore: ObservableObject {
         var firstSubgoal: String?
         var hasError = false
         var hasInterrupted = false
+        var retriedCount = 0
 
         if let cuaTurnsFile,
            let cuaText = try? String(contentsOf: dirURL.appendingPathComponent(cuaTurnsFile), encoding: .utf8) {
@@ -1419,6 +1425,9 @@ final class TrajectoryStore: ObservableObject {
                 if let resp = obj["response"] as? [String: Any] {
                     if let st = resp["status"] as? String, st.hasPrefix("error") {
                         hasError = true
+                    }
+                    if let st = resp["status"] as? String, st.hasPrefix("retried") {
+                        retriedCount += 1
                     }
                     if let tel = resp["telemetry"] as? [String: Any],
                        let ttft = (tel["ttft_ms"] as? NSNumber)?.doubleValue {
@@ -1470,7 +1479,7 @@ final class TrajectoryStore: ObservableObject {
             status = .connectOnly
         } else if hasError {
             status = .error
-        } else if hasInterrupted && cuaTurnCount <= 1 {
+        } else if (hasInterrupted && cuaTurnCount <= 1) || (cuaTurnCount > 0 && retriedCount == cuaTurnCount) {
             status = .interrupted
         } else {
             status = .completed

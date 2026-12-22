@@ -201,6 +201,548 @@ mod tests {
         }
     }
 
+    /// The app dies in the middle of a task and connects again before the server has noticed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_reconnecting_never_resumes_the_interrupted_task() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        // The first goal clicks forever. The second clicks once and finishes.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let mut bodies = seen.lock().unwrap();
+                let second = bodies.iter().filter(|b| b.contains("Second goal")).count();
+                let reply = if body.contains("Second goal") && second > 0 {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"move500,500\\nclick left\\n\"}}]}\n\n"
+                };
+                bodies.push(body);
+                let items = vec![(20, reply), (0, "data: [DONE]\n\n")];
+                async move {
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 10_000,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let connect = |executor: &Arc<RecordingActionExecutor>, snapshot| {
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{addr}"),
+                    state_snapshot: snapshot,
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+        };
+        let camera = |sim: Arc<SkyBridgeSimClient>| async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        };
+
+        // The first app runs apart from the server, so it can stop without saying goodbye.
+        let first_app = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let first_actions = Arc::new(RecordingActionExecutor::default());
+        let first = first_app
+            .spawn(connect(&first_actions, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let first_id = first.session_id().to_owned();
+        let first = Arc::new(first);
+        first_app.spawn(camera(first.clone()));
+        first.send_text_prompt("First goal").await.unwrap();
+        for _ in 0..200 {
+            if !first_actions.clicks.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(!first_actions.clicks.lock().unwrap().is_empty());
+        drop(first);
+        first_app.shutdown_background();
+
+        let interrupted = sky_bridge_protocol::TaskRecord::new_active(
+            1,
+            "First goal",
+            "First goal",
+            sky_bridge_protocol::TaskSource::Typed,
+            None,
+        );
+        let snapshot = sky_bridge_protocol::TaskStateSnapshot {
+            revision: 1,
+            next_task_id: 2,
+            tasks: vec![interrupted],
+            ..Default::default()
+        };
+        let actions = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(connect(&actions, Some(snapshot)).await.unwrap());
+        let video = tokio::spawn(camera(sim.clone()));
+
+        // The old session ends by itself, and until then nothing of it reaches the new one.
+        let gone = std::time::Instant::now();
+        let mut old = lifecycle_events(&first_id);
+        while !old.iter().any(|event| event["stage"] == "session_closed") {
+            assert!(
+                gone.elapsed() < Duration::from_secs(30),
+                "the old session never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            old = lifecycle_events(&first_id);
+        }
+        assert_eq!(task_ends(&old, 1), ["cua_task_cancelled session_closed"]);
+        let requests = bodies.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(bodies.lock().unwrap().len(), requests, "the old task still runs");
+        assert!(actions.updates.lock().await.is_empty());
+        let mut closed_old_task = false;
+        while let Ok(event) = sim.server_events_rx.lock().await.try_recv() {
+            if let ServerWireEvent::MemoryUpdate {
+                update: Some(update),
+                ..
+            } = event
+            {
+                closed_old_task |= update
+                    .upsert_tasks
+                    .iter()
+                    .any(|task| task.id == 1 && task.state == TaskState::Done);
+            }
+        }
+        assert!(closed_old_task, "the app still shows the old task as running");
+
+        // A new instruction starts from the new screen and knows nothing of the old task.
+        sim.send_text_prompt("Second goal").await.unwrap();
+        for _ in 0..200 {
+            if !task_ends(&lifecycle_events(sim.session_id()), 2).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            task_ends(&lifecycle_events(sim.session_id()), 2),
+            ["cua_task_completed model_finished"]
+        );
+        assert_eq!(actions.clicks.lock().unwrap().len(), 1);
+        assert!(bodies.lock().unwrap()[requests..]
+            .iter()
+            .all(|body| !body.contains("First goal")));
+        video.abort();
+        server_task.abort();
+    }
+
+    /// The model server fails twice before the first reply, while the app sends video only when
+    /// asked. Every retry must show the model a screen captured after the failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_failed_requests_are_retried_with_a_newer_screen() {
+        capture_logs();
+        let trace_root = std::env::temp_dir().join(format!("retry-{}", uuid::Uuid::new_v4()));
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = bodies.clone();
+        // Seven clicks and a finish use up the limit of eight turns, so retries must not count.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(serde_json::from_slice(&body).unwrap());
+                let (status, content) = match bodies.len() {
+                    1 => (429, ""),
+                    2 => (503, ""),
+                    3..=9 => (200, "move500,500\nclick left\n"),
+                    _ => (200, "finish\n"),
+                };
+                let event = serde_json::json!({"choices": [{"delta": {"content": content}}]});
+                async move {
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: 5_000,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 8,
+            json_logs: false,
+            trace_dir: Some(trace_root.clone()),
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+        let rgb = vec![40u8; 640 * 360 * 3];
+        let first_frame = sim
+            .send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sim.send_text_prompt("Click the button").await.unwrap();
+
+        // Capture time of each later frame, with the number of requests made before it.
+        let mut frames = Vec::<(usize, i64)>::new();
+        let (mut last_requests, mut old_asks) = (0, 0);
+        for i in 0..1_000 {
+            let requests = bodies.lock().unwrap().len();
+            let asks = executor
+                .updates
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, update)| {
+                    matches!(
+                        update,
+                        CommandUpdate::Ready {
+                            command: sky_bridge_protocol::CommandPayload::Inspect {},
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if requests != last_requests {
+                (last_requests, old_asks) = (requests, asks);
+            }
+            if requests >= 3 || asks > old_asks {
+                let rgb = vec![(40 + 50 * requests.min(3) + i % 8) as u8; 640 * 360 * 3];
+                let ntp = sim
+                    .send_video_frame_rgb24(640, 360, &rgb, None)
+                    .await
+                    .unwrap();
+                frames.push((requests, ntp));
+            }
+            if !task_ends(&lifecycle_events(sim.session_id()), 1).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let events = lifecycle_events(sim.session_id());
+        assert_eq!(task_ends(&events, 1), ["cua_task_completed model_finished"]);
+        assert_eq!(executor.clicks.lock().unwrap().len(), 7);
+        let shown: Vec<_> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_start")
+            .map(|event| event["capture_ntp_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(shown.len(), 10);
+        assert_eq!(shown[0], first_frame);
+        for failures in [1, 2] {
+            assert!(
+                frames.contains(&(failures, shown[failures])),
+                "request {} shows a screen from before the failure",
+                failures + 1
+            );
+        }
+
+        // The requests differ only in the screen, so a failure leaves nothing in the history.
+        let mut bodies = bodies.lock().unwrap().clone();
+        let screens: Vec<_> = bodies[..3]
+            .iter_mut()
+            .map(|body| {
+                let current = body["messages"].as_array_mut().unwrap().last_mut().unwrap();
+                current["content"][1]["image_url"]["url"].take()
+            })
+            .collect();
+        assert!(screens[0].is_string() && screens[0] != screens[1] && screens[1] != screens[2]);
+        assert!(bodies[0] == bodies[1] && bodies[1] == bodies[2]);
+
+        let turns: Vec<_> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_done")
+            .collect();
+        let outcomes: Vec<_> = turns.iter().map(|turn| &turn["outcome"]).collect();
+        assert_eq!(outcomes[..2], ["retried", "retried"]);
+        assert!(
+            outcomes.len() == 10 && outcomes[2..].iter().all(|outcome| *outcome == "completed")
+        );
+        for turn in &turns[..2] {
+            assert!(turn["frame_wait_ms"].is_number() && turn["turn_ms"].is_number());
+            for missing in ["ttft_ms", "first_command_ms", "first_result_ms", "total_ms"] {
+                assert!(
+                    turn.get(missing).is_none(),
+                    "{missing} did not happen: {turn}"
+                );
+            }
+        }
+
+        let _ = sim.close().await;
+        for _ in 0..200 {
+            let events = lifecycle_events(sim.session_id());
+            if events
+                .iter()
+                .any(|event| event["stage"] == "session_closed")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let session = std::fs::read_dir(&trace_root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let trace = std::fs::read_to_string(session.path().join("cua_turns.jsonl")).unwrap();
+        let statuses: Vec<_> = trace
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|turn| turn["response"]["status"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(statuses.len(), 10);
+        assert!(statuses[0].starts_with("retried: CUA HTTP 429"));
+        assert!(statuses[1].starts_with("retried: CUA HTTP 503"));
+        let _ = std::fs::remove_dir_all(&trace_root);
+        server_task.abort();
+    }
+
+    /// The user moves the mouse during a retry wait, and the app sends no new frame at first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_a_missing_frame_during_a_retry_does_not_fail_the_task() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                let event = serde_json::json!({"choices": [{"delta": {"content": "finish\n"}}]});
+                async move {
+                    Response::builder()
+                        .status(if first { 503 } else { 200 })
+                        .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 8,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+        let rgb = vec![40u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sim.send_text_prompt("Check the page").await.unwrap();
+        while requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sim.send_input_nack().await.unwrap();
+
+        let outcomes = || -> Vec<String> {
+            lifecycle_events(sim.session_id())
+                .iter()
+                .filter(|event| event["stage"] == "cua_turn_done")
+                .map(|event| event["outcome"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for i in 0..400 {
+            if !task_ends(&lifecycle_events(sim.session_id()), 1).is_empty() {
+                break;
+            }
+            // The app sends video again only after one attempt went without a frame.
+            if outcomes().len() >= 2 {
+                let rgb = vec![(80 + i % 10) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let outcomes = outcomes();
+        assert_eq!(outcomes[..2], ["retried", "retried"]);
+        assert_eq!(requests.load(Ordering::SeqCst), outcomes.len() - 1);
+        assert_eq!(
+            task_ends(&lifecycle_events(sim.session_id()), 1),
+            ["cua_task_completed model_finished"]
+        );
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
+    /// The model server drops every connection. A new instruction and then a stop arrive while
+    /// the loop waits to try again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_ending_a_task_during_a_retry_wait_sends_no_further_request() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = mock.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Anthropic,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/messages"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+        let count = |stage: &str, task_id: u64| {
+            lifecycle_events(sim.session_id())
+                .iter()
+                .filter(|event| event["stage"] == stage && event["task_id"] == task_id)
+                .count()
+        };
+
+        // The wait after the third failure is 1.6 s, long enough to act within it.
+        for (task_id, prompt) in [(1, "First goal"), (2, "Second goal")] {
+            sim.send_text_prompt(prompt).await.unwrap();
+            for i in 0..400 {
+                if count("cua_turn_done", task_id) == 3 {
+                    break;
+                }
+                let rgb = vec![(80 + (i % 10)) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert_eq!(count("cua_turn_done", task_id), 3);
+        }
+        let stopped = std::time::Instant::now();
+        sim.send_text_prompt("  ").await.unwrap();
+        wait_for_stage(&sim, 2, "cua_task_cancelled").await;
+        assert!(stopped.elapsed() < Duration::from_millis(1_500));
+
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            (count("cua_turn_start", 1), count("cua_turn_start", 2)),
+            (3, 3)
+        );
+        let events = lifecycle_events(sim.session_id());
+        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
+        assert_eq!(
+            task_ends(&events, 2),
+            ["cua_task_cancelled empty_instruction"]
+        );
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_replaced_and_closed_tasks_end_exactly_once() {
         capture_logs();

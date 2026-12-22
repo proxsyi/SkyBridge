@@ -705,9 +705,9 @@ private struct TimelineEntryRow: View {
                     .background(.quaternary.opacity(0.6), in: Capsule())
 
             case .cua(let turn):
-                Image(systemName: turn.hasIssue ? "exclamationmark.triangle.fill" : (turn.isPreempted ? "bolt.horizontal.circle.fill" : "cursorarrow.click.2"))
+                Image(systemName: turn.hasIssue ? "exclamationmark.triangle.fill" : (turn.isPreempted ? "bolt.horizontal.circle.fill" : (turn.isRetried ? "arrow.clockwise.circle.fill" : "cursorarrow.click.2")))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted ? .orange : .accentColor))
+                    .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted || turn.isRetried ? .orange : .accentColor))
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -744,9 +744,9 @@ private struct TimelineEntryRow: View {
                         .background(.quaternary.opacity(0.6), in: Capsule())
                 }
 
-                Text(turn.isPreempted ? l10n.text("Preempted", "已抢占") : (turn.hasIssue ? l10n.text("Error", "异常") : l10n.text("Executed", "已执行")))
+                Text(turn.isPreempted ? l10n.text("Preempted", "已抢占") : (turn.hasIssue ? l10n.text("Error", "异常") : (turn.isRetried ? l10n.text("Retried", "已重试") : l10n.text("Executed", "已执行"))))
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted ? .orange : .green))
+                    .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted || turn.isRetried ? .orange : .green))
             }
         }
         .padding(.vertical, 3)
@@ -847,9 +847,9 @@ private struct TrajectoryInspectorColumn: View {
 
             InspectorSectionCard(title: l10n.text("Client Execution Receipt", "客户端执行回执"), symbol: "checkmark.shield") {
                 HStack(spacing: 6) {
-                    Image(systemName: turn.hasIssue ? "exclamationmark.triangle.fill" : (turn.isPreempted ? "bolt.horizontal.circle.fill" : "checkmark.circle.fill"))
-                        .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted ? .orange : .green))
-                    Text(turn.executionOutcome.isEmpty ? turn.status : turn.executionOutcome)
+                    Image(systemName: turn.hasIssue ? "exclamationmark.triangle.fill" : (turn.isPreempted ? "bolt.horizontal.circle.fill" : (turn.isRetried ? "arrow.clockwise.circle.fill" : "checkmark.circle.fill")))
+                        .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted || turn.isRetried ? .orange : .green))
+                    Text(turn.executionOutcome.isEmpty || turn.isRetried ? turn.status : turn.executionOutcome)
                         .font(.caption.weight(.medium).monospaced())
                         .textSelection(.enabled)
                 }

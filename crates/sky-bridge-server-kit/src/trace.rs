@@ -747,6 +747,7 @@ fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
     let mut first_subgoal: Option<String> = None;
     let mut has_error = false;
     let mut has_interrupted = false;
+    let mut retried_count = 0usize;
 
     if let Some(ref cua_file) = files.cua_turns_jsonl {
         if let Ok(file) = File::open(session_dir.join(cua_file)) {
@@ -783,6 +784,9 @@ fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
                     .pointer("/client_execution/outcome")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if resp_status.starts_with("retried") {
+                    retried_count += 1;
+                }
                 let has_peer_err = v
                     .pointer("/client_execution/peer_errors")
                     .and_then(Value::as_array)
@@ -831,7 +835,10 @@ fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
         "connect_only".to_owned()
     } else if has_error {
         "error".to_owned()
-    } else if has_interrupted && cua_turn_count <= 1 {
+    } else if (has_interrupted && cua_turn_count <= 1)
+        // Stopped while waiting to try again, before any request succeeded.
+        || (cua_turn_count > 0 && retried_count == cua_turn_count)
+    {
         "interrupted".to_owned()
     } else {
         "completed".to_owned()
@@ -1526,6 +1533,33 @@ fn format_utc_compact(unix_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_with_only_retried_requests_is_not_completed() {
+        let root = std::env::temp_dir().join(format!("retried_{}", uuid::Uuid::new_v4().simple()));
+        for (name, statuses) in [
+            ("20261222_120000_000_a", &["retried: HTTP 503", "retried: HTTP 503"][..]),
+            ("20261222_110000_000_b", &["retried: HTTP 503", "completed"][..]),
+        ] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("session_meta.json"),
+                json!({"schema_version": 2, "session_id": name}).to_string(),
+            )
+            .unwrap();
+            let turns: Vec<_> = statuses
+                .iter()
+                .map(|status| json!({"response": {"status": status}}).to_string())
+                .collect();
+            fs::write(dir.join("cua_turns.jsonl"), turns.join("\n")).unwrap();
+        }
+        let mut list = list_trajectories(&root);
+        list.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        let statuses: Vec<_> = list.iter().map(|s| s.status.as_str()).collect();
+        assert_eq!(statuses, ["completed", "interrupted"]);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn reads_both_v2_standard_and_v1_legacy_archives_and_serves_ranges() {

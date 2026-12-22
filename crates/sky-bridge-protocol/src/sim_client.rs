@@ -37,7 +37,7 @@ use crate::events::{
     BootstrapAnswerEnvelope, BootstrapOfferEnvelope, BootstrapSessionWire,
     BootstrapTransportOfferWire, ClientWireEvent, CommandPayload, CommandResultItem,
     CommandUpdate, CoordinateAxis, MAX_DATACHANNEL_EVENT_BYTES, Point, ServerWireEvent,
-    TimingExtensions, CommandExtensions,
+    TimingExtensions, CommandExtensions, TaskStateSnapshot,
 };
 use crate::h264_sei::{H264FrameEncoder, current_ntp_q32_32, unix_ns_to_ntp_q32_32};
 use crate::webrtc_peer::{build_loopback_webrtc_api, build_webrtc_api};
@@ -263,6 +263,8 @@ pub struct SimConnectOptions {
     pub reasoning_effort: String,
     pub instant_connect: bool,
     pub context: String,
+    /// Tasks the app already knows about, as sent when it reconnects.
+    pub state_snapshot: Option<TaskStateSnapshot>,
     /// Optional local Root CA PEM file (`~/.local/share/sky-bridge-certs/sky-bridge-ca.pem`)
     /// trusted when connecting over HTTPS (`https://chatgpt.com`).
     pub ca_cert_pem_path: Option<PathBuf>,
@@ -281,6 +283,7 @@ impl Default for SimConnectOptions {
             reasoning_effort: "medium".to_string(),
             instant_connect: true,
             context: "<environment_context>\nOperating System: macOS 15.4 (arm64)\n</environment_context>".to_string(),
+            state_snapshot: None,
             ca_cert_pem_path: None,
             resolve_override: None,
             socks5_proxy: None,
@@ -406,6 +409,7 @@ impl SkyBridgeSimClient {
             session: BootstrapSessionWire {
                 input: opts.initial_input,
                 context: opts.context,
+                state_snapshot: opts.state_snapshot,
                 reasoning_effort: opts.reasoning_effort,
                 command_extensions: Some(CommandExtensions {
                     timing: Some(TimingExtensions {
