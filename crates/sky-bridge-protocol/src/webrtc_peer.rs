@@ -43,7 +43,7 @@ use crate::events::{
     BootstrapAnswerSessionWire, BootstrapSessionOffer, ClientEvent, ClientWireEvent,
     CommandBatchOutcome, CommandPayload, CommandResultItem, CommandUpdate, FrameTelemetryMetrics,
     FrameTokenTotals, MAX_DATACHANNEL_EVENT_BYTES, ServerErrorBody, ServerWireEvent,
-    SessionCloseReason, TaskRecord,
+    SessionCloseReason, TaskRecord, known_event_names,
 };
 use crate::h264_sei::{DecodedVideoFrame, FrameBuffer, H264AccessUnitDecoder, H264RtpDepacketizer};
 use crate::task_store::TaskStateStore;
@@ -1291,44 +1291,7 @@ async fn handle_datachannel_message(
 
 fn channel_metadata(ts_us: u64, direction: &'static str, raw_json: &str) -> serde_json::Value {
     // Only canonical event names may leave the process; unknown names are untrusted too.
-    const CLIENT: &[&str] = &[
-        "input.text.append",
-        "computer.command.results",
-        "computer.input.nack",
-        "computer.inspect.started",
-        "audio_clear",
-        "tool.result.submit",
-        "telemetry.report",
-        "memory.updated",
-        "memory.history.page",
-        "memory.attachment.chunk",
-        "memory.attachment.unavailable",
-        "client.error",
-        "session.close",
-    ];
-    const SERVER: &[&str] = &[
-        "session.created",
-        "input.accepted",
-        "computer.commands",
-        "computer.label.updated",
-        "computer.safety.started",
-        "computer.safety.finished",
-        "computer.inspect.started",
-        "tool.call",
-        "memory.update",
-        "memory.history.request",
-        "memory.attachment.request",
-        "memory.attachment.chunk",
-        "memory.attachment.unavailable",
-        "telemetry.frame",
-        "session.closed",
-        "client.error",
-    ];
-    let names = match direction {
-        "client_to_server" => CLIENT,
-        "server_to_client" => SERVER,
-        _ => &[],
-    };
+    let names = known_event_names(direction).unwrap_or_default();
     let parsed = serde_json::from_str::<serde_json::Value>(raw_json).ok();
     let kind = parsed
         .as_ref()
@@ -1336,11 +1299,22 @@ fn channel_metadata(ts_us: u64, direction: &'static str, raw_json: &str) -> serd
         .and_then(|name| name.as_str())
         .and_then(|name| names.iter().copied().find(|&known| known == name))
         .unwrap_or("unknown");
+    let mut event = serde_json::json!({"type": kind});
+    if matches!(kind, "computer.commands" | "computer.command.results") {
+        // A plain counter. Anything but an unsigned integer is left out.
+        let batch_seq = parsed
+            .as_ref()
+            .and_then(|value| value.get("batch_seq"))
+            .and_then(|seq| seq.as_u64());
+        if let Some(batch_seq) = batch_seq {
+            event["batch_seq"] = batch_seq.into();
+        }
+    }
     serde_json::json!({
         "ts_unix_us": ts_us,
         "direction": direction,
         "bytes": raw_json.len(),
-        "event": {"type": kind},
+        "event": event,
     })
 }
 
@@ -1581,6 +1555,29 @@ mod channel_capture_tests {
                 "event": {"type": "input.text.append"}
             })
         );
+
+        // Command rows also keep the batch counter, but only as an unsigned integer.
+        for (direction, kind) in [
+            ("server_to_client", "computer.commands"),
+            ("client_to_server", "computer.command.results"),
+        ] {
+            let event = |batch_seq: &str| {
+                let raw = format!(
+                    r#"{{"type":"{kind}","batch_seq":{batch_seq},"event_id":"secret","results":["private"]}}"#
+                );
+                channel_metadata(1, direction, &raw)["event"].clone()
+            };
+            assert_eq!(event("7"), serde_json::json!({"type": kind, "batch_seq": 7}));
+            for other in ["-1", "1.5", "null", r#""private""#, r#"["private"]"#] {
+                assert_eq!(event(other), serde_json::json!({"type": kind}));
+            }
+        }
+        let row = channel_metadata(
+            1,
+            "client_to_server",
+            r#"{"type":"input.text.append","batch_seq":7}"#,
+        );
+        assert_eq!(row["event"], serde_json::json!({"type": "input.text.append"}));
     }
 
     #[test]
