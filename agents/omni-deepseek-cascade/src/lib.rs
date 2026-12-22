@@ -3,6 +3,7 @@ pub mod config;
 pub mod cua_client;
 pub mod deepseek_client;
 pub mod local_speech;
+pub mod model_check;
 pub mod model_trace;
 pub mod orchestrator;
 pub mod providers;

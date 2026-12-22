@@ -1,13 +1,25 @@
 use anyhow::Result;
 use clap::Parser;
 use sky_bridge_agent_server::config::{loggable_url, AgentServerConfig, CliArgs};
-use sky_bridge_agent_server::run_server;
+use sky_bridge_agent_server::{model_check, run_server};
+use std::process::ExitCode;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = CliArgs::parse();
+    if cli.check_model {
+        let config = AgentServerConfig::from_cli(cli)?;
+        println!("{}", model_check::notice(&config));
+        let (report, passed) = model_check::check_model(&config).await?;
+        println!("{report}");
+        return Ok(if passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     init_tracing(cli.json_logs);
 
     let resource_log_seconds = cli.resource_log_seconds;
@@ -28,7 +40,8 @@ async fn main() -> Result<()> {
         "starting SkyBridge multi-provider agent server"
     );
 
-    run_server(config, resource_log_seconds).await
+    run_server(config, resource_log_seconds).await?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn init_tracing(json_logs: bool) {

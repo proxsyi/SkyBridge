@@ -885,6 +885,7 @@ fn load_live_config() -> Result<AgentServerConfig> {
         .map(PathBuf::from)
         .filter(|p| p.is_file());
     let cli = CliArgs {
+        check_model: false,
         host: "127.0.0.1".to_string(),
         port: 0,
         tls_cert: None,

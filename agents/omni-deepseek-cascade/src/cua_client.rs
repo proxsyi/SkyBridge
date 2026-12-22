@@ -282,6 +282,9 @@ pub struct CuaTurnTelemetry {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub cached_tokens: u32,
+    /// Tells a reported zero from a count the server left out.
+    #[serde(default)]
+    pub cached_tokens_reported: bool,
     pub image_tokens: u32,
     pub reasoning_tokens: u32,
     pub chunk_count: usize,
@@ -326,6 +329,11 @@ pub(crate) async fn read_error_body(
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct RetryableRequestError(pub String);
+
+/// The server answered with an error that another try would not fix. Holds the redacted error.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RefusedRequestError(pub String);
 
 #[derive(Clone, Debug)]
 struct CompletedCuaTurn {
