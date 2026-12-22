@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shortened the computer-use prompt and clarified that Skydive annotations do not change documents inside apps.
+
 - The reference agent no longer records sessions by default. Set `--trace-dir` or `SKY_BRIDGE_TRACE_DIR` to opt in. If storage falls behind, the recorder keeps up to four pending turns, skips new turns without delaying commands, and reports the drop count at shutdown. Stalled video encoders are terminated, and session close waits at most ten seconds for the recorder before warning that output may be incomplete.
 
 - Cold screen requests no longer reference an unseen frame. Failed tasks send a short error before completion and retain it as the task reason.
