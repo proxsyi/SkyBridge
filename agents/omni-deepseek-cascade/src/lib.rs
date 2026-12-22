@@ -1244,7 +1244,7 @@ mod tests {
     async fn webrtc_e2e_finish_before_any_command_is_checked_again() {
         use sky_bridge_protocol::sim_client::ActionExecutor;
         use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
-        /// Skips key presses, as the client does for a command based on an old screen.
+        /// Skips keys but runs `release`, as the client does when a batch is based on an old screen.
         struct SkipPress(Arc<RecordingActionExecutor>);
         #[async_trait::async_trait]
         impl ActionExecutor for SkipPress {
@@ -1258,7 +1258,7 @@ mod tests {
                 command: &CommandPayload,
             ) -> CommandResultItem {
                 let mut result = self.0.execute_ready(id, ntp, command).await;
-                if matches!(command, CommandPayload::Press { .. }) {
+                if matches!(command, CommandPayload::Press { .. } | CommandPayload::Hold { .. }) {
                     result.status = "skipped".to_owned();
                     result.code = Some("stale_context".to_owned());
                 }
@@ -1278,7 +1278,7 @@ mod tests {
                     seen.push(String::from_utf8_lossy(&body).into_owned());
                     let content = match seen.len() {
                         7.. => "",
-                        1 => "press f1\n",
+                        1 => "hold command\npress f1\nrelease\n",
                         3 => "move300,200\nclick left\n",
                         _ => "finish\n",
                     };

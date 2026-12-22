@@ -1,7 +1,8 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, UNACTED_FINISH_NOTICE,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, REPLY_CUT_OFF_NOTICE,
+    UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
@@ -14,7 +15,7 @@ use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use anyhow::Result;
 use async_trait::async_trait;
 use sky_bridge_protocol::{
-    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, CommandResultItem, DecodedVideoFrame,
+    truncate_utf8_bytes, BootstrapSessionOffer, ClientEvent, DecodedVideoFrame,
     MAX_SPOKEN_SUMMARY_BYTES, OgTurnStreamer, Point, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource,
 };
@@ -169,7 +170,7 @@ struct TrackedTask {
     pending_subgoals: VecDeque<QueuedSubGoal>,
     trailing_readout_note: Option<String>,
     last_turn_ntp_ms: Option<i64>,
-    /// The client ran a command for the active sub-goal. Kept across pauses and interrupted turns.
+    /// The client ran an action for the active sub-goal. Kept across pauses and interrupted turns.
     commands_ran: bool,
     lifecycle: TrackedTaskLifecycle,
     emitted_custom_annotations: bool,
@@ -795,6 +796,7 @@ impl SessionOrchestrator {
                     // `is_verification` turn and advance directly to the coalesced `Append` sub-goal
                     // on the fresh settled post-action frame (verifying once at the end of the task)!
                     if subgoal_turn_count > 0
+                        && task.commands_ran
                         && !last_reply_cut_off
                         && !task.pending_subgoals.is_empty()
                     {
@@ -1055,7 +1057,7 @@ impl SessionOrchestrator {
                     return Ok(());
                 }
                 let commands_ran = st.current_task.as_mut().is_some_and(|task| {
-                    task.commands_ran |= summary.results.iter().any(command_ran);
+                    task.commands_ran |= summary.ran_action;
                     task.commands_ran
                 });
                 (std::mem::take(&mut st.turn_peer_errors), commands_ran)
@@ -1350,6 +1352,8 @@ impl SessionOrchestrator {
                 // Silence before any command has run is not success.
                 if !commands_ran {
                     if consecutive_empty_turns >= 3 {
+                        // A command without a result may still hold a key or button.
+                        self.clean_up_failed_turn().await;
                         self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
                         return Ok(());
                     }
@@ -1368,7 +1372,7 @@ impl SessionOrchestrator {
                             );
                         }
                     }
-                    // The rest of a spoken request may be what the model needs.
+                    // Let a spoken request finish before asking again.
                     if !self.park_if_voice_utterance_still_ongoing(epoch, &cancel).await {
                         return Ok(());
                     }
@@ -2711,15 +2715,6 @@ enum OgLineSanitizeMode {
 }
 
 const NOTHING_RAN_REASON: &str = "no command ran for this goal";
-
-/// Skipped, interrupted and unreported commands do not count. Accepts the same success words as
-/// the protocol layer.
-fn command_ran(result: &CommandResultItem) -> bool {
-    matches!(result.status.as_str(), "" | "succeeded" | "completed" | "ok")
-}
-
-/// Shown to the model on the turn after a cut-off reply.
-const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
