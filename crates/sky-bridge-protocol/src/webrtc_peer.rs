@@ -934,6 +934,12 @@ pub async fn accept_webrtc_session(
         .on_session_started(session_id.clone(), offer_meta, handle.clone())
         .await?;
 
+    let mut setup = SessionSetup {
+        inner: Arc::clone(&inner),
+        handler: Arc::clone(&handler),
+        finished: false,
+    };
+
     // 3. Spawn 20 ms outbound Opus audio pacer (emits silence when TTS queue is empty).
     spawn_outbound_opus_pacer(Arc::clone(&inner), audio_track);
 
@@ -1097,7 +1103,31 @@ pub async fn accept_webrtc_session(
         bail!("generated WebRTC Answer SDP did not contain inline `\\r\\na=candidate:`");
     }
 
+    setup.finished = true;
     Ok((session_id, answer_sdp))
+}
+
+/// Closes a session that the backend already knows about if its setup fails, or if the client goes
+/// away before setup ends and the request is dropped.
+struct SessionSetup {
+    inner: Arc<SessionInner>,
+    handler: Arc<dyn SkyBridgeSessionHandler>,
+    finished: bool,
+}
+
+impl Drop for SessionSetup {
+    fn drop(&mut self) {
+        if self.finished || self.inner.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let handler = Arc::clone(&self.handler);
+        tokio::spawn(async move {
+            inner.dc_open_notify.notify_waiters();
+            let _ = inner.pc.close().await;
+            let _ = handler.on_closed("setup_failed".to_owned()).await;
+        });
+    }
 }
 
 async fn handle_datachannel_message(
@@ -1620,5 +1650,74 @@ mod channel_capture_tests {
     fn malformed_frame_never_falls_back_to_raw_data() {
         let row = channel_metadata(1, "client_to_server", "private");
         assert_eq!(row["event"], serde_json::json!({"type": "unknown"}));
+    }
+}
+
+#[cfg(test)]
+mod failed_negotiation_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    /// Reports the start and the end of each session.
+    struct Recorder(mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl SkyBridgeSessionHandler for Recorder {
+        async fn on_event(&self, _event: ClientEvent) -> Result<()> {
+            Ok(())
+        }
+
+        async fn on_closed(&self, _reason: String) -> Result<()> {
+            let _ = self.0.send("closed");
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SkyBridgeAgentBackend for Recorder {
+        async fn on_session_started(
+            &self,
+            _session_id: String,
+            _offer: BootstrapSessionOffer,
+            _handle: SessionHandle,
+        ) -> Result<Arc<dyn SkyBridgeSessionHandler>> {
+            let _ = self.0.send("started");
+            Ok(Arc::new(Recorder(self.0.clone())))
+        }
+    }
+
+    #[tokio::test]
+    async fn session_is_closed_once_when_setup_fails_or_is_abandoned() {
+        let api = build_webrtc_api_for_offer_with_mode("", false, None).unwrap();
+        let client = api.new_peer_connection(Default::default()).await.unwrap();
+        client.create_data_channel("test", None).await.unwrap();
+        let valid = client.create_offer(None).await.unwrap().sdp;
+
+        for (offer, abandon) in [("not an offer".to_owned(), false), (valid, true)] {
+            let (events, mut seen) = mpsc::unbounded_channel();
+            let config = GatewayConfig::default();
+            let setup = accept_webrtc_session(
+                offer,
+                BootstrapSessionOffer::default(),
+                &config,
+                Arc::new(Recorder(events)),
+            );
+            if abandon {
+                // The app goes away as soon as the session has started.
+                tokio::select! {
+                    biased;
+                    event = seen.recv() => assert_eq!(event, Some("started")),
+                    result = setup => panic!("setup finished first: {}", result.is_ok()),
+                }
+            } else {
+                assert!(setup.await.is_err());
+                assert_eq!(seen.recv().await, Some("started"));
+            }
+            let closed = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+            assert_eq!(closed, Ok(Some("closed")), "abandon={abandon}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(seen.try_recv().is_err(), "closed twice");
+        }
+        client.close().await.unwrap();
     }
 }
