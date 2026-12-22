@@ -233,8 +233,7 @@ impl Helper {
             // Keep reading after the limit so the helper cannot block on a full pipe.
             while let Ok(Some(line)) = lines.next_line().await {
                 if shown < 5 {
-                    let line: String = line.chars().take(200).collect();
-                    warn!(%line, "speech helper message");
+                    warn!(line_bytes = line.len(), "speech helper message");
                     shown += 1;
                 }
             }
@@ -435,7 +434,10 @@ impl LocalSpeech {
     /// Returns the text when it is still wanted and recent enough to act on.
     fn accept(&mut self, reply: HelperReply) -> Option<(u32, String)> {
         if let Some(error) = reply.error {
-            warn!(%error, "speech helper reported a problem");
+            warn!(
+                error_bytes = error.len(),
+                "speech helper reported a problem"
+            );
         }
         if reply.ready {
             if let Some(helper) = self.helper.as_mut() {

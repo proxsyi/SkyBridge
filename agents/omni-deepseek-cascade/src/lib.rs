@@ -135,6 +135,7 @@ mod tests {
     fn capture_logs() {
         let _ = tracing_subscriber::fmt()
             .json()
+            .with_env_filter("info,sky_bridge_agent_server=debug")
             .with_writer(|| LogWriter)
             .try_init();
     }
@@ -188,15 +189,14 @@ mod tests {
             .collect()
     }
 
-    /// Only the two older events that already held the instruction may contain private text.
     fn assert_no_private_text(events: &[serde_json::Value], private: &[&str]) {
         for event in events {
-            if event["stage"] == "cua_turn_start" || event["stage"] == "cua_task_completed" {
-                continue;
-            }
             let text = event.to_string().to_lowercase();
             for word in private {
-                assert!(!text.contains(&word.to_lowercase()), "{word:?} in {text}");
+                assert!(
+                    !text.contains(&word.to_lowercase()),
+                    "private text in trace"
+                );
             }
         }
     }
@@ -848,7 +848,7 @@ mod tests {
                     let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
                     let stream = async_stream_chunks(if turn == 1 {
                         vec![
-                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move528,314\\nclick left\\ntext hello \"}}]}\n\n"),
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"bad_private_fragment\\nmove528,314\\nclick left\\ntext hello \"}}]}\n\n"),
                             (8, "data: {\"choices\":[{\"delta\":{\"content\":\"skydive rust\\n\"}}],\"usage\":{\"prompt_tokens\":1920,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":1856,\"image_tokens\":407}}}\n\n"),
                             (2, "data: [DONE]\n\n"),
                         ]
@@ -1022,6 +1022,15 @@ mod tests {
         let last = turns.last().unwrap();
         assert!(last["ttft_ms"].is_number());
         assert!(last.get("first_command_ms").is_none() && last.get("first_result_ms").is_none());
+        // Parser warnings have no session id or stage. Check the unique fixture across
+        // all captured lines, including the debug event for the completed response.
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("dropping malformed og line"));
+        assert!(logs.contains("response_bytes"));
+        assert!(
+            !logs.contains("bad_private_fragment") && !logs.contains("move528"),
+            "private model output in trace"
+        );
         let model_host = llm_addr.to_string();
         assert_no_private_text(
             &events,

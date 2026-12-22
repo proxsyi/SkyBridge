@@ -70,4 +70,6 @@ A failed model request logs its own `cua_turn_start` and a `cua_turn_done` with 
 
 ## Privacy
 
-These older events still contain private text, so do not share full logs: `cua_turn_start` and `cua_task_completed` hold the instruction. Some warnings and debug lines without a `stage` hold model output or error text.
+Routine agent logs omit typed and spoken instructions, model replies and command text, including malformed lines. Debug events report response sizes; task failures use fixed reason codes rather than the detailed errors sent to the app.
+
+Treat full logs as private. They can still identify sessions, models and local paths. This does not redact older logs, protocol messages, app-visible task details or explicitly enabled recordings.
