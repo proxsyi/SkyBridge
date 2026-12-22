@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Saved loopback profiles can opt into on-device transcription for one exact URL with `SKY_BRIDGE_SPEECH_PROFILE_URL`. Speech stays off by default. Builds with macOS SDK 26 or newer bundle the speech helper.
+
 - Shortened the computer-use prompt and clarified that Skydive annotations do not change documents inside apps.
 
 - The reference agent no longer records sessions by default. Set `--trace-dir` or `SKY_BRIDGE_TRACE_DIR` to opt in. If storage falls behind, the recorder keeps up to four pending turns, skips new turns without delaying commands, and reports the drop count at shutdown. Stalled video encoders are terminated, and session close waits at most ten seconds for the recorder before warning that output may be incomplete.

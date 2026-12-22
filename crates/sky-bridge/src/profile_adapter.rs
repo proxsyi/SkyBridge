@@ -155,7 +155,14 @@ impl<'a> Profile<'a> {
         Ok(())
     }
 
-    pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
+    fn agent_config(&self, speech_url: Option<&str>) -> anyhow::Result<AgentServerConfig> {
+        // Scope consent to the whole endpoint, not a model name shared by other ports.
+        let (voice_protocol, speech_helper) = if speech_url == Some(self.base) {
+            let helper = std::env::current_exe()?.with_file_name("sky-bridge-speech");
+            (VoiceProtocol::LocalSpeech, Some(helper))
+        } else {
+            (VoiceProtocol::None, None)
+        };
         // Never inherit unrelated provider credentials or CLI dotenv settings.
         let config = AgentServerConfig {
             host: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -163,8 +170,8 @@ impl<'a> Profile<'a> {
             tls_cert: None,
             tls_key: None,
             provider: ProviderId::OpenAiCompatible,
-            voice_protocol: VoiceProtocol::None,
-            speech_helper: None,
+            voice_protocol,
+            speech_helper,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("{}/chat/completions", self.base),
@@ -179,11 +186,56 @@ impl<'a> Profile<'a> {
             trace_dir: None,
             trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
         };
+        Ok(config)
+    }
+
+    pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
+        let speech_url = std::env::var("SKY_BRIDGE_SPEECH_PROFILE_URL").ok();
+        let config = self.agent_config(speech_url.as_deref())?;
+        config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = sky_bridge_agent_server::build_gateway_config(&config);
         let backend = Backend(generation, CascadeOrchestratorBackend::new(config)?);
         Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
+    }
+}
+
+#[cfg(test)]
+mod speech_tests {
+    use super::*;
+
+    #[test]
+    fn exact_profile_selects_local_speech() {
+        let url = "http://127.0.0.1:8181/p/local/v1";
+        let profile = Profile::parse(url).unwrap();
+        let config = profile.agent_config(Some(url)).unwrap();
+        assert_eq!(config.voice_protocol, VoiceProtocol::LocalSpeech);
+        assert_eq!(
+            config.speech_helper.unwrap(),
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name("sky-bridge-speech")
+        );
+        assert!(config.trace_dir.is_none());
+    }
+
+    #[test]
+    fn switching_ports_does_not_transfer_speech_consent() {
+        let profile = Profile::parse("http://127.0.0.1:8182/p/local/v1").unwrap();
+        let config = profile
+            .agent_config(Some("http://127.0.0.1:8181/p/local/v1"))
+            .unwrap();
+        assert_eq!(config.voice_protocol, VoiceProtocol::None);
+        assert!(config.speech_helper.is_none());
+    }
+
+    #[test]
+    fn speech_is_off_by_default() {
+        let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
+        let config = profile.agent_config(None).unwrap();
+        assert_eq!(config.voice_protocol, VoiceProtocol::None);
+        assert!(config.speech_helper.is_none());
     }
 }
