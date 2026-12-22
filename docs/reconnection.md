@@ -12,7 +12,7 @@ This is always a new session with no memory of the old one. If the app still lis
 
 ## The model server is unreachable
 
-A request is tried again if it fails before the reply starts, because of a connection error, a timeout, or HTTP status 408, 429 or 5xx. Before each new attempt the server waits, then takes a new screen frame and builds the request again. If the screen is still and the app sends nothing newer, the latest frame is used, as in any other turn.
+A request is tried again if it fails before the reply starts, because of a connection error, a timeout, or HTTP status 408, 429 or 5xx. Before each new attempt the server waits, then takes a new screen frame and builds the request again. If the screen is still and the app sends nothing newer, the latest frame is used, as in any other turn. If that frame is from before the user moved the mouse or typed, it is not used, and the attempt counts as failed.
 
 | Provider | Attempts | Waits in seconds |
 | --- | --- | --- |

@@ -13,6 +13,8 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -50,6 +52,12 @@ impl OpenAiCompatVendor {
     }
 }
 
+/// The least reasoning OpenRouter offers for models that cannot turn it off, with room for it.
+fn use_minimal_reasoning(body: &mut Value) {
+    body["reasoning"] = json!({ "effort": "low", "exclude": true });
+    body["max_tokens"] = json!(2560);
+}
+
 /// Persistent connection-pooled streaming CUA client for OpenAI-compatible chat/vision endpoints.
 #[derive(Clone)]
 pub struct DeepSeekCuaClient {
@@ -58,6 +66,8 @@ pub struct DeepSeekCuaClient {
     api_key: SecretApiKey,
     model: String,
     vendor: OpenAiCompatVendor,
+    /// Set once OpenRouter says the model cannot run without reasoning.
+    reasoning_required: Arc<AtomicBool>,
 }
 
 impl DeepSeekCuaClient {
@@ -101,6 +111,7 @@ impl DeepSeekCuaClient {
             api_key,
             model,
             vendor,
+            reasoning_required: Arc::default(),
         })
     }
 
@@ -169,6 +180,9 @@ impl DeepSeekCuaClient {
             OpenAiCompatVendor::OpenRouter => {
                 body["reasoning"] = json!({ "enabled": enable_thinking });
                 body["usage"] = json!({ "include": true });
+                if !enable_thinking && self.reasoning_required.load(Ordering::Relaxed) {
+                    use_minimal_reasoning(&mut body);
+                }
             }
             OpenAiCompatVendor::Ollama => {
                 body["think"] = json!(enable_thinking);
@@ -244,7 +258,7 @@ impl DeepSeekCuaClient {
         }
 
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
-        let mut openrouter_reasoning_fallback_used = false;
+        let mut openrouter_reasoning_fallback_used = body["reasoning"]["effort"].is_string();
         let response = loop {
             let send_fut = self
                 .http
@@ -286,8 +300,10 @@ impl DeepSeekCuaClient {
                 && err_body.to_ascii_lowercase().contains("reasoning")
             {
                 openrouter_reasoning_fallback_used = true;
-                body["reasoning"] = json!({ "effort": "low", "exclude": true });
-                body["max_tokens"] = json!(2560);
+                if !enable_thinking {
+                    self.reasoning_required.store(true, Ordering::Relaxed);
+                }
+                use_minimal_reasoning(&mut body);
                 warn!(
                     turn = turn_index,
                     model = %self.model,
@@ -747,7 +763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_retries_once_when_reasoning_is_mandatory() {
+    async fn openrouter_remembers_that_reasoning_is_mandatory() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -760,9 +776,17 @@ mod tests {
                 };
                 let n = attempts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 tokio::spawn(async move {
-                    let mut req_buf = vec![0u8; 8192];
-                    let _ = socket.read(&mut req_buf).await;
-                    if n == 1 {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"}") {
+                        if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    if n == 2 {
+                        let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if request.contains("\"enabled\":false") {
                         let body = "{\"error\":{\"message\":\"reasoning is mandatory for this model\"}}";
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -795,18 +819,21 @@ mod tests {
             capture_ntp_ms: 1000,
             jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
         };
-        let mut sink = FnDeltaSink(|_delta: &str| Ok(()));
-        let outcome = client
-            .stream_turn(
-                1,
-                &frame,
-                vec![json!({"role": "user", "content": "verify"})],
-                CancellationToken::new(),
-                &mut sink,
-            )
-            .await
-            .unwrap();
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            let mut sink = FnDeltaSink(|_delta: &str| Ok(()));
+            let messages = vec![json!({"role": "user", "content": "verify"})];
+            outcomes.push(
+                client
+                    .stream_turn(1, &frame, messages, CancellationToken::new(), &mut sink)
+                    .await,
+            );
+        }
+        // 400, then 429 for the changed request. The next attempt starts with that request.
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let outcome = outcomes.pop().unwrap().unwrap();
+        let failed = outcomes.pop().unwrap().unwrap_err();
+        assert!(failed.is::<RetryableRequestError>());
         match outcome {
             CuaStreamOutcome::Completed { raw_content, .. } => assert_eq!(raw_content, "finish\n"),
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancel"),

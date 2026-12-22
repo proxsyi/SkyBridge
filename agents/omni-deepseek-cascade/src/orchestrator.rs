@@ -615,6 +615,32 @@ impl SessionOrchestrator {
                 Ok(Some(sampled)) => sampled,
                 Ok(None) => return Ok(()),
                 Err(err) => {
+                    // During a retry, a missing frame counts as one more failed attempt.
+                    let retry_wait = if failed_requests > 0 {
+                        failed_requests += 1;
+                        self.cua.retry_wait(failed_requests)
+                    } else {
+                        None
+                    };
+                    if let Some(wait) = retry_wait {
+                        turn_log.outcome = "retried";
+                        drop(turn_log);
+                        warn!(
+                            session_id = %self.session_id,
+                            task_id,
+                            turn = turn_index,
+                            failed_requests,
+                            wait_ms = wait.as_millis() as u64,
+                            error = %err,
+                            "no new screen frame for the retry; trying again"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        continue;
+                    }
                     turn_log.outcome = "failed";
                     return Err(("no_screen_frame", err));
                 }

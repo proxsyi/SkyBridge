@@ -559,6 +559,102 @@ mod tests {
         server_task.abort();
     }
 
+    /// The user moves the mouse during a retry wait, and the app sends no new frame at first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_a_missing_frame_during_a_retry_does_not_fail_the_task() {
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+                let event = serde_json::json!({"choices": [{"delta": {"content": "finish\n"}}]});
+                async move {
+                    Response::builder()
+                        .status(if first { 503 } else { 200 })
+                        .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 8,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        let (addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+        let rgb = vec![40u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sim.send_text_prompt("Check the page").await.unwrap();
+        while requests.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        sim.send_input_nack().await.unwrap();
+
+        let outcomes = || -> Vec<String> {
+            lifecycle_events(sim.session_id())
+                .iter()
+                .filter(|event| event["stage"] == "cua_turn_done")
+                .map(|event| event["outcome"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        for i in 0..400 {
+            if !task_ends(&lifecycle_events(sim.session_id()), 1).is_empty() {
+                break;
+            }
+            // The app sends video again only after one attempt went without a frame.
+            if outcomes().len() >= 2 {
+                let rgb = vec![(80 + i % 10) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let outcomes = outcomes();
+        assert_eq!(outcomes[..2], ["retried", "retried"]);
+        assert_eq!(requests.load(Ordering::SeqCst), outcomes.len() - 1);
+        assert_eq!(
+            task_ends(&lifecycle_events(sim.session_id()), 1),
+            ["cua_task_completed model_finished"]
+        );
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
     /// The model server drops every connection. A new instruction and then a stop arrive while
     /// the loop waits to try again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
