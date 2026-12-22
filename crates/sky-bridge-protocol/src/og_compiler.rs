@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use tokio::sync::oneshot;
@@ -34,6 +35,13 @@ pub struct OgTurnSummary {
     pub ran_action: bool,
 }
 
+/// When a turn sent its first command and when its first command result arrived.
+#[derive(Debug, Default)]
+pub struct TurnCommandTimes {
+    pub sent: OnceLock<Instant>,
+    pub result: OnceLock<Instant>,
+}
+
 /// Incremental `"og"` SSE chunk -> `computer.commands` (`begin` / `delta` / `ready` / `cancelled`) streamer.
 ///
 /// Key streaming behaviors:
@@ -55,6 +63,7 @@ pub struct OgTurnStreamer {
     pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
     next_local_idx: u64,
     turn_prefix: String,
+    command_times: Arc<TurnCommandTimes>,
 }
 
 impl OgTurnStreamer {
@@ -72,11 +81,32 @@ impl OgTurnStreamer {
             pending_outcomes: Vec::new(),
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
+            command_times: Arc::default(),
         }
     }
 
     pub fn capture_ntp_ms(&self) -> i64 {
         self.capture_ntp_ms
+    }
+
+    /// Stays readable after the streamer is finished or dropped.
+    pub fn command_times(&self) -> Arc<TurnCommandTimes> {
+        Arc::clone(&self.command_times)
+    }
+
+    /// Sends the start of a command, or whole commands that the client answers.
+    async fn send_timed(
+        &self,
+        updates: Vec<CommandUpdate>,
+        wait_for_results: bool,
+    ) -> Result<Option<oneshot::Receiver<CommandBatchOutcome>>> {
+        let times = Some(self.command_times());
+        let (_seq, rx) = self
+            .handle
+            .inner
+            .send_command_updates(updates, wait_for_results, times)
+            .await?;
+        Ok(rx)
     }
 
     fn alloc_command_id(&mut self) -> String {
@@ -123,14 +153,16 @@ impl OgTurnStreamer {
             let new_id = self.alloc_command_id();
             self.active_typing_id = Some(new_id.clone());
             self.active_typing_sent_bytes = 0;
-            self.handle
-                .send_command_updates_nowait(vec![CommandUpdate::Begin {
+            self.send_timed(
+                vec![CommandUpdate::Begin {
                     command_id: new_id.clone(),
                     command_type: "computer.text".to_string(),
                     input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                     preview: None,
-                }])
-                .await?;
+                }],
+                false,
+            )
+            .await?;
             count += 1;
             new_id
         };
@@ -181,12 +213,14 @@ impl OgTurnStreamer {
             self.active_typing_sent_bytes = 0;
 
             if let Some(rx) = self
-                .handle
-                .send_command_updates(vec![CommandUpdate::Ready {
-                    command_id: cmd_id,
-                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                    command: CommandPayload::Text { text: full_text },
-                }])
+                .send_timed(
+                    vec![CommandUpdate::Ready {
+                        command_id: cmd_id,
+                        input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                        command: CommandPayload::Text { text: full_text },
+                    }],
+                    true,
+                )
                 .await?
             {
                 self.pending_outcomes.push(rx);
@@ -222,7 +256,7 @@ impl OgTurnStreamer {
                     self.emitted_commands += 1;
                 }
                 let n = updates.len();
-                if let Some(rx) = self.handle.send_command_updates(updates).await? {
+                if let Some(rx) = self.send_timed(updates, true).await? {
                     self.pending_outcomes.push(rx);
                 }
                 Ok(n)
