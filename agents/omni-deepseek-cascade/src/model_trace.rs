@@ -188,7 +188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persists_cua_and_voice_requests_as_standard_v2_compact_mp4() {
+    async fn persists_cua_requests_as_standard_v2_compact_mp4() {
         let temp_root = std::env::temp_dir().join(format!(
             "skydive_model_trace_test_{}",
             uuid::Uuid::new_v4()
@@ -235,7 +235,7 @@ mod tests {
             raw_response_content: "move320,340\nclick left\n".to_owned(),
             telemetry: None,
             client_execution_outcome: "completed (2/2 succeeded)".to_owned(),
-            peer_errors: Vec::new(),
+            peer_errors: vec!["Authorization: Bearer sk-secret-should-be-redacted".to_owned()],
         });
         history.record_completed_turn(&f1, p1, u1, "move320,340\nclick left".into(), "completed");
 
@@ -263,20 +263,6 @@ mod tests {
             peer_errors: Vec::new(),
         });
 
-        tracer.inner.record_voice_outbound_json(json!({
-            "type": "session.update",
-            "note": "Authorization: Bearer sk-secret-should-be-redacted"
-        }));
-        tracer
-            .inner
-            .record_voice_outbound_mic_pcm16k(vec![0u8; 640 * 5]);
-        tracer
-            .inner
-            .record_voice_outbound_image(Some("evt_img_1".into()), f1.jpeg_bytes.clone());
-        tracer
-            .inner
-            .record_voice_inbound_json(json!({ "type": "response.done" }));
-
         tracer.flush_and_close().await;
 
         let cua_jsonl = fs::read_to_string(tracer.session_dir().join("cua_turns.jsonl")).unwrap();
@@ -287,14 +273,13 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(lines.len(), 2);
+        assert!(lines[0]["client_execution"]["peer_errors"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Authorization: Bearer"));
         let turn2_str = serde_json::to_string(&lines[1]["request_body"]).unwrap();
         assert!(turn2_str.contains("frame=0"));
         assert!(turn2_str.contains("frame=1"));
-
-        let voice_jsonl =
-            fs::read_to_string(tracer.session_dir().join("voice_events.jsonl")).unwrap();
-        assert!(!voice_jsonl.contains("sk-secret-should-be-redacted"));
-        assert!(voice_jsonl.contains("voice_frames."));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

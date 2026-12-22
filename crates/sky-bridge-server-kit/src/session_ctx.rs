@@ -193,10 +193,6 @@ impl AgentSessionContext {
         Ok(())
     }
 
-    pub async fn push_tts_pcm24k(&self, samples: &[i16]) -> Result<()> {
-        self.handle.push_tts_pcm24k_mono(samples).await
-    }
-
     pub fn clear_tts(&self) {
         self.handle.clear_tts_queue();
     }
