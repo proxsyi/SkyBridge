@@ -18,7 +18,7 @@ pub mod upstream_router;
 
 use crate::admin_api::{
     default_bridge_config_path, normalize_upstream_url, spawn_admin_server, BridgeControlState,
-    ManagedAgentSpec, PersistedBridgeConfig, DEFAULT_ADMIN_ADDR, DEFAULT_CUSTOM_UPSTREAM_URL,
+    PersistedBridgeConfig, DEFAULT_ADMIN_ADDR, DEFAULT_CUSTOM_UPSTREAM_URL,
 };
 use crate::local_audio::LocalAudioPlayer;
 use crate::profile_vault::{
@@ -125,15 +125,7 @@ pub struct BridgeCli {
     #[arg(long, env = "SKY_BRIDGE_AUDIO_OUTPUT_DEVICE")]
     pub audio_output_device: Option<String>,
 
-    /// Optional path to local default `omni-deepseek-cascade` binary for Menu Bar 1-click start/stop.
-    #[arg(long, env = "SKY_BRIDGE_MANAGED_AGENT_BIN")]
-    pub managed_agent_bin: Option<PathBuf>,
-
-    /// Optional `.env` file passed to the managed local agent when started from Menu Bar.
-    #[arg(long, env = "SKY_BRIDGE_MANAGED_AGENT_ENV_FILE")]
-    pub managed_agent_env_file: Option<PathBuf>,
-
-    /// Trace directory passed to the managed local agent.
+    /// Trace directory read by the Trajectory Inspector.
     #[arg(
         long,
         env = "SKY_BRIDGE_TRACE_DIR",
@@ -155,15 +147,8 @@ pub struct RunningBridgeDaemon {
 
 impl RunningBridgeDaemon {
     pub async fn shutdown(&self) {
-        // 1. Immediately release the Route Watchdog lease so `/etc/hosts` + `pf` are restored cleanly
+        // Immediately release the Route Watchdog lease so `/etc/hosts` + `pf` are restored cleanly
         self.control_state.route_lease.deactivate_and_stop().await;
-
-        // 2. Stop any managed Quick-Start demo agent child process
-        let mut guard = self.control_state.managed_agent_child.lock().await;
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
     }
 }
 
@@ -266,17 +251,6 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         }
     }
 
-    let config_dir = config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    let managed_agent_spec = resolve_managed_agent_spec(
-        cli.managed_agent_bin,
-        cli.managed_agent_env_file,
-        &config_dir,
-        trace_dir_abs.clone(),
-    );
-
     let probe_client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1_500))
         .no_proxy()
@@ -285,7 +259,6 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
     // Bind admin listener first to know actual port if `:0` was requested in tests
     let admin_listener = tokio::net::TcpListener::bind(cli.admin_addr).await?;
     let bound_admin_addr = admin_listener.local_addr()?;
-    let admin_base_url = format!("http://{bound_admin_addr}");
 
     let route_lease = if cli.no_route_watchdog {
         RouteLeaseClient::disabled()
@@ -306,10 +279,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         app_support_dir,
         skydive_app_override: cli.skydive_app_path,
         probe_client,
-        managed_agent_spec,
-        managed_agent_child: Mutex::new(None),
         trace_dir: trace_dir_abs,
-        admin_base_url,
     });
 
     let admin_router = crate::admin_api::build_admin_router(Arc::clone(&control_state));
@@ -333,39 +303,5 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         socks5_proxy,
         admin_addr: bound_admin_addr,
         control_state,
-    })
-}
-
-fn resolve_managed_agent_spec(
-    explicit_bin: Option<PathBuf>,
-    env_file: Option<PathBuf>,
-    config_dir: &Path,
-    trace_dir: PathBuf,
-) -> Option<ManagedAgentSpec> {
-    let bin = explicit_bin.or_else(|| {
-        let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?;
-        for candidate in ["omni-deepseek-cascade", "skydive-agent-server"] {
-            let p = dir.join(candidate);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        None
-    })?;
-    let resolved_env_file = env_file.or_else(|| Some(config_dir.join("demo.env")));
-    let log_path = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Logs/SkyBridge/demo_agent.log"))
-        .unwrap_or_else(|| {
-            trace_dir
-                .parent()
-                .unwrap_or_else(|| Path::new("logs"))
-                .join("managed_cascade_agent.log")
-        });
-    Some(ManagedAgentSpec {
-        binary_path: bin,
-        env_file: resolved_env_file,
-        trace_dir,
-        log_path,
     })
 }

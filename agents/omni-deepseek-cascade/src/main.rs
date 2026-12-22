@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
         bridge_sidecar_url = ?config.bridge_sidecar_url,
         trace_dir = ?config.trace_dir,
         trace_max_sessions = config.trace_max_sessions,
-        "starting SkyBridge multi-provider Demo Agent Server"
+        "starting SkyBridge multi-provider agent server"
     );
 
     run_server(config).await

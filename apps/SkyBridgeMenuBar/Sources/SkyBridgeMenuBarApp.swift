@@ -9,36 +9,6 @@ struct BridgePreset: Codable, Identifiable, Equatable {
     let url: String
 }
 
-struct ManagedAgentProviderPreset: Codable, Identifiable, Equatable {
-    let id: String
-    let name: String
-    let key_env: String
-    let key_required: Bool
-    let key_configured: Bool
-    let key_hint: String?
-    let key_help_url: String?
-    let voice_supported: Bool
-    let default_voice_model: String?
-    let default_cua_model: String
-    let default_base_url: String
-    let custom_base_url_supported: Bool
-
-    static let dashscopeFallback = ManagedAgentProviderPreset(
-        id: "dashscope",
-        name: "DashScope (Qwen Omni + DeepSeek)",
-        key_env: "DASHSCOPE_API_KEY",
-        key_required: true,
-        key_configured: false,
-        key_hint: nil,
-        key_help_url: "https://bailian.console.aliyun.com/?apiKey=1",
-        voice_supported: true,
-        default_voice_model: "qwen3.8-omni-flash-realtime",
-        default_cua_model: "deepseek-v4.1-flash-1214",
-        default_base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
-        custom_base_url_supported: true
-    )
-}
-
 struct BridgeStatusResponse: Codable {
     let ok: Bool
     let mode: String
@@ -59,18 +29,6 @@ struct BridgeStatusResponse: Codable {
     let audio_device_name: String?
     let intercepted_connections: UInt64
     let passthrough_connections: UInt64
-    let managed_local_agent_available: Bool
-    let managed_local_agent_running: Bool
-    let managed_local_agent_key_configured: Bool?
-    let managed_local_agent_key_hint: String?
-    let managed_local_agent_ready_to_start: Bool?
-    let managed_local_agent_log_path: String?
-    let managed_local_agent_provider: String?
-    let managed_local_agent_cua_model: String?
-    let managed_local_agent_voice_model: String?
-    let managed_local_agent_base_url: String?
-    let managed_local_agent_voice_supported: Bool?
-    let managed_local_agent_providers: [ManagedAgentProviderPreset]?
     let trace_dir: String
     let trajectory_count: Int?
 
@@ -88,14 +46,6 @@ final class BridgeViewModel: ObservableObject {
     @Published var isSwitching: Bool = false
     @Published var isRunningBootstrap: Bool = false
     @Published var loginItemEnabled: Bool = false
-    @Published var selectedDemoProviderId: String = "dashscope"
-    @Published var demoApiKeyDraft: String = ""
-    @Published var demoCuaModelDraft: String = ""
-    @Published var demoVoiceModelDraft: String = ""
-    @Published var demoBaseUrlDraft: String = ""
-    @Published var showDemoKeyEditor: Bool = false
-    @Published var showDemoAdvancedOptions: Bool = false
-    @Published var isUpdatingDemoAgent: Bool = false
     @Published var bannerMessage: String?
 
     // First-Run Onboarding state
@@ -126,7 +76,6 @@ final class BridgeViewModel: ObservableObject {
 
     private var timer: Timer?
     private var didSyncInitialURL = false
-    private var didSyncInitialDemoConfig = false
     private var didAttemptAutoLaunch = false
     private var didReportInitialStatus = false
     private var pendingOnboardingFallback = false
@@ -231,26 +180,6 @@ final class BridgeViewModel: ObservableObject {
         candidates.append("\(repoRoot)/target/release/sky-bridge")
         candidates.append("\(repoRoot)/sky-bridge")
         return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
-    }
-
-    func resolveBundledDemoAgentBinary() -> String? {
-        let fm = FileManager.default
-        var candidates: [String] = []
-        let bundleURL = Bundle.main.bundleURL
-        candidates.append(bundleURL.appendingPathComponent("Contents/Helpers/omni-deepseek-cascade").path)
-        let execDir = URL(fileURLWithPath: CommandLine.arguments.first ?? Bundle.main.bundlePath)
-            .resolvingSymlinksInPath()
-            .deletingLastPathComponent()
-        candidates.append(execDir.appendingPathComponent("../Helpers/omni-deepseek-cascade").standardizedFileURL.path)
-        candidates.append(execDir.appendingPathComponent("omni-deepseek-cascade").path)
-        candidates.append("\(repoRoot)/target/release/omni-deepseek-cascade")
-        return candidates.first(where: { fm.isExecutableFile(atPath: $0) })
-    }
-
-    var defaultDemoEnvFilePath: String {
-        let dir = "\(NSHomeDirectory())/.config/sky-bridge"
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        return "\(dir)/demo.env"
     }
 
     func resolveRouteScriptPath() -> String? {
@@ -511,10 +440,6 @@ final class BridgeViewModel: ObservableObject {
                 self.urlInput = decoded.upstream_url
                 self.didSyncInitialURL = true
             }
-            if !didSyncInitialDemoConfig {
-                syncDemoDraftsFromStatus(decoded, forceProvider: true)
-                self.didSyncInitialDemoConfig = true
-            }
             if !decoded.trace_dir.isEmpty {
                 let resolvedPath = decoded.trace_dir.hasPrefix("/")
                     ? decoded.trace_dir
@@ -592,259 +517,6 @@ final class BridgeViewModel: ObservableObject {
         await refreshStatus()
     }
 
-    // MARK: - Multi-Provider Demo Server Management
-
-    var availableDemoProviders: [ManagedAgentProviderPreset] {
-        if let list = status?.managed_local_agent_providers, !list.isEmpty {
-            return list
-        }
-        let legacyFallback = ManagedAgentProviderPreset(
-            id: "dashscope",
-            name: ManagedAgentProviderPreset.dashscopeFallback.name,
-            key_env: ManagedAgentProviderPreset.dashscopeFallback.key_env,
-            key_required: true,
-            key_configured: status?.managed_local_agent_key_configured ?? false,
-            key_hint: status?.managed_local_agent_key_hint,
-            key_help_url: ManagedAgentProviderPreset.dashscopeFallback.key_help_url,
-            voice_supported: true,
-            default_voice_model: ManagedAgentProviderPreset.dashscopeFallback.default_voice_model,
-            default_cua_model: ManagedAgentProviderPreset.dashscopeFallback.default_cua_model,
-            default_base_url: ManagedAgentProviderPreset.dashscopeFallback.default_base_url,
-            custom_base_url_supported: true
-        )
-        return [legacyFallback]
-    }
-
-    func demoPreset(for id: String) -> ManagedAgentProviderPreset {
-        availableDemoProviders.first(where: { $0.id == id })
-            ?? availableDemoProviders.first
-            ?? ManagedAgentProviderPreset.dashscopeFallback
-    }
-
-    func syncDemoDraftsFromStatus(_ st: BridgeStatusResponse, forceProvider: Bool) {
-        let activeId = st.managed_local_agent_provider ?? "dashscope"
-        if forceProvider {
-            selectedDemoProviderId = activeId
-        }
-        guard selectedDemoProviderId == activeId else {
-            return
-        }
-        let preset = demoPreset(for: activeId)
-        if let cua = st.managed_local_agent_cua_model,
-           !cua.isEmpty,
-           cua != preset.default_cua_model {
-            demoCuaModelDraft = cua
-        } else {
-            demoCuaModelDraft = ""
-        }
-        if let voice = st.managed_local_agent_voice_model,
-           !voice.isEmpty,
-           voice != preset.default_voice_model {
-            demoVoiceModelDraft = voice
-        } else {
-            demoVoiceModelDraft = ""
-        }
-        if let base = st.managed_local_agent_base_url,
-           !base.isEmpty,
-           base != preset.default_base_url {
-            demoBaseUrlDraft = base
-        } else {
-            demoBaseUrlDraft = ""
-        }
-        let hasOverrides = !demoCuaModelDraft.isEmpty || !demoVoiceModelDraft.isEmpty || !demoBaseUrlDraft.isEmpty
-        showDemoAdvancedOptions = (activeId == "local" || hasOverrides)
-    }
-
-    func toggleDemoConfigEditor() {
-        if !showDemoKeyEditor {
-            if let st = status {
-                syncDemoDraftsFromStatus(st, forceProvider: true)
-            }
-            demoApiKeyDraft = ""
-            showDemoKeyEditor = true
-        } else {
-            showDemoKeyEditor = false
-        }
-    }
-
-    func selectDemoProvider(_ providerId: String) {
-        guard providerId != selectedDemoProviderId else { return }
-        selectedDemoProviderId = providerId
-        demoApiKeyDraft = ""
-        if let st = status, st.managed_local_agent_provider == providerId {
-            syncDemoDraftsFromStatus(st, forceProvider: false)
-        } else {
-            demoCuaModelDraft = ""
-            demoVoiceModelDraft = ""
-            demoBaseUrlDraft = ""
-            showDemoAdvancedOptions = (providerId == "local")
-        }
-    }
-
-    func toggleManagedLocalAgent(start: Bool) async {
-        if !start {
-            await performManagedLocalAgentAction(
-                payload: ["action": "stop"],
-                clearDraftOnSuccess: false,
-                collapseEditorOnSuccess: false,
-                autoSwitchToLocal: false
-            )
-            return
-        }
-
-        if showDemoKeyEditor {
-            await saveDemoConfig(andStart: true)
-            return
-        }
-
-        let activeId = status?.managed_local_agent_provider ?? selectedDemoProviderId
-        let preset = demoPreset(for: activeId)
-        let ready = status?.managed_local_agent_ready_to_start
-            ?? (!preset.key_required || preset.key_configured)
-        if !ready {
-            if let st = status {
-                syncDemoDraftsFromStatus(st, forceProvider: true)
-            }
-            showDemoKeyEditor = true
-            bannerMessage = L(
-                "Enter \(preset.key_env) for \(preset.name) (or pick another provider) to start the Demo Server.",
-                "请先配置 \(preset.name) 的 \(preset.key_env)（或切换其他提供商），即可启动内置 Demo Server。"
-            )
-            return
-        }
-
-        await performManagedLocalAgentAction(
-            payload: ["action": "start"],
-            clearDraftOnSuccess: false,
-            collapseEditorOnSuccess: false,
-            autoSwitchToLocal: true
-        )
-    }
-
-    func saveDemoConfig(andStart: Bool) async {
-        let preset = demoPreset(for: selectedDemoProviderId)
-        let trimmedKey = demoApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedCua = demoCuaModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedVoice = demoVoiceModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedBase = demoBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if andStart && preset.key_required && !preset.key_configured && trimmedKey.isEmpty {
-            bannerMessage = L(
-                "Please enter \(preset.key_env) to start \(preset.name).",
-                "请输入 \(preset.key_env) 以启动 \(preset.name)。"
-            )
-            return
-        }
-
-        var payload: [String: Any] = [
-            "action": andStart ? "start" : "save_config",
-            "provider": preset.id,
-            "cua_model": trimmedCua
-        ]
-        if !trimmedKey.isEmpty {
-            payload["api_key"] = trimmedKey
-        }
-        if preset.voice_supported {
-            payload["voice_model"] = trimmedVoice
-        }
-        if preset.custom_base_url_supported {
-            payload["base_url"] = trimmedBase
-        }
-
-        await performManagedLocalAgentAction(
-            payload: payload,
-            clearDraftOnSuccess: !trimmedKey.isEmpty,
-            collapseEditorOnSuccess: andStart,
-            autoSwitchToLocal: andStart
-        )
-    }
-
-    func clearDemoApiKey(provider: String? = nil) async {
-        var payload: [String: Any] = ["action": "clear_key"]
-        if let provider, !provider.isEmpty {
-            payload["provider"] = provider
-        }
-        await performManagedLocalAgentAction(
-            payload: payload,
-            clearDraftOnSuccess: true,
-            collapseEditorOnSuccess: false,
-            autoSwitchToLocal: false
-        )
-    }
-
-    private func performManagedLocalAgentAction(
-        payload: [String: Any],
-        clearDraftOnSuccess: Bool,
-        collapseEditorOnSuccess: Bool,
-        autoSwitchToLocal: Bool
-    ) async {
-        guard let url = URL(string: "\(adminBaseURL)/admin/v1/local-agent") else { return }
-        isUpdatingDemoAgent = true
-        bannerMessage = nil
-        defer { isUpdatingDemoAgent = false }
-
-        let action = payload["action"] as? String ?? ""
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            let jsonObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            if code >= 200 && code < 300 {
-                if clearDraftOnSuccess {
-                    demoApiKeyDraft = ""
-                }
-                if collapseEditorOnSuccess {
-                    showDemoKeyEditor = false
-                }
-                if autoSwitchToLocal {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    let curMode = status?.mode ?? "custom"
-                    let curURL = status?.upstream_url ?? ""
-                    if curMode != "custom" || curURL != "http://127.0.0.1:8765" {
-                        await switchMode(
-                            to: "custom",
-                            customURL: "http://127.0.0.1:8765",
-                            presetName: L("Built-in Quick-Start Demo", "内置 Quick-Start Demo")
-                        )
-                        if let st = status {
-                            syncDemoDraftsFromStatus(st, forceProvider: false)
-                        }
-                        return
-                    } else {
-                        await openSkydiveApp()
-                    }
-                }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                await refreshStatus()
-                if let st = status {
-                    syncDemoDraftsFromStatus(st, forceProvider: false)
-                }
-            } else {
-                if let errMsg = jsonObj?["error"] as? String, !errMsg.isEmpty {
-                    bannerMessage = errMsg
-                } else {
-                    bannerMessage = L(
-                        "Built-in Demo Server action failed (HTTP \(code)).",
-                        "内置 Demo Server 操作失败（HTTP \(code)）。"
-                    )
-                }
-                if action == "start" {
-                    showDemoKeyEditor = true
-                }
-                await refreshStatus()
-            }
-        } catch {
-            bannerMessage = L(
-                "Cannot reach Bridge admin API: \(error.localizedDescription)",
-                "无法连接 Bridge 控制面: \(error.localizedDescription)"
-            )
-        }
-    }
-
     @discardableResult
     func launchLocalBridgeDaemon(silentIfMissing: Bool = false) -> Bool {
         if let existing = ownedBridgeProcess, existing.isRunning {
@@ -871,19 +543,13 @@ final class BridgeViewModel: ObservableObject {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: binPath)
-        var args = [
+        let args = [
             "--split-tls-addr", "127.0.0.1:8443",
             "--socks5-addr", "127.0.0.1:1086",
             "--admin-addr", "127.0.0.1:8766",
             "--local-audio-playout",
             "--trace-dir", traceDir
         ]
-        if let demoAgentBin = resolveBundledDemoAgentBinary() {
-            args.append(contentsOf: [
-                "--managed-agent-bin", demoAgentBin,
-                "--managed-agent-env-file", defaultDemoEnvFilePath
-            ])
-        }
         proc.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["HOME"] = NSHomeDirectory()
@@ -1178,17 +844,6 @@ final class BridgeViewModel: ObservableObject {
         }
     }
 
-    func openDemoAgentLog() {
-        let path = status?.managed_local_agent_log_path
-            ?? "\(NSHomeDirectory())/Library/Logs/SkyBridge/demo_agent.log"
-        let url = URL(fileURLWithPath: path)
-        if FileManager.default.fileExists(atPath: url.path) {
-            NSWorkspace.shared.open(url)
-        } else {
-            NSWorkspace.shared.open(url.deletingLastPathComponent())
-        }
-    }
-
     func focusControlWindow(center: Bool = true) {
         NSApplication.shared.activate(ignoringOtherApps: true)
         let bringToFront: () -> Bool = {
@@ -1275,9 +930,6 @@ struct BridgePopoverView: View {
                         .help(reason)
                 }
                 customEndpointCard(st: st)
-                if st.managed_local_agent_available {
-                    demoServerCard(st: st)
-                }
             }
 
             trajectoryLauncherCard
@@ -1637,14 +1289,6 @@ struct BridgePopoverView: View {
         .animation(.easeInOut(duration: 0.18), value: isCustomOn)
     }
 
-    // MARK: - Managed Demo Server Card
-
-    private func demoServerCard(st: BridgeStatusResponse) -> some View {
-        MenuControlCard {
-            DemoServerSectionView(vm: vm, status: st)
-        }
-    }
-
     // MARK: - Historical Trajectory Window Launcher Card
 
     private var trajectoryLauncherCard: some View {
@@ -1757,14 +1401,6 @@ struct BridgePopoverView: View {
                     vm.openBridgeLog()
                 } label: {
                     Label(l10n.text("View Bridge Logs", "查看 Bridge 运行日志"), systemImage: "doc.text")
-                }
-
-                if vm.status?.managed_local_agent_available == true {
-                    Button {
-                        vm.openDemoAgentLog()
-                    } label: {
-                        Label(l10n.text("View Demo Server Logs", "查看内置 Demo Server 日志"), systemImage: "terminal")
-                    }
                 }
 
                 Divider()
