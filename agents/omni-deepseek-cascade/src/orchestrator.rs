@@ -12,14 +12,14 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
     BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
-    SkyBridgeSessionHandler, TaskRecord, TaskSource,
+    SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -128,6 +128,12 @@ struct ActiveCuaRun {
     cancel: CancellationToken,
 }
 
+/// What `preempt_immediately` found, read in the same step that stopped it.
+struct Preempted {
+    was_running: bool,
+    task_id: Option<u64>,
+}
+
 struct TrackedTask {
     task_id: u64,
     title: String,
@@ -138,7 +144,27 @@ struct TrackedTask {
     commands_ran: bool,
     lifecycle: TrackedTaskLifecycle,
     extracted_note_lines: Vec<String>,
+    /// The newest turn that started.
+    last_turn: Option<usize>,
+    /// The end of this task has been logged, or is about to be.
+    end_claimed: bool,
 }
+
+/// Task id and newest turn of a task whose end must be logged now.
+type EndedTask = (u64, Option<usize>);
+
+impl TrackedTask {
+    /// Returns the task only the first time, so each task logs exactly one end.
+    fn claim_end(&mut self) -> Option<EndedTask> {
+        if std::mem::replace(&mut self.end_claimed, true) {
+            return None;
+        }
+        Some((self.task_id, self.last_turn))
+    }
+}
+
+/// A fixed word for logs and the error behind it.
+type RunFailure = (&'static str, anyhow::Error);
 
 struct OrchestratorState {
     session_ready: bool,
@@ -181,9 +207,9 @@ struct WeakSpeechHandler {
 
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
-    async fn on_spoken_instruction(&self, text: String) {
+    async fn on_spoken_instruction(&self, utterance: u32, text: String) {
         if let Some(orch) = self.target.upgrade() {
-            if let Err(err) = orch.handle_spoken_instruction(text).await {
+            if let Err(err) = orch.handle_spoken_instruction(utterance, text).await {
                 warn!(%err, "error processing spoken instruction");
             }
         }
@@ -227,7 +253,7 @@ impl SessionOrchestrator {
         let tracer = SessionModelTracer::spawn_if_enabled(&config, &session_id, &offer);
 
         Ok(Arc::new_cyclic(|target| Self {
-            session_id,
+            session_id: session_id.clone(),
             frame_telemetry_enabled: offer.frame_telemetry.unwrap_or(false),
             reasoning_effort: offer.reasoning_effort.clone(),
             session_context,
@@ -240,7 +266,7 @@ impl SessionOrchestrator {
             tracer,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
-                LocalSpeechClient::spawn(helper, Arc::new(WeakSpeechHandler { target }))
+                LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
             }),
             state: Mutex::new(OrchestratorState {
                 session_ready: false,
@@ -272,9 +298,9 @@ impl SessionOrchestrator {
         reason: PreemptReason,
         force_nack_fence: bool,
         next_lifecycle: Option<TrackedTaskLifecycle>,
-    ) -> bool {
+    ) -> Preempted {
         let started = Instant::now();
-        let (was_running, should_fence) = {
+        let (was_running, should_fence, task_id, stopped, ended) = {
             let mut st = self.state.lock().await;
             let had_active_run = if let Some(active) = st.active_run.take() {
                 active.cancel.cancel();
@@ -293,8 +319,32 @@ impl SessionOrchestrator {
                     task.lifecycle = new_state;
                 }
             }
-            (had_active_run, force_nack_fence || had_active_run)
+            let stopped = st
+                .current_task
+                .as_ref()
+                .filter(|_| had_active_run)
+                .map(|task| (task.task_id, task.last_turn));
+            // Without a next state, a new instruction is about to replace the task.
+            let ends_task =
+                next_lifecycle.is_some() || matches!(reason, PreemptReason::SessionClosed);
+            let ended = st
+                .current_task
+                .as_mut()
+                .filter(|_| ends_task)
+                .and_then(TrackedTask::claim_end);
+            (
+                had_active_run,
+                force_nack_fence || had_active_run,
+                st.current_task.as_ref().map(|task| task.task_id),
+                stopped,
+                ended,
+            )
         };
+        let end_reason = match next_lifecycle {
+            Some(TrackedTaskLifecycle::Cancelled) => "spoken_stop",
+            _ => reason.as_str(),
+        };
+        self.log_task_end(ended, "cua_task_cancelled", end_reason);
 
         // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz whenever
         // the user moves their physical mouse/trackpad, so it must not drop a sentence. A spoken
@@ -343,13 +393,47 @@ impl SessionOrchestrator {
                 stage = "preempt_executed",
                 unix_ms = unix_now_ms(),
                 session_id = %self.session_id,
+                task_id = stopped.map(|(task_id, _)| task_id),
+                turn = stopped.and_then(|(_, turn)| turn),
                 reason = reason.as_str(),
                 was_running,
                 preempt_latency_us = started.elapsed().as_micros() as u64,
                 "executed instant preemption"
             );
         }
-        was_running
+        Preempted {
+            was_running,
+            task_id,
+        }
+    }
+
+    /// Logs how a task ended. Completed tasks are logged by `complete_task_if_current`.
+    fn log_task_end(&self, ended: Option<EndedTask>, stage: &'static str, reason: &'static str) {
+        let Some((task_id, turn)) = ended else {
+            return;
+        };
+        info!(
+            stage,
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id,
+            turn,
+            reason,
+            "UI task ended"
+        );
+    }
+
+    /// Ends a task that was stopped for a new instruction that then did not start.
+    async fn end_stopped_task(&self, stage: &'static str, reason: &'static str) {
+        let ended = {
+            let mut st = self.state.lock().await;
+            let running = st.active_run.is_some();
+            st.current_task
+                .as_mut()
+                .filter(|_| !running)
+                .and_then(TrackedTask::claim_end)
+        };
+        self.log_task_end(ended, stage, reason);
     }
 
     async fn start_or_replace_cua_task(
@@ -357,14 +441,29 @@ impl SessionOrchestrator {
         goal: String,
         submission_id: Option<String>,
         origin_event_id: Option<String>,
+        source: &'static str,
+        utterance: Option<u32>,
+        arrived: Instant,
     ) -> Result<()> {
         let trimmed_goal = goal.trim().to_owned();
         if trimmed_goal.is_empty() {
+            self.end_stopped_task("cua_task_cancelled", "empty_instruction")
+                .await;
             return Ok(());
         }
 
         let title = derive_task_title(&trimmed_goal);
         let task_id = self.handle.allocate_task_id().await;
+        info!(
+            stage = "instruction_received",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id,
+            source,
+            utterance,
+            text_chars = trimmed_goal.chars().count(),
+            "instruction received"
+        );
         let record = TaskRecord::new_active(
             task_id,
             title.clone(),
@@ -372,16 +471,23 @@ impl SessionOrchestrator {
             TaskSource::Typed,
             submission_id,
         );
-        self.handle
+        if let Err(err) = self
+            .handle
             .upsert_task(record, origin_event_id.clone())
-            .await?;
+            .await
+        {
+            self.end_stopped_task("cua_task_replaced", "new_instruction")
+                .await;
+            self.log_task_end(Some((task_id, None)), "cua_task_failed", "start_failed");
+            return Err(err);
+        }
         let _ = self
             .handle
             .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
             .await;
 
         let cancel = CancellationToken::new();
-        let epoch = {
+        let (epoch, replaced) = {
             let mut st = self.state.lock().await;
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
@@ -410,6 +516,7 @@ impl SessionOrchestrator {
             st.turn_peer_errors.clear();
             st.generation_epoch += 1;
             let epoch = st.generation_epoch;
+            let replaced = st.current_task.as_mut().and_then(TrackedTask::claim_end);
             st.current_task = Some(TrackedTask {
                 task_id,
                 title,
@@ -419,26 +526,41 @@ impl SessionOrchestrator {
                 commands_ran: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 extracted_note_lines: Vec::new(),
+                last_turn: None,
+                end_claimed: false,
             });
             st.active_run = Some(ActiveCuaRun {
                 cancel: cancel.clone(),
             });
-            epoch
+            (epoch, replaced)
         };
+        self.log_task_end(replaced, "cua_task_replaced", "new_instruction");
+        info!(
+            stage = "cua_task_started",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id,
+            start_ms = round2(ms(arrived.elapsed())),
+            "instruction handed to the model loop"
+        );
 
         let orch = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(err) = orch.run_cua_loop(epoch, cancel).await {
+            if let Err((code, err)) = orch.run_cua_loop(epoch, cancel).await {
                 let scrubbed = orch.config.redact(&err.to_string());
                 warn!(session_id = %orch.session_id, epoch, error = %scrubbed, "CUA execution loop ended with error");
-                orch.fail_task_if_current(epoch, &scrubbed).await;
+                orch.fail_task_if_current(epoch, code, &scrubbed).await;
             }
         });
 
         Ok(())
     }
 
-    async fn run_cua_loop(self: &Arc<Self>, epoch: u64, cancel: CancellationToken) -> Result<()> {
+    async fn run_cua_loop(
+        self: &Arc<Self>,
+        epoch: u64,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), RunFailure> {
         let max_turns = self.config.max_cua_turns.max(8);
         let mut consecutive_empty_turns = 0usize;
         let mut consecutive_parse_error_turns = 0usize;
@@ -451,27 +573,40 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
-            let (task_id, prev_turn_ntp_ms) = {
-                let st = self.state.lock().await;
+            let (task_id, prev_turn_ntp_ms, turn_index) = {
+                let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let Some(task) = st.current_task.as_ref() else {
+                let turn_index = st
+                    .cua_history
+                    .as_ref()
+                    .expect("cua_history initialized in start_or_replace_cua_task")
+                    .next_turn_index();
+                let Some(task) = st.current_task.as_mut() else {
                     return Ok(());
                 };
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
-                (task.task_id, task.last_turn_ntp_ms)
+                task.last_turn = Some(turn_index);
+                (task.task_id, task.last_turn_ntp_ms, turn_index)
             };
+            let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
 
-            let Some(sampled) = self
+            let sampled = match self
                 .sampler
                 .sample_turn_frame(&self.handle, prev_turn_ntp_ms, &cancel)
-                .await?
-            else {
-                return Ok(());
+                .await
+            {
+                Ok(Some(sampled)) => sampled,
+                Ok(None) => return Ok(()),
+                Err(err) => {
+                    turn_log.outcome = "failed";
+                    return Err(("no_screen_frame", err));
+                }
             };
+            turn_log.frame_wait = Some(turn_log.started.elapsed());
 
             let cua_frame = CuaFrameInput {
                 width: sampled.frame.width,
@@ -480,14 +615,7 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (
-                current_subgoal,
-                turn_enable_thinking,
-                turn_index,
-                user_prompt,
-                data_url,
-                messages,
-            ) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -511,11 +639,10 @@ impl SessionOrchestrator {
                     .cua_history
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
-                let idx = history.next_turn_index();
                 let (p, u, m) = history.build_messages(&cua_frame);
                 st.turn_peer_errors.clear();
 
-                (subgoal, enable_thinking, idx, p, u, m)
+                (subgoal, enable_thinking, p, u, m)
             };
 
             let turn_started_unix_ms = unix_now_ms();
@@ -544,8 +671,11 @@ impl SessionOrchestrator {
             let mut streamer = self
                 .handle
                 .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
+            turn_log.commands = Some(streamer.command_times());
+            turn_log.requested = Some(Instant::now());
             let mut delta_sink = LiveOgStreamerSink::new(
                 &mut streamer,
+                &turn_log,
                 self.config.resolved_coord_space(),
                 cua_frame.width,
                 cua_frame.height,
@@ -586,8 +716,9 @@ impl SessionOrchestrator {
                             peer_errors: Vec::new(),
                         });
                     }
+                    turn_log.outcome = "failed";
                     self.clean_up_failed_turn().await;
-                    return Err(err);
+                    return Err(("model_turn_failed", err));
                 }
             };
 
@@ -657,15 +788,17 @@ impl SessionOrchestrator {
                 flushed = delta_sink.flush().await;
             }
             if let Err(err) = flushed {
+                turn_log.outcome = "failed";
                 self.clean_up_failed_turn().await;
-                return Err(err);
+                return Err(("command_send_failed", err));
             }
             let mut og_parse_errors = delta_sink.take_parse_errors();
             let summary = match streamer.finish_with_timeout(Duration::from_secs(10)).await {
                 Ok(summary) => summary,
                 Err(err) => {
+                    turn_log.outcome = "failed";
                     self.clean_up_failed_turn().await;
-                    return Err(err);
+                    return Err(("command_send_failed", err));
                 }
             };
             if telemetry.reply_cut_off
@@ -689,30 +822,20 @@ impl SessionOrchestrator {
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
-            let stream_span_ms = telemetry
-                .ttft_ms
-                .map(|ttft| (telemetry.total_ms - ttft).max(0.0))
-                .unwrap_or(0.0);
-            info!(
-                stage = "cua_turn_done",
-                unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
-                task_id,
-                turn = turn_index,
-                enable_thinking = turn_enable_thinking,
+            turn_log.outcome = if summary.was_interrupted {
+                "interrupted"
+            } else {
+                "completed"
+            };
+            turn_log.reply = Some(TurnReply {
+                enable_thinking: turn_enable_thinking,
                 is_verification,
-                ttft_ms = round2(telemetry.ttft_ms.unwrap_or(0.0)),
-                first_line_ms = round2(telemetry.first_line_ms.unwrap_or(0.0)),
-                stream_span_ms = round2(stream_span_ms),
-                total_ms = round2(telemetry.total_ms),
-                emitted_commands = summary.emitted_commands,
-                model_signaled_finish = summary.model_signaled_finish,
-                cached_tokens = telemetry.cached_tokens,
-                prompt_tokens = telemetry.prompt_tokens,
-                completion_tokens = telemetry.completion_tokens,
-                reasoning_tokens = telemetry.reasoning_tokens,
-                "finished DeepSeek-V4.1 visual turn"
-            );
+                telemetry: telemetry.clone(),
+                emitted_commands: summary.emitted_commands,
+                command_results: summary.results.len(),
+                model_signaled_finish: summary.model_signaled_finish,
+            });
+            drop(turn_log);
 
             self.record_and_emit_turn_telemetry(
                 &telemetry,
@@ -871,7 +994,7 @@ impl SessionOrchestrator {
                         peer_errors: turn_peer_errors,
                     });
                 }
-                return self.complete_task_if_current(epoch).await;
+                return self.complete_task_if_current(epoch, "model_finished").await;
             }
 
             if summary.emitted_commands == 0 {
@@ -930,7 +1053,8 @@ impl SessionOrchestrator {
                                 og_parse_errors.join(" | ")
                             )
                         };
-                        self.fail_task_if_current(epoch, &reason).await;
+                        self.fail_task_if_current(epoch, "invalid_replies", &reason)
+                            .await;
                         return Ok(());
                     }
                     continue;
@@ -961,7 +1085,8 @@ impl SessionOrchestrator {
                     if consecutive_empty_turns >= 3 {
                         // A command without a result may still hold a key or button.
                         self.clean_up_failed_turn().await;
-                        self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                        self.fail_task_if_current(epoch, "no_command_ran", NOTHING_RAN_REASON)
+                            .await;
                         return Ok(());
                     }
                     let mut st = self.state.lock().await;
@@ -980,7 +1105,9 @@ impl SessionOrchestrator {
                     continue;
                 }
                 if consecutive_empty_turns >= 2 {
-                    return self.complete_task_if_current(epoch).await;
+                    return self
+                        .complete_task_if_current(epoch, "no_more_commands")
+                        .await;
                 }
                 continue;
             }
@@ -1073,13 +1200,18 @@ impl SessionOrchestrator {
 
         self.fail_task_if_current(
             epoch,
+            "turn_limit",
             &format!("reached maximum visual turn budget ({max_turns})"),
         )
         .await;
         Ok(())
     }
 
-    async fn complete_task_if_current(&self, epoch: u64) -> Result<()> {
+    async fn complete_task_if_current(
+        &self,
+        epoch: u64,
+        reason: &'static str,
+    ) -> std::result::Result<(), RunFailure> {
         let completed_info = {
             let mut st = self.state.lock().await;
             if st.generation_epoch != epoch {
@@ -1091,6 +1223,7 @@ impl SessionOrchestrator {
             };
             task.lifecycle = TrackedTaskLifecycle::Completed;
             Some((
+                task.claim_end(),
                 task.task_id,
                 task.title.clone(),
                 task.goal.clone(),
@@ -1099,17 +1232,10 @@ impl SessionOrchestrator {
             ))
         };
 
-        if let Some((task_id, task_title, goal, origin_event_id, extracted_notes)) = completed_info
+        if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes)) =
+            completed_info
         {
-            let _ = self
-                .handle
-                .finish_task(task_id, origin_event_id.clone())
-                .await?;
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-
+            // Saved before the app hears the task is done, so the note is complete by then.
             let note_body = if !extracted_notes.is_empty() {
                 format!(
                     "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
@@ -1127,18 +1253,35 @@ impl SessionOrchestrator {
                 Some(task_id),
                 &task_title,
                 &note_body,
-                origin_event_id,
+                origin_event_id.clone(),
             )
             .await;
 
-            info!(
-                stage = "cua_task_completed",
-                unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
-                task_id,
-                goal = %goal,
-                "UI task completed cleanly"
-            );
+            if let Err(err) = self
+                .handle
+                .finish_task(task_id, origin_event_id)
+                .await
+            {
+                self.log_task_end(ended, "cua_task_failed", "task_update_failed");
+                return Err(("task_update_failed", err));
+            }
+            let _ = self
+                .handle
+                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                .await;
+
+            if let Some((_, turn)) = ended {
+                info!(
+                    stage = "cua_task_completed",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    task_id,
+                    turn,
+                    reason,
+                    goal = %goal,
+                    "UI task completed cleanly"
+                );
+            }
         }
         Ok(())
     }
@@ -1165,8 +1308,9 @@ impl SessionOrchestrator {
         }
     }
 
-    async fn fail_task_if_current(&self, epoch: u64, reason: &str) {
-        let task_id = {
+    /// `code` is a fixed word for logs. `reason` can hold model output.
+    async fn fail_task_if_current(&self, epoch: u64, code: &'static str, reason: &str) {
+        let (task_id, ended) = {
             let mut st = self.state.lock().await;
             if st.generation_epoch != epoch {
                 return;
@@ -1176,8 +1320,9 @@ impl SessionOrchestrator {
                 return;
             };
             task.lifecycle = TrackedTaskLifecycle::Failed;
-            task.task_id
+            (task.task_id, task.claim_end())
         };
+        self.log_task_end(ended, "cua_task_failed", code);
 
         let _ = self
             .handle
@@ -1238,35 +1383,39 @@ impl SessionOrchestrator {
         }
     }
 
-    async fn handle_spoken_instruction(self: &Arc<Self>, text: String) -> Result<()> {
+    async fn handle_spoken_instruction(
+        self: &Arc<Self>,
+        utterance: u32,
+        text: String,
+    ) -> Result<()> {
+        let arrived = Instant::now();
         if is_stop_instruction(&text) {
             self.cancel_current_task().await;
             return Ok(());
         }
         self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
             .await;
-        self.start_or_replace_cua_task(text, None, None).await
+        self.start_or_replace_cua_task(text, None, None, "spoken", Some(utterance), arrived)
+            .await
     }
 
     async fn cancel_current_task(&self) {
-        self.preempt_immediately(
-            PreemptReason::SpokenInstruction,
-            false,
-            Some(TrackedTaskLifecycle::Cancelled),
-        )
-        .await;
-        let task_to_close = {
-            let mut st = self.state.lock().await;
-            st.current_task.as_mut().map(|t| {
-                t.lifecycle = TrackedTaskLifecycle::Cancelled;
-                t.task_id
-            })
-        };
-        let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+        // A new instruction can start while the old task is being stopped, so from here on only
+        // the task that was stopped may be touched.
+        let stopped = self
+            .preempt_immediately(
+                PreemptReason::SpokenInstruction,
+                false,
+                Some(TrackedTaskLifecycle::Cancelled),
+            )
             .await;
-        if let Some(task_id) = task_to_close {
+        if self.state.lock().await.active_run.is_none() {
+            let _ = self
+                .handle
+                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                .await;
+        }
+        if let Some(task_id) = stopped.task_id {
             let _ = self.handle.finish_task(task_id, None).await;
         }
     }
@@ -1274,14 +1423,22 @@ impl SessionOrchestrator {
     async fn handle_client_event_arc(self: &Arc<Self>, event: ClientEvent) -> Result<()> {
         match event {
             ClientEvent::SessionReady => {
+                let arrived = Instant::now();
                 let bootstrap_prompt = {
                     let mut st = self.state.lock().await;
                     st.session_ready = true;
                     st.pending_bootstrap_prompt.take()
                 };
                 if let Some((text, submission_id)) = bootstrap_prompt {
-                    self.start_or_replace_cua_task(text, submission_id, None)
-                        .await?;
+                    self.start_or_replace_cua_task(
+                        text,
+                        submission_id,
+                        None,
+                        "initial",
+                        None,
+                        arrived,
+                    )
+                    .await?;
                 } else if let Some(orphan_id) = self.handle.active_task_id().await {
                     let has_local_task = self.state.lock().await.current_task.is_some();
                     if !has_local_task {
@@ -1295,10 +1452,18 @@ impl SessionOrchestrator {
                 submission_id,
                 ..
             } => {
+                let arrived = Instant::now();
                 self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None)
                     .await;
-                self.start_or_replace_cua_task(text, submission_id, Some(event_id))
-                    .await?;
+                self.start_or_replace_cua_task(
+                    text,
+                    submission_id,
+                    Some(event_id),
+                    "typed",
+                    None,
+                    arrived,
+                )
+                .await?;
             }
             ClientEvent::AudioPcm16kMono { samples } => {
                 if let Some(speech) = self.speech.as_ref() {
@@ -1330,14 +1495,14 @@ impl SessionOrchestrator {
                 // (`LiveTyping`) command is currently streaming on the wire; otherwise advance the
                 // `+51 ms` `ClientPictureFence` and let the active turn sample/retry on fresh frames!
                 if self.handle.has_in_flight_begins().await {
-                    let was_running = self
+                    let stopped = self
                         .preempt_immediately(
                             PreemptReason::InputNack,
                             true,
                             Some(TrackedTaskLifecycle::Paused),
                         )
                         .await;
-                    if was_running {
+                    if stopped.was_running {
                         let _ = self
                             .handle
                             .update_cursor_label(HUD_STATUS_LABEL_ID, None)
@@ -1479,7 +1644,13 @@ impl SkyBridgeSessionHandler for ArcSessionHandler {
         if let Some(tracer) = self.0.tracer.as_ref() {
             tracer.flush_and_close().await;
         }
-        info!(session_id = %self.0.session_id, %reason, "Skydive agent session closed");
+        info!(
+            stage = "session_closed",
+            unix_ms = unix_now_ms(),
+            session_id = %self.0.session_id,
+            %reason,
+            "Skydive agent session closed"
+        );
         Ok(())
     }
 }
@@ -1834,22 +2005,131 @@ impl ResilientOgDeltaFilter {
     }
 }
 
+/// Parts of `cua_turn_done` that are known only once the whole reply has arrived.
+struct TurnReply {
+    enable_thinking: bool,
+    is_verification: bool,
+    telemetry: DeepSeekTurnTelemetry,
+    emitted_commands: usize,
+    command_results: usize,
+    model_signaled_finish: bool,
+}
+
+/// Times one turn. Logs `cua_turn_done` when dropped, so every way out of a turn is covered.
+/// A step that did not happen stays `None` and is left out of the event.
+struct TurnLog<'a> {
+    session_id: &'a str,
+    task_id: u64,
+    turn: usize,
+    outcome: &'static str,
+    started: Instant,
+    frame_wait: Option<Duration>,
+    requested: Option<Instant>,
+    first_response: OnceLock<Instant>,
+    commands: Option<Arc<TurnCommandTimes>>,
+    reply: Option<TurnReply>,
+}
+
+impl<'a> TurnLog<'a> {
+    fn start(session_id: &'a str, task_id: u64, turn: usize) -> Self {
+        Self {
+            session_id,
+            task_id,
+            turn,
+            // Every other outcome is set explicitly.
+            outcome: "cancelled",
+            started: Instant::now(),
+            frame_wait: None,
+            requested: None,
+            first_response: OnceLock::new(),
+            commands: None,
+            reply: None,
+        }
+    }
+
+    fn log_step(&self, stage: &'static str) {
+        info!(
+            stage,
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id = self.task_id,
+            turn = self.turn,
+            "turn progress"
+        );
+    }
+}
+
+impl Drop for TurnLog<'_> {
+    fn drop(&mut self) {
+        let between = |from: Option<Instant>, to: Option<Instant>| {
+            Some(round2(ms(to?.saturating_duration_since(from?))))
+        };
+        let first_response = self.first_response.get().copied();
+        let commands = self.commands.as_ref();
+        let first_sent = commands.and_then(|times| times.sent.get().copied());
+        let first_result = commands.and_then(|times| times.result.get().copied());
+        let reply = self.reply.as_ref();
+        let telemetry = reply.map(|reply| &reply.telemetry);
+        info!(
+            stage = "cua_turn_done",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id = self.task_id,
+            turn = self.turn,
+            outcome = self.outcome,
+            enable_thinking = reply.map(|reply| reply.enable_thinking),
+            is_verification = reply.map(|reply| reply.is_verification),
+            frame_wait_ms = self.frame_wait.map(|wait| round2(ms(wait))),
+            ttft_ms = between(self.requested, first_response),
+            first_command_ms = between(first_response, first_sent),
+            first_result_ms = between(first_sent, first_result),
+            turn_ms = round2(ms(self.started.elapsed())),
+            first_line_ms = telemetry.and_then(|t| t.first_line_ms).map(round2),
+            stream_span_ms =
+                telemetry.and_then(|t| Some(round2((t.total_ms - t.ttft_ms?).max(0.0)))),
+            total_ms = telemetry.map(|t| round2(t.total_ms)),
+            emitted_commands = reply.map(|reply| reply.emitted_commands),
+            command_results = reply.map(|reply| reply.command_results),
+            model_signaled_finish = reply.map(|reply| reply.model_signaled_finish),
+            cached_tokens = telemetry.map(|t| t.cached_tokens),
+            prompt_tokens = telemetry.map(|t| t.prompt_tokens),
+            completion_tokens = telemetry.map(|t| t.completion_tokens),
+            reasoning_tokens = telemetry.map(|t| t.reasoning_tokens),
+            "finished DeepSeek-V4.1 visual turn"
+        );
+    }
+}
+
 struct LiveOgStreamerSink<'a> {
     streamer: &'a mut OgTurnStreamer,
+    turn_log: &'a TurnLog<'a>,
+    command_logged: bool,
     filter: ResilientOgDeltaFilter,
 }
 
 impl<'a> LiveOgStreamerSink<'a> {
     fn new(
         streamer: &'a mut OgTurnStreamer,
+        turn_log: &'a TurnLog<'a>,
         coord_space: ResolvedCoordSpace,
         frame_width: u32,
         frame_height: u32,
     ) -> Self {
         Self {
             streamer,
+            turn_log,
+            command_logged: false,
             filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
         }
+    }
+
+    async fn send(&mut self, commands: &str) -> Result<()> {
+        let sent = self.streamer.push_delta(commands).await;
+        if !self.command_logged && self.streamer.command_times().sent.get().is_some() {
+            self.command_logged = true;
+            self.turn_log.log_step("first_command_sent");
+        }
+        sent.map(|_| ())
     }
 
     async fn discard_partial_line(&mut self) -> Result<()> {
@@ -1860,7 +2140,7 @@ impl<'a> LiveOgStreamerSink<'a> {
     async fn flush(&mut self) -> Result<()> {
         let tail = self.filter.finish();
         if !tail.is_empty() {
-            let _ = self.streamer.push_delta(&tail).await?;
+            self.send(&tail).await?;
         }
         Ok(())
     }
@@ -1876,9 +2156,12 @@ impl CuaDeltaSink for LiveOgStreamerSink<'_> {
         if delta.is_empty() {
             return Ok(());
         }
+        if self.turn_log.first_response.set(Instant::now()).is_ok() {
+            self.turn_log.log_step("model_first_response");
+        }
         let forwarded = self.filter.push(delta);
         if !forwarded.is_empty() {
-            let _ = self.streamer.push_delta(&forwarded).await?;
+            self.send(&forwarded).await?;
         }
         Ok(())
     }
@@ -1904,6 +2187,10 @@ fn truncate_for_hud_pill(text: &str) -> String {
     } else {
         head
     }
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
 }
 
 fn round2(v: f64) -> f64 {
