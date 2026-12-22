@@ -6,10 +6,9 @@
 //!   model identifiers, and file manifest.
 //! - `cua_turns.jsonl`: Visual CUA decision turns (base64 JPEGs deduplicated into `video://` refs).
 //! - `cua_frames.mp4` (or `cua_frames.mjpeg` fallback when `ffmpeg` is absent): 2 fps H.264 intra-frame (`-bf 0 -g 1`) video.
-//! - `voice_events.jsonl`: Voice/orchestrator/protocol events (PCM audio streams collapsed into `audio://` markers).
-//! - `voice_frames.mp4` (or `voice_frames.mjpeg`): 1 fps session video.
-//! - `voice_mic.m4a`: 16 kHz mono AAC user microphone stream.
-//! - `voice_tts.m4a`: 24 kHz mono AAC assistant voice stream. Only in older recordings; still readable.
+//!
+//! Older recordings can also hold voice files, which are still readable but no longer written:
+//! `voice_events.jsonl`, `voice_frames.mp4` (or `.mjpeg`), `voice_mic.m4a` and `voice_tts.m4a`.
 //!
 //! Readers & HTTP endpoints remain 100% backward-compatible with v1 legacy archives
 //! (`deepseek_cua_turns.jsonl`, `omni_realtime_events.jsonl`, `omni_frames.mp4`, `omni_mic.m4a`, `omni_tts.m4a`).
@@ -38,12 +37,10 @@ use tracing::{debug, info};
 
 pub const TRACE_SCHEMA_VERSION: u32 = 2;
 pub const CUA_VIDEO_FPS: u32 = 2;
-pub const VOICE_VIDEO_FPS: u32 = 1;
 
 pub const CUA_TURNS_FILE_V2: &str = "cua_turns.jsonl";
 pub const VOICE_EVENTS_FILE_V2: &str = "voice_events.jsonl";
 pub const CUA_FRAMES_STEM: &str = "cua_frames";
-pub const VOICE_FRAMES_STEM_V2: &str = "voice_frames";
 pub const VOICE_MIC_FILE_V2: &str = "voice_mic.m4a";
 pub const VOICE_TTS_FILE_V2: &str = "voice_tts.m4a";
 
@@ -129,13 +126,6 @@ pub struct CuaTurnTraceRecord {
 
 enum TraceJob {
     CuaTurn(Box<CuaTurnTraceRecord>),
-    VoiceOutboundJson(Value),
-    VoiceOutboundImage {
-        event_id: Option<String>,
-        jpeg_bytes: Vec<u8>,
-    },
-    VoiceOutboundMicPcm16k(Vec<u8>),
-    VoiceInboundJson(Value),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -193,11 +183,7 @@ impl SessionTracer {
             "instant_connect": offer.instant_connect,
             "files": {
                 "cua_turns_jsonl": CUA_TURNS_FILE_V2,
-                "cua_frames_video": format!("{CUA_FRAMES_STEM}.mp4"),
-                "voice_events_jsonl": VOICE_EVENTS_FILE_V2,
-                "voice_frames_video": format!("{VOICE_FRAMES_STEM_V2}.mp4"),
-                "voice_mic_audio": VOICE_MIC_FILE_V2,
-                "voice_tts_audio": VOICE_TTS_FILE_V2
+                "cua_frames_video": format!("{CUA_FRAMES_STEM}.mp4")
             }
         });
         let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
@@ -235,27 +221,6 @@ impl SessionTracer {
         let _ = self.tx.send(TraceJob::CuaTurn(Box::new(record)));
     }
 
-    pub fn record_voice_outbound_json(&self, payload: Value) {
-        let _ = self.tx.send(TraceJob::VoiceOutboundJson(payload));
-    }
-
-    pub fn record_voice_outbound_image(&self, event_id: Option<String>, jpeg_bytes: Vec<u8>) {
-        let _ = self.tx.send(TraceJob::VoiceOutboundImage {
-            event_id,
-            jpeg_bytes,
-        });
-    }
-
-    pub fn record_voice_outbound_mic_pcm16k(&self, pcm_s16le: Vec<u8>) {
-        if !pcm_s16le.is_empty() {
-            let _ = self.tx.send(TraceJob::VoiceOutboundMicPcm16k(pcm_s16le));
-        }
-    }
-
-    pub fn record_voice_inbound_json(&self, payload: Value) {
-        let _ = self.tx.send(TraceJob::VoiceInboundJson(payload));
-    }
-
     /// Flush all queued JSONL entries and finalize H.264/AAC MP4/M4A containers.
     pub async fn flush_and_close(&self) {
         let (done_tx, done_rx) = oneshot::channel();
@@ -282,13 +247,8 @@ struct TraceWorkerState {
     secrets: Vec<String>,
     ffmpeg_bin: Option<PathBuf>,
     cua_jsonl: Option<BufWriter<File>>,
-    voice_jsonl: Option<BufWriter<File>>,
     cua_video: Option<VideoStreamEncoder>,
-    voice_video: Option<VideoStreamEncoder>,
-    mic_audio: Option<AudioStreamEncoder>,
     cua_frame_cache: HashMap<(u64, usize), StoredVideoFrameRef>,
-    mic_pcm_bytes_total: u64,
-    mic_chunks_since_marker: u64,
 }
 
 impl TraceWorkerState {
@@ -299,13 +259,8 @@ impl TraceWorkerState {
             secrets,
             ffmpeg_bin: resolve_ffmpeg_bin(),
             cua_jsonl: None,
-            voice_jsonl: None,
             cua_video: None,
-            voice_video: None,
-            mic_audio: None,
             cua_frame_cache: HashMap::new(),
-            mic_pcm_bytes_total: 0,
-            mic_chunks_since_marker: 0,
         }
     }
 
@@ -322,39 +277,6 @@ impl TraceWorkerState {
                 let _ = writeln!(writer, "{scrubbed}");
                 let _ = writer.flush();
             }
-        }
-    }
-
-    fn write_voice_jsonl(&mut self, value: &Value) {
-        if self.voice_jsonl.is_none() {
-            let path = self.session_dir.join(VOICE_EVENTS_FILE_V2);
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
-                self.voice_jsonl = Some(BufWriter::new(file));
-            }
-        }
-        if let Some(writer) = self.voice_jsonl.as_mut() {
-            if let Ok(raw) = serde_json::to_string(value) {
-                let scrubbed = redact_all_secrets(&raw, &self.secrets);
-                let _ = writeln!(writer, "{scrubbed}");
-                let _ = writer.flush();
-            }
-        }
-    }
-
-    fn flush_pending_audio_markers(&mut self) {
-        if self.mic_chunks_since_marker > 0 {
-            let end_sec = round3(self.mic_pcm_bytes_total as f64 / (16_000.0 * 2.0));
-            let chunks = std::mem::replace(&mut self.mic_chunks_since_marker, 0);
-            let marker = json!({
-                "unix_ms": unix_now_ms(),
-                "direction": "outbound",
-                "audio_stream": {
-                    "type": "input_audio_buffer.append.coalesced",
-                    "chunks": chunks,
-                    "audio_ref": format!("audio://{VOICE_MIC_FILE_V2}#end_sec={end_sec:.3}")
-                }
-            });
-            self.write_voice_jsonl(&marker);
         }
     }
 
@@ -496,80 +418,12 @@ impl TraceWorkerState {
         self.write_cua_jsonl(&line);
     }
 
-    async fn handle_voice_image(&mut self, event_id: Option<String>, jpeg_bytes: Vec<u8>) {
-        self.flush_pending_audio_markers();
-        let (w, h) = parse_jpeg_dimensions(&jpeg_bytes).unwrap_or((1056, 612));
-        if self.voice_video.is_none() {
-            self.voice_video = Some(VideoStreamEncoder::new(
-                self.ffmpeg_bin.as_deref(),
-                &self.session_dir,
-                VOICE_FRAMES_STEM_V2,
-                VOICE_VIDEO_FPS,
-                w,
-                h,
-            ));
-        }
-        let encoder = self.voice_video.as_mut().expect("initialized above");
-        let (frame_index, video_time_sec, file_name) = encoder.push_jpeg(&jpeg_bytes).await;
-        let line = json!({
-            "unix_ms": unix_now_ms(),
-            "direction": "outbound",
-            "event": {
-                "event_id": event_id,
-                "type": "input_image_buffer.append",
-                "image": format!(
-                    "video://{file_name}#frame={frame_index}&t_sec={video_time_sec:.3}&size={w}x{h}&jpeg_bytes={}",
-                    jpeg_bytes.len()
-                )
-            }
-        });
-        self.write_voice_jsonl(&line);
-    }
-
-    async fn handle_mic_pcm16k(&mut self, pcm: Vec<u8>) {
-        if self.mic_audio.is_none() {
-            self.mic_audio = AudioStreamEncoder::spawn(
-                self.ffmpeg_bin.as_deref(),
-                &self.session_dir.join(VOICE_MIC_FILE_V2),
-                16_000,
-            );
-        }
-        let is_first = self.mic_pcm_bytes_total == 0;
-        self.mic_pcm_bytes_total += pcm.len() as u64;
-        self.mic_chunks_since_marker += 1;
-        if let Some(enc) = self.mic_audio.as_mut() {
-            enc.push_pcm(&pcm).await;
-        }
-        if is_first {
-            let marker = json!({
-                "unix_ms": unix_now_ms(),
-                "direction": "outbound",
-                "audio_stream": {
-                    "type": "input_audio_buffer.append.started",
-                    "sample_rate_hz": 16000,
-                    "audio_ref": format!("audio://{VOICE_MIC_FILE_V2}#t_sec=0.000")
-                }
-            });
-            self.write_voice_jsonl(&marker);
-        }
-    }
-
     async fn finalize(&mut self) {
-        self.flush_pending_audio_markers();
         if let Some(mut w) = self.cua_jsonl.take() {
-            let _ = w.flush();
-        }
-        if let Some(mut w) = self.voice_jsonl.take() {
             let _ = w.flush();
         }
         if let Some(mut v) = self.cua_video.take() {
             v.close().await;
-        }
-        if let Some(mut v) = self.voice_video.take() {
-            v.close().await;
-        }
-        if let Some(mut a) = self.mic_audio.take() {
-            a.close().await;
         }
         debug!(
             session_id = %self.session_id,
@@ -590,39 +444,6 @@ async fn run_trace_worker(
         match job {
             TraceJob::CuaTurn(rec) => {
                 state.handle_cua_turn(*rec).await;
-            }
-            TraceJob::VoiceOutboundJson(val) => {
-                state.flush_pending_audio_markers();
-                let line = json!({
-                    "unix_ms": unix_now_ms(),
-                    "direction": "outbound",
-                    "event": val,
-                });
-                state.write_voice_jsonl(&line);
-            }
-            TraceJob::VoiceOutboundImage {
-                event_id,
-                jpeg_bytes,
-            } => {
-                state.handle_voice_image(event_id, jpeg_bytes).await;
-            }
-            TraceJob::VoiceOutboundMicPcm16k(pcm) => {
-                state.handle_mic_pcm16k(pcm).await;
-            }
-            TraceJob::VoiceInboundJson(val) => {
-                let is_delta = val
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t.ends_with(".delta"));
-                if !is_delta {
-                    state.flush_pending_audio_markers();
-                }
-                let line = json!({
-                    "unix_ms": unix_now_ms(),
-                    "direction": "inbound",
-                    "event": val,
-                });
-                state.write_voice_jsonl(&line);
             }
             TraceJob::Shutdown(done_tx) => {
                 state.finalize().await;
@@ -1556,61 +1377,6 @@ impl VideoStreamEncoder {
         }
     }
 }
-
-struct AudioStreamEncoder {
-    child: Child,
-    stdin: Option<ChildStdin>,
-}
-
-impl AudioStreamEncoder {
-    fn spawn(ffmpeg_bin: Option<&Path>, output_path: &Path, sample_rate_hz: u32) -> Option<Self> {
-        let bin = ffmpeg_bin?;
-        let sr = sample_rate_hz.to_string();
-        let mut child = Command::new(bin)
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "s16le",
-                "-ar",
-                &sr,
-                "-ac",
-                "1",
-                "-i",
-                "-",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "24k",
-                "-movflags",
-                "+frag_keyframe+empty_moov+default_base_moof",
-            ])
-            .arg(output_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let stdin = child.stdin.take();
-        Some(Self { child, stdin })
-    }
-
-    async fn push_pcm(&mut self, pcm_s16le: &[u8]) {
-        if let Some(pipe) = self.stdin.as_mut() {
-            if pipe.write_all(pcm_s16le).await.is_err() {
-                self.stdin = None;
-            }
-        }
-    }
-
-    async fn close(&mut self) {
-        drop(self.stdin.take());
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await;
-    }
-}
-
 pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
     for candidate in [
         "/opt/homebrew/bin/ffmpeg",
