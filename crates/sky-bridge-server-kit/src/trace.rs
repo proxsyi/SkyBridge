@@ -28,12 +28,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot};
-use tracing::{debug, info};
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
 
 pub const TRACE_SCHEMA_VERSION: u32 = 2;
 pub const CUA_VIDEO_FPS: u32 = 2;
@@ -124,16 +126,20 @@ pub struct CuaTurnTraceRecord {
     pub peer_errors: Vec<String>,
 }
 
-enum TraceJob {
-    CuaTurn(Box<CuaTurnTraceRecord>),
-    Shutdown(oneshot::Sender<()>),
-}
+// Each turn can own a JPEG and several inline images from the request history.
+const TRACE_QUEUE_CAPACITY: usize = 4;
+const ENCODER_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const ENCODER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const ENCODER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const TRACE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Non-blocking, model-agnostic per-session recorder for any Skydive Agent Server or Bridge WS session.
 #[derive(Clone)]
 pub struct SessionTracer {
     session_dir: Arc<PathBuf>,
-    tx: mpsc::UnboundedSender<TraceJob>,
+    tx: mpsc::Sender<Box<CuaTurnTraceRecord>>,
+    dropped: Arc<AtomicU64>,
+    shutdown: watch::Sender<()>,
 }
 
 impl SessionTracer {
@@ -198,34 +204,71 @@ impl SessionTracer {
             "persisting standard video-compressed Skydive trajectory session"
         );
 
-        let (tx, rx) = mpsc::unbounded_channel();
-        let dir_arc = Arc::new(session_dir.clone());
-        tokio::spawn(run_trace_worker(
-            config.session_id,
-            session_dir,
-            config.secrets_to_redact,
-            rx,
-        ));
+        let (tracer, worker) = Self::new(config.session_id, session_dir, config.secrets_to_redact);
+        // Synchronous file writes must not occupy a command runtime thread.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::Builder::new()
+            .name("session-trace".into())
+            .spawn(move || runtime.block_on(worker))?;
+        Ok(tracer)
+    }
 
-        Ok(Self {
-            session_dir: dir_arc,
+    fn new(
+        session_id: String,
+        session_dir: PathBuf,
+        secrets: Vec<String>,
+    ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = mpsc::channel(TRACE_QUEUE_CAPACITY);
+        let (shutdown, closing) = watch::channel(());
+        let tracer = Self {
+            session_dir: Arc::new(session_dir.clone()),
             tx,
-        })
+            dropped: Arc::new(AtomicU64::new(0)),
+            shutdown,
+        };
+        let worker = run_trace_worker(
+            session_id,
+            session_dir,
+            secrets,
+            rx,
+            closing,
+            tracer.dropped.clone(),
+        );
+        (tracer, worker)
     }
 
     pub fn session_dir(&self) -> &Path {
         &self.session_dir
     }
 
+    /// Drop the newest turn rather than making command execution wait for disk.
     pub fn record_cua_turn(&self, record: CuaTurnTraceRecord) {
-        let _ = self.tx.send(TraceJob::CuaTurn(Box::new(record)));
+        match self.tx.try_reserve() {
+            Ok(slot) => slot.send(Box::new(record)),
+            Err(_) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
-    /// Flush queued JSONL entries and finish writing the screen video.
+    /// Turns rejected by a full or closed queue, across all clones of this tracer.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Signal outside the data queue so even a full queue can drain and finalize.
+    /// If storage stalls, return after ten seconds and let the worker finish independently.
     pub async fn flush_and_close(&self) {
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.send(TraceJob::Shutdown(done_tx)).is_ok() {
-            let _ = done_rx.await;
+        let _ = self.shutdown.send(());
+        // Synchronous filesystem calls on the writer thread cannot be cancelled.
+        if timeout(TRACE_CLOSE_TIMEOUT, self.shutdown.closed())
+            .await
+            .is_err()
+        {
+            warn!(
+                dropped_records = self.dropped_records(),
+                "session trace close timed out; output may be incomplete"
+            );
         }
     }
 }
@@ -269,13 +312,19 @@ impl TraceWorkerState {
             let path = self.session_dir.join(CUA_TURNS_FILE_V2);
             if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
                 self.cua_jsonl = Some(BufWriter::new(file));
+            } else {
+                warn!("trace records unavailable; output incomplete");
             }
         }
         if let Some(writer) = self.cua_jsonl.as_mut() {
             if let Ok(raw) = serde_json::to_string(value) {
                 let scrubbed = redact_all_secrets(&raw, &self.secrets);
-                let _ = writeln!(writer, "{scrubbed}");
-                let _ = writer.flush();
+                if writeln!(writer, "{scrubbed}")
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    warn!("trace record write failed; output incomplete");
+                }
             }
         }
     }
@@ -287,9 +336,9 @@ impl TraceWorkerState {
         width: u32,
         height: u32,
         capture_ntp_ms: Option<i64>,
-    ) -> StoredVideoFrameRef {
+    ) -> Option<StoredVideoFrameRef> {
         if let Some(existing) = self.cua_frame_cache.get(&data_url_key) {
-            return existing.clone();
+            return Some(existing.clone());
         }
 
         if self.cua_video.is_none() {
@@ -303,7 +352,7 @@ impl TraceWorkerState {
             ));
         }
         let encoder = self.cua_video.as_mut().expect("initialized above");
-        let (frame_index, video_time_sec, file_name) = encoder.push_jpeg(jpeg_bytes).await;
+        let (frame_index, video_time_sec, file_name) = encoder.push_jpeg(jpeg_bytes).await?;
         let ntp_query = capture_ntp_ms
             .map(|ntp| format!("&ntp_ms={ntp}"))
             .unwrap_or_default();
@@ -320,7 +369,7 @@ impl TraceWorkerState {
             jpeg_bytes: jpeg_bytes.len(),
         };
         self.cua_frame_cache.insert(data_url_key, stored.clone());
-        stored
+        Some(stored)
     }
 
     async fn rewrite_image_urls_in_value(&mut self, val: &mut Value) {
@@ -342,7 +391,8 @@ impl TraceWorkerState {
                             let (w, h) = parse_jpeg_dimensions(&decoded_jpeg).unwrap_or((0, 0));
                             self.ensure_cua_frame_encoded(key, &decoded_jpeg, w, h, None)
                                 .await
-                                .video_ref
+                                .map(|frame| frame.video_ref)
+                                .unwrap_or_default()
                         } else {
                             format!("video://cua_frames.mp4#unparsed_b64_len={}", b64.len())
                         };
@@ -368,16 +418,14 @@ impl TraceWorkerState {
             (fnv1a64(&rec.frame.jpeg_bytes), rec.frame.jpeg_bytes.len())
         };
         let frame_ref = if !rec.frame.jpeg_bytes.is_empty() {
-            Some(
-                self.ensure_cua_frame_encoded(
-                    current_key,
-                    &rec.frame.jpeg_bytes,
-                    rec.frame.width,
-                    rec.frame.height,
-                    rec.frame.capture_ntp_ms,
-                )
-                .await,
+            self.ensure_cua_frame_encoded(
+                current_key,
+                &rec.frame.jpeg_bytes,
+                rec.frame.width,
+                rec.frame.height,
+                rec.frame.capture_ntp_ms,
             )
+            .await
         } else {
             None
         };
@@ -420,7 +468,9 @@ impl TraceWorkerState {
 
     async fn finalize(&mut self) {
         if let Some(mut w) = self.cua_jsonl.take() {
-            let _ = w.flush();
+            if w.flush().is_err() {
+                warn!("trace record flush failed; output incomplete");
+            }
         }
         if let Some(mut v) = self.cua_video.take() {
             v.close().await;
@@ -437,22 +487,34 @@ async fn run_trace_worker(
     session_id: String,
     session_dir: PathBuf,
     secrets: Vec<String>,
-    mut rx: mpsc::UnboundedReceiver<TraceJob>,
+    mut rx: mpsc::Receiver<Box<CuaTurnTraceRecord>>,
+    mut closing: watch::Receiver<()>,
+    dropped: Arc<AtomicU64>,
 ) {
     let mut state = TraceWorkerState::new(session_id, session_dir, secrets);
-    while let Some(job) = rx.recv().await {
-        match job {
-            TraceJob::CuaTurn(rec) => {
-                state.handle_cua_turn(*rec).await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = closing.changed() => {
+                rx.close();
+                break;
             }
-            TraceJob::Shutdown(done_tx) => {
-                state.finalize().await;
-                let _ = done_tx.send(());
-                return;
-            }
+            record = rx.recv() => match record {
+                Some(record) => state.handle_cua_turn(*record).await,
+                None => break,
+            },
         }
     }
+    while let Some(record) = rx.recv().await {
+        state.handle_cua_turn(*record).await;
+    }
     state.finalize().await;
+    let dropped_records = dropped.load(Ordering::Relaxed);
+    if dropped_records != 0 {
+        warn!(dropped_records, "session trace incomplete");
+    }
+    // Notify any remaining flush waiters after finalization.
+    drop(closing);
 }
 
 // ============================================================================
@@ -1241,6 +1303,7 @@ fn parse_single_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64
 // ============================================================================
 
 enum VideoBackend {
+    Unavailable,
     Ffmpeg {
         child: Child,
         stdin: Option<ChildStdin>,
@@ -1308,6 +1371,7 @@ impl VideoStreamEncoder {
                     "+frag_keyframe+empty_moov+default_base_moof",
                 ])
                 .arg(&mp4_path)
+                .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1329,61 +1393,100 @@ impl VideoStreamEncoder {
 
         let fallback_name = format!("{stem}.mjpeg");
         let fallback_path = session_dir.join(&fallback_name);
-        let file = OpenOptions::new()
+        let backend = match OpenOptions::new()
             .create(true)
             .append(true)
             .open(fallback_path)
-            .expect("failed opening fallback mjpeg trace file");
-        Self {
-            fps: fps.max(1),
-            next_frame_idx: 0,
-            backend: VideoBackend::MjpegPack {
+        {
+            Ok(file) => VideoBackend::MjpegPack {
                 writer: BufWriter::new(file),
                 file_name: fallback_name,
             },
+            Err(_) => {
+                warn!("trace video unavailable; output incomplete");
+                VideoBackend::Unavailable
+            }
+        };
+        Self {
+            fps: fps.max(1),
+            next_frame_idx: 0,
+            backend,
         }
     }
 
-    async fn push_jpeg(&mut self, jpeg_bytes: &[u8]) -> (u64, f64, String) {
-        let idx = self.next_frame_idx;
-        self.next_frame_idx += 1;
-        let t_sec = round3(idx as f64 / self.fps as f64);
-
+    async fn push_jpeg(&mut self, jpeg_bytes: &[u8]) -> Option<(u64, f64, String)> {
         let file_name = match &mut self.backend {
             VideoBackend::Ffmpeg {
-                stdin, file_name, ..
+                child,
+                stdin,
+                file_name,
             } => {
-                if let Some(pipe) = stdin.as_mut() {
-                    if pipe.write_all(jpeg_bytes).await.is_err() {
-                        *stdin = None;
-                    } else {
-                        let _ = pipe.flush().await;
-                    }
+                let pipe = stdin.as_mut()?;
+                let write = async {
+                    pipe.write_all(jpeg_bytes).await?;
+                    pipe.flush().await
+                };
+                if !matches!(timeout(ENCODER_WRITE_TIMEOUT, write).await, Ok(Ok(()))) {
+                    // A cancelled write may have sent part of a JPEG. Never reuse the pipe.
+                    drop(stdin.take());
+                    terminate_encoder(child).await;
+                    warn!("trace encoder write failed or timed out; video incomplete");
+                    return None;
                 }
                 file_name.clone()
             }
             VideoBackend::MjpegPack { writer, file_name } => {
-                let _ = writer.write_all(jpeg_bytes);
-                let _ = writer.flush();
+                if writer
+                    .write_all(jpeg_bytes)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    self.backend = VideoBackend::Unavailable;
+                    warn!("trace video write failed; video incomplete");
+                    return None;
+                }
                 file_name.clone()
             }
+            VideoBackend::Unavailable => return None,
         };
-
-        (idx, t_sec, file_name)
+        let idx = self.next_frame_idx;
+        self.next_frame_idx += 1;
+        Some((idx, round3(idx as f64 / self.fps as f64), file_name))
     }
 
     async fn close(&mut self) {
         match &mut self.backend {
             VideoBackend::Ffmpeg { child, stdin, .. } => {
-                drop(stdin.take());
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+                if stdin.take().is_none() {
+                    return; // Already terminated after a failed write.
+                }
+                match timeout(ENCODER_EXIT_TIMEOUT, child.wait()).await {
+                    Ok(Ok(status)) if status.success() => {}
+                    Ok(Ok(_)) => warn!("trace encoder exited unsuccessfully; video incomplete"),
+                    Ok(Err(_)) | Err(_) => {
+                        terminate_encoder(child).await;
+                        warn!("trace encoder close failed or timed out; video incomplete");
+                    }
+                }
             }
             VideoBackend::MjpegPack { writer, .. } => {
-                let _ = writer.flush();
+                if writer.flush().is_err() {
+                    warn!("trace video flush failed; video incomplete");
+                }
             }
+            VideoBackend::Unavailable => {}
         }
     }
 }
+
+async fn terminate_encoder(child: &mut Child) {
+    // Still wait if the child raced the kill and exited on its own.
+    let _ = child.start_kill();
+    if !matches!(timeout(ENCODER_REAP_TIMEOUT, child.wait()).await, Ok(Ok(_))) {
+        warn!("could not confirm trace encoder exit; video incomplete");
+    }
+}
+
 pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
     for candidate in [
         "/opt/homebrew/bin/ffmpeg",
@@ -1395,16 +1498,10 @@ pub fn resolve_ffmpeg_bin() -> Option<PathBuf> {
             return Some(p.to_path_buf());
         }
     }
-    if std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Some(PathBuf::from("ffmpeg"));
-    }
-    None
+    // Resolve PATH without launching a second, potentially stalled process.
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }))
+        .find(|path| path.is_file())
 }
 
 fn prune_old_trace_sessions(trace_root: &Path, keep_max: usize) {
@@ -1533,6 +1630,107 @@ fn format_utc_compact(unix_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn stalled_encoder() -> VideoStreamEncoder {
+        // No shell or descendants: sleep holds the read end open but never reads.
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        VideoStreamEncoder {
+            fps: CUA_VIDEO_FPS,
+            next_frame_idx: 0,
+            backend: VideoBackend::Ffmpeg {
+                stdin: child.stdin.take(),
+                child,
+                file_name: "test.mp4".into(),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_killed_and_reaped(encoder: &mut VideoStreamEncoder) {
+        use std::os::unix::process::ExitStatusExt;
+        let VideoBackend::Ffmpeg { child, stdin, .. } = &mut encoder.backend else {
+            panic!("expected child backend");
+        };
+        assert!(stdin.is_none());
+        assert_eq!(child.id(), None, "worker must reap before returning");
+        assert_eq!(child.try_wait().unwrap().unwrap().signal(), Some(9));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_encoder_write_kills_and_reaps_without_recording_a_frame() {
+        let mut encoder = stalled_encoder();
+        let oversized = vec![0; 8 * 1024 * 1024];
+        let frame = timeout(TRACE_CLOSE_TIMEOUT, encoder.push_jpeg(&oversized))
+            .await
+            .expect("blocked on encoder stdin");
+        assert!(frame.is_none());
+        assert_eq!(encoder.next_frame_idx, 0);
+        assert_killed_and_reaped(&mut encoder);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_encoder_close_kills_and_reaps_after_eof() {
+        let mut encoder = stalled_encoder();
+        timeout(TRACE_CLOSE_TIMEOUT, encoder.close())
+            .await
+            .expect("blocked waiting for encoder exit");
+        assert_killed_and_reaped(&mut encoder);
+    }
+
+    #[tokio::test]
+    async fn full_trace_queue_counts_drops_and_flushes_accepted_turns_in_order() {
+        let dir = std::env::temp_dir().join(format!("trace_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let (tracer, worker) = SessionTracer::new("test".into(), dir.clone(), vec![]);
+        let producer = tracer.clone();
+        // Leave the worker unpolled to simulate a stalled writer without timing races.
+        for turn_index in 0..TRACE_QUEUE_CAPACITY + 2 {
+            producer.record_cua_turn(CuaTurnTraceRecord {
+                unix_ms: 0,
+                task_id: 0,
+                turn_index,
+                subgoal: String::new(),
+                is_verification: false,
+                endpoint_url: String::new(),
+                frame: TraceFrameInput {
+                    width: 0,
+                    height: 0,
+                    capture_ntp_ms: None,
+                    jpeg_bytes: vec![],
+                },
+                current_data_url: String::new(),
+                request_body: Value::Null,
+                status: String::new(),
+                raw_response_content: String::new(),
+                telemetry: None,
+                client_execution_outcome: String::new(),
+                peer_errors: vec![],
+            });
+        }
+        assert_eq!(tracer.dropped_records(), 2);
+        let task = tokio::spawn(worker);
+        tracer.flush_and_close().await;
+        let lines = fs::read_to_string(dir.join(CUA_TURNS_FILE_V2)).unwrap();
+        let turns: Vec<_> = lines
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["turn_index"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(turns, (0..TRACE_QUEUE_CAPACITY as u64).collect::<Vec<_>>());
+        task.await.unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_session_with_only_retried_requests_is_not_completed() {

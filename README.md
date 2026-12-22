@@ -68,11 +68,11 @@ cargo build --release -p omni-deepseek-cascade
 
 # Supported providers: openai | gemini | anthropic | openrouter | deepseek | dashscope | local | openai-compatible
 OPENAI_API_KEY="sk-..." ./target/release/omni-deepseek-cascade \
-  --provider openai --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
+  --provider openai --host 127.0.0.1 --port 8765
 
 # Or run keyless against a local Ollama / LM Studio / vLLM server:
 ./target/release/omni-deepseek-cascade \
-  --provider local --host 127.0.0.1 --port 8765 --trace-dir ./logs/model_traces
+  --provider local --host 127.0.0.1 --port 8765
 ```
 
 Verify with `curl -s http://127.0.0.1:8765/healthz`, enter `http://127.0.0.1:8765` in **SkyBridge**, and toggle **ON**.
@@ -85,7 +85,7 @@ To log the server's own CPU, memory and WebRTC traffic, see [resource usage](doc
 
 For what happens when a connection is lost, see [lost connections](docs/reconnection.md).
 
-To keep an agent's history in the Trajectory Inspector of an app installed in `/Applications` on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
+Recording is off by default. Set `--trace-dir` or `SKY_BRIDGE_TRACE_DIR` to record screen frames and model traffic. `--no-model-trace` overrides either setting. To keep an agent's history in the Trajectory Inspector of an app installed in `/Applications` on the same Mac, use `--trace-dir "$HOME/Library/Application Support/SkyBridge/traces"`.
 
 </details>
 
