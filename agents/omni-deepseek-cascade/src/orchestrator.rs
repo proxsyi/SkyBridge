@@ -124,6 +124,17 @@ enum TrackedTaskLifecycle {
     Failed,
 }
 
+impl TrackedTaskLifecycle {
+    /// Only the caller that transitions a live task may publish its cancellation.
+    fn preempt(&mut self, next: Self) -> bool {
+        if !matches!(self, Self::Executing | Self::Paused) {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
 struct ActiveCuaRun {
     cancel: CancellationToken,
 }
@@ -322,14 +333,9 @@ impl SessionOrchestrator {
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
             }
-            if let (Some(task), Some(new_state)) = (st.current_task.as_mut(), next_lifecycle) {
-                if matches!(
-                    task.lifecycle,
-                    TrackedTaskLifecycle::Executing | TrackedTaskLifecycle::Paused
-                ) {
-                    task.lifecycle = new_state;
-                }
-            }
+            let transitioned = st.current_task.as_mut().and_then(|task| {
+                task.lifecycle.preempt(next_lifecycle?).then_some(task.task_id)
+            });
             let stopped = st
                 .current_task
                 .as_ref()
@@ -346,7 +352,7 @@ impl SessionOrchestrator {
             (
                 had_active_run,
                 force_nack_fence || had_active_run,
-                st.current_task.as_ref().map(|task| task.task_id),
+                transitioned,
                 stopped,
                 ended,
             )
@@ -559,9 +565,17 @@ impl SessionOrchestrator {
         let orch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err((code, err)) = orch.run_cua_loop(epoch, cancel).await {
-                let scrubbed = orch.config.redact(&err.to_string());
+                // Provider and parser errors may include private content. Only send fixed text.
+                let message = match code {
+                    "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
+                    "no_screen_frame" => "Screen frame unavailable.",
+                    "model_turn_failed" => "Model request failed.",
+                    "command_send_failed" => "Command delivery failed.",
+                    "task_update_failed" => "Task update failed.",
+                    _ => "Task failed.",
+                };
                 warn!(session_id = %orch.session_id, epoch, reason = code, "CUA execution loop ended with error");
-                orch.fail_task_if_current(epoch, code, &scrubbed).await;
+                orch.fail_task_if_current(epoch, code, message).await;
             }
         });
 
@@ -1144,15 +1158,11 @@ impl SessionOrchestrator {
                     consecutive_parse_error_turns += 1;
                     if consecutive_parse_error_turns >= 3 {
                         let reason = if telemetry.reply_cut_off {
-                            "the model's replies kept being cut off before a complete command"
-                                .to_owned()
+                            "Model reply cut off."
                         } else {
-                            format!(
-                                "repeated invalid og command output ({})",
-                                og_parse_errors.join(" | ")
-                            )
+                            "Invalid model command."
                         };
-                        self.fail_task_if_current(epoch, "invalid_replies", &reason)
+                        self.fail_task_if_current(epoch, "invalid_replies", reason)
                             .await;
                         return Ok(());
                     }
@@ -1300,7 +1310,7 @@ impl SessionOrchestrator {
         self.fail_task_if_current(
             epoch,
             "turn_limit",
-            &format!("reached maximum visual turn budget ({max_turns})"),
+            "Turn limit reached.",
         )
         .await;
         Ok(())
@@ -1408,9 +1418,8 @@ impl SessionOrchestrator {
         }
     }
 
-    /// `code` is a fixed word for logs. `reason` can hold model output.
-    async fn fail_task_if_current(&self, epoch: u64, code: &'static str, reason: &str) {
-        let (task_id, ended) = {
+    async fn fail_task_if_current(&self, epoch: u64, code: &'static str, reason: &'static str) {
+        let (task_id, origin, ended) = {
             let mut st = self.state.lock().await;
             if st.generation_epoch != epoch {
                 return;
@@ -1420,7 +1429,7 @@ impl SessionOrchestrator {
                 return;
             };
             task.lifecycle = TrackedTaskLifecycle::Failed;
-            (task.task_id, task.claim_end())
+            (task.task_id, task.origin_event_id.clone(), task.claim_end())
         };
         self.log_task_end(ended, "cua_task_failed", code);
 
@@ -1428,11 +1437,9 @@ impl SessionOrchestrator {
             .handle
             .update_cursor_label(HUD_STATUS_LABEL_ID, None)
             .await;
-        let _ = self.handle.finish_task(task_id, None).await;
-        let _ = self
-            .handle
-            .send_error(reason, Some("cua_execution_error"), None)
-            .await;
+        if self.handle.fail_task(task_id, origin, code, reason).await.is_err() {
+            warn!(session_id = %self.session_id, task_id, "could not deliver task failure");
+        }
         warn!(session_id = %self.session_id, task_id, reason = code, "UI task halted");
     }
 
@@ -1509,15 +1516,16 @@ impl SessionOrchestrator {
                 Some(TrackedTaskLifecycle::Cancelled),
             )
             .await;
+        let Some(task_id) = stopped.task_id else {
+            return;
+        };
         if self.state.lock().await.active_run.is_none() {
             let _ = self
                 .handle
                 .update_cursor_label(HUD_STATUS_LABEL_ID, None)
                 .await;
         }
-        if let Some(task_id) = stopped.task_id {
-            let _ = self.handle.finish_task(task_id, None).await;
-        }
+        let _ = self.handle.finish_task(task_id, None).await;
     }
 
     async fn handle_client_event_arc(self: &Arc<Self>, event: ClientEvent) -> Result<()> {
@@ -2382,6 +2390,13 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_stop_does_not_claim_a_pending_failure() {
+        let mut state = TrackedTaskLifecycle::Failed;
+        assert!(!state.preempt(TrackedTaskLifecycle::Cancelled));
+        assert_eq!(state, TrackedTaskLifecycle::Failed);
+    }
 
     #[test]
     fn parses_real_skydive_offer_notes_context_and_extracts_og_notes() {

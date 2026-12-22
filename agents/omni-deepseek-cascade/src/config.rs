@@ -3,7 +3,7 @@ use crate::providers::{
     DEFAULT_DASHSCOPE_HTTP_URL as PROVIDERS_DASHSCOPE_HTTP_URL,
 };
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{builder::TypedValueParser, Parser};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -19,7 +19,7 @@ pub const DEFAULT_FRESH_FRAME_TIMEOUT_MS: u64 = 550;
 pub const DEFAULT_SLIDING_WINDOW_IMAGES: usize = 2;
 pub const DEFAULT_JPEG_QUALITY: u8 = 85;
 pub const DEFAULT_MAX_CUA_TURNS: usize = 16;
-pub const DEFAULT_TRACE_DIR: &str = "logs/model_traces";
+pub const DEFAULT_TRACE_DIR: &str = "";
 pub const DEFAULT_TRACE_MAX_SESSIONS: usize = 30;
 
 /// Settings of the removed cloud voice model. They may still be in an old `.env` file.
@@ -192,8 +192,13 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_JSON_LOGS", default_value_t = false)]
     pub json_logs: bool,
 
-    /// Local directory for persisting video-compressed model requests & responses.
-    #[arg(long, env = "SKY_BRIDGE_TRACE_DIR", default_value = DEFAULT_TRACE_DIR)]
+    /// Opt in to recording screen frames and model requests and responses in this directory.
+    #[arg(
+        long,
+        env = "SKY_BRIDGE_TRACE_DIR",
+        default_value = DEFAULT_TRACE_DIR,
+        value_parser = clap::builder::OsStringValueParser::new().map(PathBuf::from)
+    )]
     pub trace_dir: PathBuf,
 
     /// Disable local model request/response trace persistence (`--no-model-trace`).
@@ -852,9 +857,14 @@ mod tests {
         )
         .unwrap();
 
-        let args = CliArgs::parse_from(["omni-deepseek-cascade", "--env-file", tmp.to_str().unwrap()]);
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = CliArgs::command()
+            .mut_arg("trace_dir", |arg| arg.env(None::<&str>))
+            .get_matches_from(["omni-deepseek-cascade", "--env-file", tmp.to_str().unwrap()]);
+        let args = CliArgs::from_arg_matches(&matches).unwrap();
         let cfg = AgentServerConfig::from_cli(args).unwrap();
         assert_eq!(cfg.provider, ProviderId::Anthropic);
+        assert!(cfg.trace_dir.is_none());
         assert_eq!(cfg.voice_protocol, VoiceProtocol::None);
         assert_eq!(cfg.cua_model, "claude-sonnet-4-20250514");
         assert_eq!(cfg.cua_http_url(), ProviderId::Anthropic.default_cua_http_url());

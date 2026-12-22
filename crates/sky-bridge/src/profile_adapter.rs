@@ -1,0 +1,189 @@
+//! In-process native signaling for dedicated, keyless loopback model profiles.
+use sky_bridge_agent_server::config::*;
+use sky_bridge_agent_server::orchestrator::CascadeOrchestratorBackend;
+use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
+use sky_bridge_protocol::{
+    BootstrapSessionOffer, ClientEvent, SessionCloseReason, SessionHandle, SkyBridgeAgentBackend,
+    SkyBridgeSessionHandler,
+};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
+
+static DISCOVERY: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("local discovery client")
+});
+
+// None is terminal. Registration and retirement share a lock so an offer
+// completing after a switch cannot join the replacement generation.
+pub(crate) struct Generation(Mutex<Option<Vec<Weak<Session>>>>);
+
+impl Default for Generation {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl Generation {
+    #[cfg(test)]
+    pub(crate) fn test_handle(&self) -> SessionHandle {
+        self.0.lock().unwrap().as_ref().unwrap()[0]
+            .upgrade()
+            .unwrap()
+            .handle
+            .clone()
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.0.lock().unwrap().is_none()
+    }
+    pub(crate) fn retire(&self) {
+        let sessions = self.0.lock().unwrap().take().unwrap_or_default();
+        for session in sessions.into_iter().filter_map(|s| s.upgrade()) {
+            session.stop();
+        }
+    }
+}
+
+struct Backend(Arc<Generation>, CascadeOrchestratorBackend);
+struct Session {
+    generation: Arc<Generation>,
+    handle: SessionHandle,
+    handler: Arc<dyn SkyBridgeSessionHandler>,
+    closed: tokio::sync::Mutex<bool>,
+}
+
+impl Session {
+    fn stop(self: Arc<Self>) {
+        tokio::spawn(async move {
+            let _ = tokio::join!(
+                self.handle.close_session(SessionCloseReason::ServerClosed),
+                self.on_closed("profile changed".into())
+            );
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl SkyBridgeSessionHandler for Session {
+    async fn on_event(&self, event: ClientEvent) -> anyhow::Result<()> {
+        let closed = self.closed.lock().await;
+        if *closed || self.generation.retired() {
+            return Ok(());
+        }
+        self.handler.on_event(event).await
+    }
+    async fn on_closed(&self, reason: String) -> anyhow::Result<()> {
+        let mut closed = self.closed.lock().await;
+        if *closed {
+            return Ok(());
+        }
+        *closed = true;
+        self.handler.on_closed(reason).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SkyBridgeAgentBackend for Backend {
+    async fn on_session_started(
+        &self,
+        id: String,
+        offer: BootstrapSessionOffer,
+        handle: SessionHandle,
+    ) -> anyhow::Result<Arc<dyn SkyBridgeSessionHandler>> {
+        let handler = self.1.on_session_started(id, offer, handle.clone()).await?;
+        let session = Arc::new(Session {
+            generation: self.0.clone(),
+            handle,
+            handler,
+            closed: Default::default(),
+        });
+        let mut generation = self.0 .0.lock().unwrap();
+        let Some(list) = generation.as_mut() else {
+            session.stop();
+            anyhow::bail!("profile changed");
+        };
+        list.retain(|weak| weak.strong_count() > 0);
+        list.push(Arc::downgrade(&session));
+        Ok(session)
+    }
+}
+
+pub(crate) struct Profile<'a> {
+    base: &'a str,
+    model: &'a str,
+}
+
+impl<'a> Profile<'a> {
+    pub(crate) fn parse(url: &'a str) -> Option<Self> {
+        let base = url.trim_end_matches('/');
+        let (port, path) = base.strip_prefix("http://127.0.0.1:")?.split_once("/p/")?;
+        port.parse::<u16>().ok()?;
+        let model = path.strip_suffix("/v1")?;
+        if model.is_empty()
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        {
+            return None;
+        }
+        Some(Self { base, model })
+    }
+
+    // Pin the full path and model; never retry at the origin or follow redirects.
+    pub(crate) async fn verify(&self) -> anyhow::Result<()> {
+        let mut response = DISCOVERY
+            .get(format!("{}/models", self.base))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success(), "profile unavailable");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            anyhow::ensure!(bytes.len() + chunk.len() <= 65536, "model list too large");
+            bytes.extend_from_slice(&chunk);
+        }
+        let list: serde_json::Value = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            matches!(list["data"].as_array().map(Vec::as_slice),
+            Some([item]) if item["id"].as_str() == Some(self.model)),
+            "profile mismatch"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
+        // Never inherit unrelated provider credentials or CLI dotenv settings.
+        let config = AgentServerConfig {
+            host: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::OpenAiCompatible,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::default(),
+            dashscope_http_url: format!("{}/chat/completions", self.base),
+            cua_model: self.model.to_owned(),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        // Match the standalone agent before WebRTC constructs its TLS context.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gateway = sky_bridge_agent_server::build_gateway_config(&config);
+        let backend = Backend(generation, CascadeOrchestratorBackend::new(config)?);
+        Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
+    }
+}

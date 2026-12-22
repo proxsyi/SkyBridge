@@ -32,6 +32,21 @@ impl BridgeRoutingMode {
 pub struct DynamicUpstreamTarget {
     pub mode: BridgeRoutingMode,
     pub upstream_url: String,
+    pub(crate) generation: Arc<crate::profile_adapter::Generation>,
+}
+
+impl DynamicUpstreamTarget {
+    pub fn new(mode: BridgeRoutingMode, upstream_url: String) -> Self {
+        Self { mode, upstream_url, generation: Default::default() }
+    }
+
+    pub fn switch(&mut self, mode: BridgeRoutingMode, upstream_url: String) {
+        if self.mode != mode || self.upstream_url != upstream_url {
+            std::mem::take(&mut self.generation).retire();
+        }
+        self.mode = mode;
+        self.upstream_url = upstream_url;
+    }
 }
 
 #[derive(Clone)]
@@ -132,7 +147,35 @@ async fn handle_dynamic_signaling(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let upstream_url = { state.target.read().unwrap().upstream_url.trim().to_owned() };
+    let (upstream_url, generation) = {
+        let target = state.target.read().unwrap();
+        (target.upstream_url.trim().to_owned(), target.generation.clone())
+    };
+
+    if let Some(profile) = crate::profile_adapter::Profile::parse(&upstream_url) {
+        use tower::ServiceExt;
+        if profile.verify().await.is_err() {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Profile model unavailable").into_response();
+        }
+        let Ok(router) = profile.router(generation.clone()) else {
+            return (StatusCode::SERVICE_UNAVAILABLE, "Profile adapter unavailable").into_response();
+        };
+        {
+            let current = state.target.read().unwrap();
+            if current.mode != BridgeRoutingMode::Custom || !Arc::ptr_eq(&current.generation, &generation) {
+                return StatusCode::CONFLICT.into_response();
+            }
+        }
+        let mut request = axum::http::Request::new(axum::body::Body::from(body));
+        *request.method_mut() = Method::POST;
+        *request.uri_mut() = uri;
+        *request.headers_mut() = headers;
+        let response = router.oneshot(request).await.unwrap();
+        if generation.retired() {
+            return StatusCode::CONFLICT.into_response();
+        }
+        return response;
+    }
 
     let base = upstream_url.trim_end_matches('/');
     let query_suffix = uri
