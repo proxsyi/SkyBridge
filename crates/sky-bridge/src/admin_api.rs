@@ -33,10 +33,63 @@ use tracing::{info, warn};
 pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:8766";
 pub const DEFAULT_CUSTOM_UPSTREAM_URL: &str = "http://127.0.0.1:8765";
 
+/// What kind of server a saved connection's URL was probed to be.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectionKind {
+    /// Speaks SkyBridge's own native protocol (the one the real Skydive app expects):
+    /// answers `GET /healthz` the way our bundled agent server does.
+    Native,
+    /// Answers an OpenAI-style `GET /v1/models` (or a bare `/v1` base normalized to it).
+    OpenAiCompatible,
+    /// Neither probe succeeded, or detection has not run yet (e.g. a preset saved
+    /// before this field existed).
+    #[default]
+    Unknown,
+}
+
+impl ConnectionKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::OpenAiCompatible => "OpenAI-Compatible",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Probes `base_url` to classify it, with a short timeout per probe so a dead or
+/// slow host cannot stall saving a preset. Native is checked first because our own
+/// bundled agent server also exposes OpenAI-compatible-shaped routes for the model
+/// it talks to, and the native `/healthz` route is the more specific signature.
+pub async fn detect_connection_kind(client: &reqwest::Client, base_url: &str) -> ConnectionKind {
+    let base = base_url.trim_end_matches('/');
+    let probe = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .timeout(Duration::from_millis(1500))
+            .send()
+    };
+    if let Ok(resp) = probe("/healthz").await {
+        if resp.status().is_success() {
+            return ConnectionKind::Native;
+        }
+    }
+    if let Ok(resp) = probe("/v1/models").await {
+        // Even an auth-required response proves an OpenAI-style route exists there.
+        if resp.status().is_success() || matches!(resp.status().as_u16(), 401 | 403) {
+            return ConnectionKind::OpenAiCompatible;
+        }
+    }
+    ConnectionKind::Unknown
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentServerPreset {
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: ConnectionKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +107,7 @@ impl Default for PersistedBridgeConfig {
             presets: vec![AgentServerPreset {
                 name: "Local Default Server (127.0.0.1:8765)".to_owned(),
                 url: "http://127.0.0.1:8765".to_owned(),
+                kind: ConnectionKind::Native,
             }],
         }
     }
@@ -303,9 +357,11 @@ async fn handle_switch(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| clean.clone());
+            let kind = detect_connection_kind(&state.probe_client, &clean).await;
             cfg.presets.push(AgentServerPreset {
                 name: label,
                 url: clean,
+                kind,
             });
         }
     }
@@ -398,9 +454,11 @@ async fn handle_presets(
                     .name
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| clean_url.clone());
+                let kind = detect_connection_kind(&state.probe_client, &clean_url).await;
                 cfg.presets.push(AgentServerPreset {
                     name,
                     url: clean_url,
+                    kind,
                 });
             }
         }
@@ -692,4 +750,54 @@ pub async fn spawn_admin_server(
         let _ = axum::serve(listener, router).await;
     });
     Ok(local_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::Router;
+
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn detects_native_openai_compatible_and_unreachable_servers() {
+        let client = reqwest::Client::new();
+
+        let native = serve(Router::new().route("/healthz", get(|| async { "ok" }))).await;
+        assert_eq!(
+            detect_connection_kind(&client, &native).await,
+            ConnectionKind::Native
+        );
+
+        let openai = serve(Router::new().route("/v1/models", get(|| async { "{\"data\":[]}" }))).await;
+        assert_eq!(
+            detect_connection_kind(&client, &openai).await,
+            ConnectionKind::OpenAiCompatible
+        );
+
+        // A server that requires auth on /v1/models still proves an OpenAI-style route exists.
+        let needs_auth = serve(Router::new().route(
+            "/v1/models",
+            get(|| async { StatusCode::UNAUTHORIZED }),
+        ))
+        .await;
+        assert_eq!(
+            detect_connection_kind(&client, &needs_auth).await,
+            ConnectionKind::OpenAiCompatible
+        );
+
+        // Nothing listening on this port: neither probe can succeed.
+        assert_eq!(
+            detect_connection_kind(&client, "http://127.0.0.1:1").await,
+            ConnectionKind::Unknown
+        );
+    }
 }
