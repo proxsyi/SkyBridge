@@ -2,5 +2,6 @@
 
 ## Unreleased
 
+- The reference agent no longer records sessions by default. Set `--trace-dir` or `SKY_BRIDGE_TRACE_DIR` to opt in. If storage falls behind, the recorder keeps up to four pending turns, skips new turns without delaying commands, and reports the drop count at shutdown. Stalled video encoders are terminated, and session close waits at most ten seconds for the recorder before warning that output may be incomplete.
 - Added `--check-model` to check vision and action support with a generated image, without running commands.
 - OpenAI-compatible servers can now return a single JSON reply. For streaming replies, separate events with a blank line. SkyBridge waits for the complete event before forwarding commands so a late error field can stop them.
