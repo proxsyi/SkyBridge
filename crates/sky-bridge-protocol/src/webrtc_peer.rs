@@ -67,6 +67,8 @@ pub(crate) struct SessionInner {
     stop_writes: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     stall_write: bool,
+    #[cfg(test)]
+    capture_writes: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub(crate) next_batch_seq: AtomicU64,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
@@ -135,6 +137,10 @@ pub fn parse_offer_video_ssrc(offer_sdp: &str) -> Option<u32> {
     fallback_ssrc
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("command batch aborted before registration")]
+pub(crate) struct TurnPreempted;
+
 impl SessionInner {
     /// Closes the connection and drops its callbacks. They hold this session, which holds the
     /// connection, so without this no session would ever leave memory.
@@ -202,6 +208,11 @@ impl SessionInner {
     }
 
     async fn write_text(&self, json: String) -> Result<()> {
+        #[cfg(test)]
+        if let Some(tx) = &self.capture_writes {
+            tx.send(json)?;
+            return Ok(());
+        }
         let write = async {
             #[cfg(test)]
             if self.stall_write {
@@ -252,10 +263,25 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
+        self.send_for_turn(updates, wait_for_results, times, None)
+            .await
+    }
+
+    pub(crate) fn abort_epoch(&self) -> u64 {
+        self.abort_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn send_for_turn(
+        &self,
+        updates: Vec<CommandUpdate>,
+        wait_for_results: bool,
+        times: Option<Arc<TurnCommandTimes>>,
+        turn_epoch: Option<u64>,
+    ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
         }
-        let epoch = self.abort_epoch.load(Ordering::Acquire);
+        let epoch = turn_epoch.unwrap_or_else(|| self.abort_epoch());
         self.wait_dc_open().await?;
 
         let expected_ids: Vec<String> = updates
@@ -278,9 +304,21 @@ impl SessionInner {
                         }
                 )
             });
-        if !register {
-            // An abort must see a queued Begin even while another send is in progress.
+        // Track Begin early for interruption. Claim a standalone discard here too:
+        // a later abort must not replace its queued cancellation behind close.
+        let early = !register
+            && (turn_epoch.is_none()
+                || updates.iter().all(|u| {
+                    matches!(
+                        u,
+                        CommandUpdate::Begin { .. } | CommandUpdate::Cancelled { .. }
+                    )
+                }));
+        if early {
             let mut begins = self.in_flight_begins.lock().await;
+            if turn_epoch.is_some() && self.abort_epoch() != epoch {
+                return Err(TurnPreempted.into());
+            }
             Self::track_begins(&mut begins, &updates);
         }
 
@@ -292,16 +330,20 @@ impl SessionInner {
         }
         // Decide admission before consuming a sequence number or changing cleanup state.
         // A queued cancellation or release must still be able to use the next number.
-        let (begins, registration) = if register {
+        let (begins, registration) = if !early {
             let begins = self.in_flight_begins.lock().await;
             if self.abort_epoch.load(Ordering::Acquire) != epoch {
-                bail!("command batch aborted before registration");
+                return Err(TurnPreempted.into());
             }
-            let pending = self.pending_batches.lock().await;
-            if self.closed.load(Ordering::Acquire) {
+            let pending = if register {
+                Some(self.pending_batches.lock().await)
+            } else {
+                None
+            };
+            if self.closed.load(Ordering::Acquire) && !cleanup {
                 bail!("WebRTC session closed before command registration");
             }
-            (Some(begins), Some(pending))
+            (Some(begins), pending)
         } else {
             (None, None)
         };
@@ -430,12 +472,21 @@ impl SessionInner {
     }
 
     pub(crate) async fn abort_in_flight(&self) -> Result<()> {
+        self.abort_turn(None).await
+    }
+
+    pub(crate) async fn abort_turn(&self, expected: Option<u64>) -> Result<()> {
         let unfinished: Vec<String> = {
             let mut begins = self.in_flight_begins.lock().await;
+            if expected.is_some_and(|epoch| epoch != self.abort_epoch()) {
+                return Ok(());
+            }
+            let mut pending = self.pending_batches.lock().await;
             // Claim pending terminals before queuing their cancellations.
             self.abort_epoch.fetch_add(1, Ordering::AcqRel);
             let list: Vec<String> = begins.iter().cloned().collect();
             begins.clear();
+            pending.clear();
             list
         };
         let need_release = {
@@ -460,8 +511,6 @@ impl SessionInner {
                 command: CommandPayload::Release {},
             });
         }
-
-        self.pending_batches.lock().await.clear();
 
         if !updates.is_empty() && self.dc_open.load(Ordering::Acquire) {
             if let Err(err) = self.send_command_updates(updates, false, None).await {
@@ -994,6 +1043,8 @@ pub async fn accept_webrtc_session(
         stop_writes: tokio::sync::watch::channel(false).0,
         #[cfg(test)]
         stall_write: false,
+        #[cfg(test)]
+        capture_writes: None,
         next_batch_seq: AtomicU64::new(1), // 1-indexed
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
@@ -1850,6 +1901,7 @@ mod session_end_tests {
             dc_send_lock: Mutex::new(()),
             stop_writes: tokio::sync::watch::channel(false).0,
             stall_write: false,
+            capture_writes: None,
             next_batch_seq: AtomicU64::new(2),
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
@@ -1863,6 +1915,103 @@ mod session_end_tests {
             closed: AtomicBool::new(false),
         });
         inner
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_preserves_discard_queued_before_close() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = handle.new_og_turn_streamer(10);
+        turn.push_delta("text abc").await.unwrap();
+        let guard = inner.dc_send_lock.lock().await;
+        let mut discard = Box::pin(turn.discard_partial_line());
+        assert!(futures_util::poll!(&mut discard).is_pending());
+        let mut close = Box::pin(close_session_inner(
+            &inner,
+            SessionCloseReason::ClientClosed,
+        ));
+        assert!(futures_util::poll!(&mut close).is_pending());
+        let mut abort = Box::pin(handle.abort_in_flight());
+        let first = futures_util::poll!(&mut abort);
+        drop(guard);
+        discard.await.unwrap();
+        if first.is_pending() {
+            let _ = abort.await;
+        }
+        assert!(close.await.unwrap());
+        let mut ops = Vec::new();
+        while let Ok(json) = writes.try_recv() {
+            let packet: serde_json::Value = serde_json::from_str(&json).unwrap();
+            ops.push(packet["updates"][0]["op"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(ops, ["begin", "delta", "cancelled"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_does_not_count_a_rejected_ready() {
+        let inner = open_test_session().await;
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = handle.new_og_turn_streamer(10);
+        let guard = inner.dc_send_lock.lock().await;
+        let mut send = Box::pin(turn.push_delta("inspect\n"));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        handle.abort_in_flight().await.unwrap();
+        drop(guard);
+        let count = send.await.unwrap();
+        let summary = turn.finish_with_timeout(Duration::ZERO).await.unwrap();
+        assert!(summary.was_interrupted);
+        assert_eq!((count, summary.emitted_commands), (0, 0));
+        close_session_inner(&inner, SessionCloseReason::ClientClosed)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_stream_cannot_resume_or_abort_new_work() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut old = handle.new_og_turn_streamer(10);
+        let delayed = old.abort_on_failure();
+        old.push_delta("inspect\ntext a").await.unwrap();
+        handle.abort_in_flight().await.unwrap();
+        let mut fresh = handle.new_og_turn_streamer(20);
+        // A cancelled provider can return after the replacement has already started.
+        delayed.await.unwrap();
+        assert_eq!(fresh.push_delta("inspect\n").await.unwrap(), 1);
+        let _ = old.push_delta("b").await;
+        let _ = old.push_delta("\ninspect\n").await;
+        old.abort().await.unwrap();
+
+        let mut ops = Vec::new();
+        while let Ok(json) = writes.try_recv() {
+            let packet: serde_json::Value = serde_json::from_str(&json).unwrap();
+            ops.push((
+                packet["batch_seq"].as_u64().unwrap(),
+                packet["updates"][0]["op"].as_str().unwrap().to_owned(),
+            ));
+        }
+        let expected = [
+            (2, "ready"),
+            (3, "begin"),
+            (4, "delta"),
+            (5, "cancelled"),
+            (6, "ready"),
+        ];
+        assert_eq!(ops, expected.map(|(seq, op)| (seq, op.to_owned())));
+        assert!(inner.pending_batches.lock().await.contains_key(&6));
+        close_session_inner(&inner, SessionCloseReason::ClientClosed)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

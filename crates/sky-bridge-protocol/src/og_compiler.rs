@@ -64,12 +64,14 @@ pub struct OgTurnStreamer {
     next_local_idx: u64,
     turn_prefix: String,
     command_times: Arc<TurnCommandTimes>,
+    abort_epoch: u64,
 }
 
 impl OgTurnStreamer {
     pub fn new(handle: SessionHandle, capture_ntp_ms: i64) -> Self {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         Self {
+            abort_epoch: handle.inner.abort_epoch(),
             handle,
             capture_ntp_ms,
             line_buf: String::new(),
@@ -94,19 +96,40 @@ impl OgTurnStreamer {
         Arc::clone(&self.command_times)
     }
 
-    /// Sends the start of a command, or whole commands that the client answers.
-    async fn send_timed(
-        &self,
+    fn interrupted(&self) -> bool {
+        self.handle.inner.abort_epoch() != self.abort_epoch
+    }
+
+    /// Count only updates admitted by the transport. A successful no-wait write
+    /// has no receiver, whereas a preempted write never reached the wire.
+    async fn send_updates(
+        &mut self,
         updates: Vec<CommandUpdate>,
-        wait_for_results: bool,
-    ) -> Result<Option<oneshot::Receiver<CommandBatchOutcome>>> {
-        let times = Some(self.command_times());
-        let (_seq, rx) = self
+        wait: bool,
+        timed: bool,
+    ) -> Result<usize> {
+        let n = updates.len();
+        let times = timed.then(|| self.command_times());
+        match self
             .handle
             .inner
-            .send_command_updates(updates, wait_for_results, times)
-            .await?;
-        Ok(rx)
+            .send_for_turn(updates, wait, times, Some(self.abort_epoch))
+            .await
+        {
+            Ok((_, rx)) => {
+                if let Some(rx) = rx {
+                    self.pending_outcomes.push(rx);
+                    self.emitted_commands += n;
+                }
+                Ok(n)
+            }
+            Err(error) if error.is::<crate::webrtc_peer::TurnPreempted>() => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn send_partial(&mut self, update: CommandUpdate) -> Result<usize> {
+        self.send_updates(vec![update], false, false).await
     }
 
     fn alloc_command_id(&mut self) -> String {
@@ -117,7 +140,7 @@ impl OgTurnStreamer {
 
     /// Feed an incremental SSE `delta.content` string chunk and immediately stream any `begin`/`delta`/`ready` updates.
     pub async fn push_delta(&mut self, chunk: &str) -> Result<usize> {
-        if chunk.is_empty() {
+        if chunk.is_empty() || self.interrupted() {
             return Ok(0);
         }
         let mut updates_sent = 0usize;
@@ -153,33 +176,33 @@ impl OgTurnStreamer {
             let new_id = self.alloc_command_id();
             self.active_typing_id = Some(new_id.clone());
             self.active_typing_sent_bytes = 0;
-            self.send_timed(
-                vec![CommandUpdate::Begin {
-                    command_id: new_id.clone(),
-                    command_type: "computer.text".to_string(),
-                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                    preview: None,
-                }],
-                false,
-            )
-            .await?;
-            count += 1;
+            count += self
+                .send_updates(
+                    vec![CommandUpdate::Begin {
+                        command_id: new_id.clone(),
+                        command_type: "computer.text".to_string(),
+                        input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                        preview: None,
+                    }],
+                    false,
+                    true,
+                )
+                .await?;
             new_id
         };
 
         if rest.len() > self.active_typing_sent_bytes {
             let delta_slice = rest[self.active_typing_sent_bytes..].to_string();
             self.active_typing_sent_bytes = rest.len();
-            self.handle
-                .send_command_updates_nowait(vec![CommandUpdate::Delta {
+            count += self
+                .send_partial(CommandUpdate::Delta {
                     command_id: cmd_id,
                     field: "text".to_string(),
                     append: Some(delta_slice),
                     points: None,
                     input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                }])
+                })
                 .await?;
-            count += 1;
         }
 
         Ok(count)
@@ -198,35 +221,31 @@ impl OgTurnStreamer {
             {
                 let rem = full_text[self.active_typing_sent_bytes..].to_string();
                 if !rem.is_empty() {
-                    self.handle
-                        .send_command_updates_nowait(vec![CommandUpdate::Delta {
+                    sent += self
+                        .send_partial(CommandUpdate::Delta {
                             command_id: cmd_id.clone(),
                             field: "text".to_string(),
                             append: Some(rem),
                             points: None,
                             input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                        }])
+                        })
                         .await?;
-                    sent += 1;
                 }
             }
             self.active_typing_sent_bytes = 0;
 
-            if let Some(rx) = self
-                .send_timed(
+            sent += self
+                .send_updates(
                     vec![CommandUpdate::Ready {
                         command_id: cmd_id,
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: CommandPayload::Text { text: full_text },
                     }],
                     true,
+                    true,
                 )
-                .await?
-            {
-                self.pending_outcomes.push(rx);
-            }
-            self.emitted_commands += 1;
-            return Ok(sent + 1);
+                .await?;
+            return Ok(sent);
         }
 
         let Some(compiled) = compile_og_line(raw_line)? else {
@@ -253,13 +272,8 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: payload,
                     });
-                    self.emitted_commands += 1;
                 }
-                let n = updates.len();
-                if let Some(rx) = self.send_timed(updates, true).await? {
-                    self.pending_outcomes.push(rx);
-                }
-                Ok(n)
+                self.send_updates(updates, true, true).await
             }
         }
     }
@@ -270,27 +284,25 @@ impl OgTurnStreamer {
         self.line_buf.clear();
         self.active_typing_sent_bytes = 0;
         if let Some(command_id) = self.active_typing_id.take() {
-            self.handle
-                .send_command_updates_nowait(vec![CommandUpdate::Cancelled {
-                    command_id,
-                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                }])
-                .await?;
+            self.send_partial(CommandUpdate::Cancelled {
+                command_id,
+                input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+            })
+            .await?;
         }
         Ok(())
     }
 
-    pub async fn abort(mut self) -> Result<()> {
-        if let Some(cmd_id) = self.active_typing_id.take() {
-            let _ = self
-                .handle
-                .send_command_updates(vec![CommandUpdate::Cancelled {
-                    command_id: cmd_id,
-                    input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
-                }])
-                .await?;
-        }
-        self.handle.abort_in_flight().await
+    /// Capture cleanup before finishing the stream. A delayed failure must not
+    /// cancel a replacement turn that began after a session interruption.
+    pub fn abort_on_failure(&self) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let handle = self.handle.clone();
+        let epoch = self.abort_epoch;
+        async move { handle.inner.abort_turn(Some(epoch)).await }
+    }
+
+    pub async fn abort(self) -> Result<()> {
+        self.abort_on_failure().await
     }
 
     pub async fn finish(self) -> Result<OgTurnSummary> {
@@ -298,7 +310,9 @@ impl OgTurnStreamer {
     }
 
     pub async fn finish_with_timeout(mut self, timeout: Duration) -> Result<OgTurnSummary> {
-        if !self.line_buf.trim().is_empty() || self.active_typing_id.is_some() {
+        if !self.interrupted()
+            && (!self.line_buf.trim().is_empty() || self.active_typing_id.is_some())
+        {
             let trailing = std::mem::take(&mut self.line_buf);
             if self.active_typing_id.is_none()
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
@@ -346,6 +360,10 @@ impl OgTurnStreamer {
             }
         }
 
+        if self.handle.inner.abort_epoch() != self.abort_epoch {
+            summary.was_interrupted = true;
+            summary.model_signaled_finish = false;
+        }
         Ok(summary)
     }
 }
