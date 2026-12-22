@@ -19,6 +19,18 @@ cargo build --release -p omni-deepseek-cascade
 
 Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
 
+## Saved loopback profiles
+
+Speech is off by default. To opt in for one saved profile, quit the menu app and its bridge, then launch the menu executable with the exact saved base URL (no trailing slash):
+
+```sh
+SKY_BRIDGE_SPEECH_PROFILE_URL=http://127.0.0.1:8181/p/local/v1 /Applications/SkyBridge.app/Contents/MacOS/SkyBridgeMenuBar
+```
+
+Use a trusted endpoint: the selected model receives transcripts, and a service behind that URL may forward them remotely. Consent follows the URL, not the identity of the service listening there. Other URLs remain typed-only in the embedded adapter. Restart without the variable to turn speech off. This setting does not change official forwarding or the standalone agent.
+
+Use macOS 26 or newer and build with SDK 26 or newer. The bridge only looks beside its own executable for `sky-bridge-speech`. With speech selected, a missing or non-executable helper prevents that profile from connecting. Older SDKs build a typed-only app. Model discovery does not test speech recognition.
+
 **Changed: cloud voice was removed**
 
 The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are spoken replies. This is a breaking change. Each session now uses one main model, and voice is off unless you turn on on-device speech.

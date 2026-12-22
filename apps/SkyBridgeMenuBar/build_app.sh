@@ -38,6 +38,16 @@ else
   echo "Warning: $BRIDGE_BIN not found; build sky-bridge first for a self-contained .app bundle." >&2
 fi
 
+# Older SDKs still support typed sessions. Never reuse a stale speech executable.
+SPEECH_BIN="$HELPERS_DIR/sky-bridge-speech"
+rm -f "$SPEECH_BIN"
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+if (( ${SDK_VERSION%%.*} >= 26 )); then
+  "$REPO_ROOT/scripts/build_speech_helper.sh" "$SPEECH_BIN"
+else
+  echo "Building without local speech: macOS SDK 26 or newer required." >&2
+fi
+
 # 3. Compile SwiftUI / AppKit / AVFoundation / ServiceManagement menu bar & trajectory app
 # Explicitly pin deployment target to macOS 14.0 so the .dmg runs across Sonoma / Sequoia / Tahoe+.
 ARCH="$(uname -m)"
@@ -62,7 +72,7 @@ chmod +x "$MACOS_DIR/SkyBridgeMenuBar"
 # 3.5 Verify every bundled Mach-O binary is 100% self-contained (zero Homebrew/local dylib leaks)
 echo "Verifying bundled binaries have zero external non-system dylib dependencies..."
 DYLIB_LEAKS=""
-for bin in "$MACOS_DIR/SkyBridgeMenuBar" "$HELPERS_DIR/sky-bridge"; do
+for bin in "$MACOS_DIR/SkyBridgeMenuBar" "$HELPERS_DIR/sky-bridge" "$SPEECH_BIN"; do
   [[ -x "$bin" ]] || continue
   BAD_DEPS="$(/usr/bin/otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@rpath/|@executable_path/|@loader_path/)' || true)"
   if [[ -n "$BAD_DEPS" ]]; then
@@ -80,6 +90,9 @@ echo "OK: all bundled binaries only reference Apple system libraries."
 # 4. Optional explicit Developer ID code signing (for distribution DMG + notarization)
 if [[ -n "${SKY_BRIDGE_SIGN_IDENTITY:-}" ]]; then
   echo "Signing inner helper and .app bundle with '$SKY_BRIDGE_SIGN_IDENTITY' (Hardened Runtime) ..."
+  if [[ -x "$SPEECH_BIN" ]]; then
+    /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$SPEECH_BIN"
+  fi
   if [[ -x "$HELPERS_DIR/sky-bridge" ]]; then
     /usr/bin/codesign --force --options runtime --timestamp --sign "$SKY_BRIDGE_SIGN_IDENTITY" "$HELPERS_DIR/sky-bridge"
   fi
