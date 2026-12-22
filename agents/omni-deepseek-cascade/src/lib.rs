@@ -1328,7 +1328,7 @@ mod tests {
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
 
         // An already finished goal is accepted on the second look, and then silence fails.
-        for (prompt, requests) in [("Already done", 5), ("Say nothing", 8)] {
+        for (prompt, requests) in [("Already done", 5), ("Say nothing", 8), ("Next goal", 11)] {
             sim.send_text_prompt(prompt).await.unwrap();
             for i in 0..100 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1344,6 +1344,7 @@ mod tests {
         let bodies = bodies.lock().await;
         assert!(!bodies[5].contains("finish not accepted yet"), "notice leaked");
         assert!(bodies[7].contains("contained no command"));
+        assert!(!bodies[8].contains("contained no command"), "notice leaked");
         let mut events = sim.server_events_rx.lock().await;
         let mut failed = false;
         while let Ok(event) = events.try_recv() {

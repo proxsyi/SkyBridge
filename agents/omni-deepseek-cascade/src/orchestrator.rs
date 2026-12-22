@@ -1,7 +1,7 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, EMPTY_REPLY_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
@@ -1244,13 +1244,6 @@ impl SessionOrchestrator {
                         peer_errors: turn_peer_errors,
                     });
                 }
-                if asked_to_confirm_finish {
-                    // The request for a second look is settled, so it must not reach the next task.
-                    let mut st = self.state.lock().await;
-                    if let Some(history) = st.cua_history.as_mut() {
-                        history.replace_outcome(UNACTED_FINISH_NOTICE, "finish checked again");
-                    }
-                }
                 match self
                     .advance_subgoal_or_wait_utterance(epoch, &cua_frame, user_prompt, data_url, &cancel)
                     .await
@@ -1360,15 +1353,11 @@ impl SessionOrchestrator {
                         return Ok(());
                     }
                     // Silence before any command is not success. A spoken request may still be
-                    // unfinished, so those keep the behaviour below.
+                    // unfinished, so those wait below before failing.
                     if !st.current_task.as_ref().is_some_and(|t| t.voice_triggered) {
                         if consecutive_empty_turns >= 3 {
                             drop(st);
-                            self.fail_task_if_current(
-                                epoch,
-                                "the model did not run any command for this goal",
-                            )
-                            .await;
+                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
                             return Ok(());
                         }
                         if let Some(history) = st.cua_history.as_mut() {
@@ -1400,6 +1389,10 @@ impl SessionOrchestrator {
                             subgoal_turn_count = 0;
                             asked_to_confirm_finish = false;
                             continue;
+                        }
+                        SubGoalTransition::AllDone if !commands_sent => {
+                            self.fail_task_if_current(epoch, NOTHING_RAN_REASON).await;
+                            return Ok(());
                         }
                         SubGoalTransition::AllDone => {
                             self.complete_task_if_current(epoch).await?;
@@ -2719,11 +2712,7 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
-/// Shown to the model after a reply with no command, before any command has run.
-const EMPTY_REPLY_NOTICE: &str = "your reply contained no command, so nothing happened. Reply with at least one command";
-
-/// Shown to the model when it reports success before running any command.
-const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no command has been run for this goal. Look at the current screen again. If the goal still needs an action, do it now; output finish only if the screen already shows the finished result";
+const NOTHING_RAN_REASON: &str = "the model did not run any command for this goal";
 
 /// Shown to the model on the turn after a cut-off reply.
 const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
