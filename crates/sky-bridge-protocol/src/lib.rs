@@ -442,7 +442,8 @@ impl SessionHandle {
     }
 
     pub async fn close_session(&self, reason: SessionCloseReason) -> Result<()> {
-        close_session_inner(&self.inner, reason).await
+        close_session_inner(&self.inner, reason).await?;
+        Ok(())
     }
 }
 
