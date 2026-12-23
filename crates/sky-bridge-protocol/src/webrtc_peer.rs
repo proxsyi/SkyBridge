@@ -280,7 +280,7 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
         turn_epoch: Option<u64>,
-        submission: Option<&crate::named_app::LocalInput>,
+        submission: Option<(&crate::named_app::LocalInput, &crate::named_app::Target)>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
@@ -364,17 +364,20 @@ impl SessionInner {
         };
         // Recheck after waiting for the send queue. A correction may have
         // revoked submission while the preceding packet was on the wire.
-        if submission.is_some_and(crate::named_app::LocalInput::revoked) {
+        if submission.is_some_and(|(input, target)| {
+            input.revoked() || (input.dictation.is_some() && !target.dictation_focus())
+        }) {
             return Err(crate::named_app::InputBlocked.into());
         }
-        let strict_text = submission.is_some()
-            && matches!(
-                updates.as_slice(),
-                [CommandUpdate::Ready {
-                    command: CommandPayload::Text { .. },
-                    ..
-                }]
-            );
+        let strict_text = submission.is_some_and(|(input, _)| input.dictation.is_some())
+            || submission.is_some()
+                && matches!(
+                    updates.as_slice(),
+                    [CommandUpdate::Ready {
+                        command: CommandPayload::Text { .. },
+                        ..
+                    }]
+                );
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
         let rx = registration.map(|mut pending| {
             let (tx, rx) = oneshot::channel();
@@ -2200,6 +2203,98 @@ mod session_end_tests {
         )
         .await
         .unwrap();
+    }
+
+    const DICTATION: &str =
+        "In Hermes, move down two lines then type \"Ready,  José!\" but do not send.";
+
+    fn hermes_foreground() -> Option<(String, String)> {
+        Some(("Hermes".into(), "com.nousresearch.hermes".into()))
+    }
+
+    #[tokio::test]
+    async fn multistep_dictation_requires_exact_edit_after_navigation() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal(DICTATION);
+        let request = crate::named_app::classify_task(
+            DICTATION.into(),
+            hermes_foreground,
+            Arc::new(crate::named_app::DraftRules),
+        )
+        .await
+        .unwrap();
+        let turn = |capture| {
+            crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
+                .with_local_request(&request, Some(capture - 1))
+        };
+        for capture in [10, 20] {
+            let mut step = turn(capture);
+            assert_eq!(step.push_delta("press down\n").await.unwrap(), 1);
+            let packet: serde_json::Value =
+                serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+            assert_eq!(packet["updates"][0]["command"]["key"], "down");
+            text_result(
+                &inner,
+                &packet,
+                packet["updates"][0]["command_id"].as_str().unwrap(),
+            )
+            .await;
+            assert!(step.finish().await.unwrap().ran_action);
+        }
+        let mut early = turn(30);
+        early.push_delta("finish\n").await.unwrap();
+        assert!(!early.finish().await.unwrap().model_signaled_finish);
+        let mut edit = turn(40);
+        assert_eq!(edit.push_delta("text Ready,  José!\n").await.unwrap(), 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(packet["updates"][0]["command"]["text"], "Ready,  José!");
+        text_result(
+            &inner,
+            &packet,
+            packet["updates"][0]["command_id"].as_str().unwrap(),
+        )
+        .await;
+        assert!(edit.finish().await.unwrap().ran_action);
+        let mut done = turn(50);
+        done.push_delta("finish\n").await.unwrap();
+        assert!(done.finish().await.unwrap().model_signaled_finish);
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn multistep_dictation_no_wrong_app_fallback() {
+        let (inner, mut writes, turn) = local_task(DICTATION).await;
+        assert!(turn(20).push_delta("press down\n").await.is_err());
+        assert!(turn(20).push_delta("text Ready,  José!\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn multistep_dictation_no_replay_after_steering() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal(DICTATION);
+        let turn = || {
+            crate::OgTurnStreamer::for_task(handle.clone(), 20, policy.clone(), None)
+                .with_local_target(DICTATION, hermes_foreground)
+        };
+        assert_eq!(turn().push_delta("press down\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        policy.revoke_submission();
+        assert!(turn().push_delta("press down\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
     }
 
     #[tokio::test]

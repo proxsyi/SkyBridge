@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Guard ordered Hermes dictation on the same Mac: a finalized request such as `In Hermes, move down two lines then type "Ready" but do not send` needs matching arrow and exact text receipts. Moving alone no longer satisfies this form. No app switching or submission is permitted.
+
 - Let local speech finish over steady, lower-level background sound without waiting for silence. Keep brief pauses in the same utterance and suppress immediate reactivation by the same noise.
 
 - Stop custom model tasks on first-output or mid-stream timeouts instead of retrying a stalled request or waiting through keepalives. Report the failure, discard unfinished commands and request input cleanup without replaying actions.

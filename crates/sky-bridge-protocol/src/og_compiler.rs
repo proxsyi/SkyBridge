@@ -61,7 +61,7 @@ pub struct OgTurnStreamer {
     passive_ids: Vec<String>,
     model_signaled_finish: bool,
     pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
-    pending_text: Option<(u64, String)>,
+    pending_receipt: Option<(u64, String)>,
     next_local_idx: u64,
     turn_prefix: String,
     command_times: Arc<TurnCommandTimes>,
@@ -90,7 +90,7 @@ impl OgTurnStreamer {
             passive_ids: Vec::new(),
             model_signaled_finish: false,
             pending_outcomes: Vec::new(),
-            pending_text: None,
+            pending_receipt: None,
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
             command_times: Arc::default(),
@@ -190,7 +190,7 @@ impl OgTurnStreamer {
         let submission = self
             .target
             .as_ref()
-            .filter(|target| target.submitting())
+            .filter(|target| target.submitting() || self.policy.local_input.dictation.is_some())
             .filter(|_| {
                 matches!(
                     updates.as_slice(),
@@ -200,13 +200,18 @@ impl OgTurnStreamer {
                     }]
                 )
             })
-            .map(|_| self.policy.local_input.as_ref());
-        let text_id = match updates.as_slice() {
+            .map(|target| (self.policy.local_input.as_ref(), target));
+        let receipt_id = match updates.as_slice() {
             [CommandUpdate::Ready {
                 command_id,
                 command: CommandPayload::Text { .. },
                 ..
             }] if submission.is_some() => Some(command_id.clone()),
+            [CommandUpdate::Ready { command_id, .. }]
+                if self.policy.local_input.dictation.is_some() =>
+            {
+                Some(command_id.clone())
+            }
             _ => None,
         };
         match self
@@ -217,8 +222,8 @@ impl OgTurnStreamer {
         {
             Ok((seq, rx)) => {
                 if let Some(rx) = rx {
-                    if let Some(id) = text_id {
-                        self.pending_text = Some((seq, id));
+                    if let Some(id) = receipt_id {
+                        self.pending_receipt = Some((seq, id));
                     }
                     self.pending_outcomes.push(rx);
                     self.emitted_commands += n;
@@ -376,6 +381,10 @@ impl OgTurnStreamer {
                     return Ok(0);
                 }
                 self.policy.check_line(raw_line, &payloads)?;
+                anyhow::ensure!(
+                    self.policy.local_input.dictation.is_none() || self.target.is_some(),
+                    crate::named_app::InputBlocked
+                );
                 if let Some(guardian) = &self.guardian {
                     crate::guardian::check(
                         &self.handle,
@@ -478,16 +487,17 @@ impl OgTurnStreamer {
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut text_succeeded = false;
+        let mut receipt_succeeded = false;
         for rx in self.pending_outcomes {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
             }
             if let Ok(Ok(outcome)) = tokio::time::timeout(rem, rx).await {
-                if let (Some((seq, id)), [item]) = (&self.pending_text, outcome.results.as_slice())
+                if let (Some((seq, id)), [item]) =
+                    (&self.pending_receipt, outcome.results.as_slice())
                 {
-                    text_succeeded = *seq == outcome.batch_seq
+                    receipt_succeeded = *seq == outcome.batch_seq
                         && *id == item.command_id
                         && matches!(item.status.as_str(), "succeeded" | "completed" | "ok")
                         && item.code.is_none()
@@ -503,8 +513,8 @@ impl OgTurnStreamer {
                     }
                     // Missing status is tolerated by legacy peers but cannot
                     // establish execution of a draft awaiting submission.
-                    summary.ran_action |= if self.pending_text.is_some() {
-                        text_succeeded
+                    summary.ran_action |= if self.pending_receipt.is_some() {
+                        receipt_succeeded
                     } else {
                         matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
                             && !self.passive_ids.contains(&item.command_id)
@@ -518,9 +528,21 @@ impl OgTurnStreamer {
             summary.was_interrupted = true;
             summary.model_signaled_finish = false;
         }
+        if let Some(plan) = &self.policy.local_input.dictation {
+            if summary.emitted_commands == 1
+                && receipt_succeeded
+                && !summary.was_interrupted
+                && !self.policy.local_input.revoked()
+            {
+                plan.confirm();
+            }
+            summary.model_signaled_finish &=
+                !self.policy.dictation_pending() && summary.emitted_commands == 0;
+            return Ok(summary);
+        }
         // Only one clean, completed text command can arm the next turn.
         // A timeout, dropped waiter, extra command or preemption cannot.
-        if text_succeeded
+        if receipt_succeeded
             && !self.policy.local_input.revoked()
             && summary.emitted_commands == 1
             && !summary.was_interrupted
