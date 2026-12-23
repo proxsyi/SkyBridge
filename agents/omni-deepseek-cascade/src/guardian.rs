@@ -149,6 +149,120 @@ struct Verdict {
     decision: String,
 }
 
+#[cfg(test)]
+mod live_tests {
+    //! Opt-in, read-only live verification of the Guardian review path already
+    //! shipped above. Every other Guardian scenario (including the guarded
+    //! turn-streaming behavior in `webrtc_peer.rs`) runs fully offline; this
+    //! one test only runs when `SKY_BRIDGE_LIVE_GUARDIAN_URL` names a real
+    //! reachable OpenAI-compatible endpoint, so normal/offline/CI test runs
+    //! are completely unaffected. It is also `#[ignore]`d so `cargo test`
+    //! never picks it up by default.
+    use super::*;
+    use crate::config::{
+        AgentServerConfig, GuardianConfig, SecretApiKey, DEFAULT_FRAME_SETTLE_THRESHOLD,
+        DEFAULT_FRESH_FRAME_TIMEOUT_MS, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_SETTLE_MS,
+        DEFAULT_SLIDING_WINDOW_IMAGES, DEFAULT_TRACE_MAX_SESSIONS,
+    };
+    use crate::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
+    use std::time::Instant;
+
+    /// Same synthetic action the non-live unit test
+    /// `guardian_allows_only_complete_text_after_review` in `webrtc_peer.rs`
+    /// sends through this exact review path.
+    fn synthetic_commands() -> Vec<CommandPayload> {
+        vec![CommandPayload::Text {
+            text: "abc".into(),
+        }]
+    }
+
+    #[tokio::test]
+    #[ignore = "live network call against a real model; set SKY_BRIDGE_LIVE_GUARDIAN_URL to run"]
+    async fn live_guardian_endpoint_returns_parseable_allow_decision() {
+        let Ok(base) = std::env::var("SKY_BRIDGE_LIVE_GUARDIAN_URL") else {
+            eprintln!("SKY_BRIDGE_LIVE_GUARDIAN_URL unset; skipping live Guardian check");
+            return;
+        };
+        let base = base.trim();
+        if base.is_empty() {
+            eprintln!("SKY_BRIDGE_LIVE_GUARDIAN_URL empty; skipping live Guardian check");
+            return;
+        }
+
+        // Guardian and primary both point at the exact same resolved chat
+        // completions URL and model, as production requires.
+        let endpoint = format!("{}/chat/completions", base.trim_end_matches('/'));
+        let model = "haiku".to_owned();
+
+        let config = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::OpenAiCompatible,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: endpoint.clone(),
+            cua_model: model.clone(),
+            guardian: Some(GuardianConfig::new(endpoint.clone(), model.clone())),
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 10,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        config
+            .validate()
+            .expect("live Guardian config must validate exactly like production");
+
+        let reviewer = Reviewer::for_session(&config)
+            .expect("Reviewer::for_session must not error")
+            .expect("Guardian must be configured for this session");
+
+        // The request must clearly authorize the synthetic action below, or a
+        // competent reviewer (live or not) correctly blocks it as unrelated.
+        let request = "Type the text \"abc\" into the focused field.";
+        let commands = synthetic_commands();
+
+        // (a) The production `decide` path, called directly as this in-crate
+        // test module may, must turn the live reply into a parseable Decision.
+        let start = Instant::now();
+        let decision = reviewer
+            .decide(request, &commands)
+            .await
+            .expect("live model reply must parse into a Decision");
+        let elapsed = start.elapsed();
+        println!("live Guardian decision via decide(): {decision:?} in {elapsed:?}");
+        assert_eq!(
+            decision,
+            Decision::Allow,
+            "expected the live model to allow this clearly-authorized synthetic action"
+        );
+
+        // (b) An allow decision permits dispatch exactly as the non-live unit
+        // test `guardian_allows_only_complete_text_after_review` in
+        // webrtc_peer.rs expects: only Guardian::review returning
+        // Decision::Allow lets OgTurnStreamer::guarded dispatch the batch.
+        // Exercise that exact bind()+review() path the guarded turn uses.
+        let cancel = CancellationToken::new();
+        let guardian = reviewer.bind(request, cancel);
+        let bound_decision = guardian.review(&commands).await;
+        assert_eq!(bound_decision, Decision::Allow);
+
+        // (c) No retry-on-non-allow behavior change: `Reviewer::decide` and
+        // `TurnReview::review` each make exactly one HTTP request per call and
+        // never loop or retry internally (see `Reviewer::decide` above). The
+        // two independent calls above are two independent live requests, not
+        // a retry of one decision.
+    }
+}
+
 fn parse_reply(bytes: &[u8], model: &str) -> Result<Decision> {
     // Serde structs also accept positional arrays. Require JSON objects and
     // deserialize the original bytes so duplicate fields are not collapsed.
