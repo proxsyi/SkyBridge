@@ -52,6 +52,7 @@ use crate::{GatewayConfig, SessionHandle, SkyBridgeAgentBackend, SkyBridgeSessio
 
 pub(crate) struct PendingBatchWaiter {
     pub(crate) expected_ids: Vec<String>,
+    strict_text: bool,
     pub(crate) collected_results: Vec<CommandResultItem>,
     pub(crate) tx: oneshot::Sender<CommandBatchOutcome>,
     pub(crate) times: Option<Arc<TurnCommandTimes>>,
@@ -258,7 +259,7 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
-        self.send_for_turn(updates, wait_for_results, times, None)
+        self.send_for_turn(updates, wait_for_results, times, None, None)
             .await
     }
 
@@ -279,6 +280,7 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
         turn_epoch: Option<u64>,
+        submission: Option<&crate::named_app::LocalInput>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
@@ -360,6 +362,19 @@ impl SessionInner {
         } else {
             (None, None)
         };
+        // Recheck after waiting for the send queue. A correction may have
+        // revoked submission while the preceding packet was on the wire.
+        if submission.is_some_and(crate::named_app::LocalInput::revoked) {
+            return Err(crate::named_app::InputBlocked.into());
+        }
+        let strict_text = submission.is_some()
+            && matches!(
+                updates.as_slice(),
+                [CommandUpdate::Ready {
+                    command: CommandPayload::Text { .. },
+                    ..
+                }]
+            );
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
         let rx = registration.map(|mut pending| {
             let (tx, rx) = oneshot::channel();
@@ -367,6 +382,7 @@ impl SessionInner {
                 batch_seq,
                 PendingBatchWaiter {
                     expected_ids,
+                    strict_text,
                     collected_results: Vec::new(),
                     tx,
                     times: times.clone(),
@@ -1354,6 +1370,16 @@ async fn handle_datachannel_message(
 
                 if let Some(seq) = matched_seq {
                     effective_batch_seq = seq;
+                    // Never merge duplicates or fall back to ID-only matching
+                    // for a receipt that could authorize a subsequent send.
+                    if pending.get(&seq).is_some_and(|waiter| {
+                        waiter.strict_text
+                            && (batch_seq != seq
+                                || !matches!(results.as_slice(), [item]
+                                    if waiter.expected_ids.first() == Some(&item.command_id)))
+                    }) {
+                        pending.remove(&seq);
+                    }
                     let should_complete = if let Some(waiter) = pending.get_mut(&seq) {
                         if let Some(times) = &waiter.times {
                             let _ = times.result.set(Instant::now());
@@ -2054,22 +2080,238 @@ mod session_end_tests {
         inner.close_connection().await;
     }
 
+    async fn local_task(
+        goal: &str,
+    ) -> (
+        Arc<SessionInner>,
+        mpsc::UnboundedReceiver<String>,
+        impl Fn(i64) -> crate::OgTurnStreamer,
+    ) {
+        let mut inner = open_test_session().await;
+        let (tx, writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
+        let goal = goal.to_owned();
+        (inner, writes, move |capture| {
+            crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
+                .with_local_observation(&goal, || None, Some(10))
+        })
+    }
+
+    async fn text_result(inner: &Arc<SessionInner>, packet: &serde_json::Value, id: &str) {
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            mpsc::unbounded_channel().0,
+            SessionHandle {
+                inner: inner.clone(),
+            },
+        ));
+        let result = serde_json::json!({
+            "type": "computer.command.results",
+            "batch_seq": packet["batch_seq"],
+            "results": [{"command_id": id, "status": "succeeded"}]
+        });
+        handle_datachannel_message(
+            inner,
+            &handler,
+            DataChannelMessage {
+                is_string: true,
+                data: result.to_string().into_bytes().into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn explicit_send_instruction_allows_return_press() {
+        let (inner, mut writes, turn) = local_task("send the message hello").await;
+        let mut first = turn(10);
+        assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(packet["updates"][0]["command"]["text"], "hello");
+        let id = packet["updates"][0]["command_id"].as_str().unwrap();
+        text_result(&inner, &packet, id).await;
+        let summary = first.finish().await.unwrap();
+        assert_eq!(summary.results.len(), 1);
+        assert_eq!(summary.results[0].command_id, id);
+        assert_eq!(summary.results[0].status, "succeeded");
+        let mut next = turn(20);
+        assert_eq!(next.push_delta("press return\n").await.unwrap(), 1);
+        let sent: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(sent["updates"][0]["command"]["key"], "return");
+        next.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_stale_picture_cannot_spend_receipt() {
+        let (inner, mut writes, turn) = local_task("send the message hello").await;
+        let mut first = turn(10);
+        assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let id = packet["updates"][0]["command_id"].as_str().unwrap();
+        text_result(&inner, &packet, id).await;
+        assert!(first.finish().await.unwrap().ran_action);
+        let mut stale = turn(10);
+        assert!(stale.push_delta("press return\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_same_turn_cannot_submit() {
+        let (inner, mut writes, turn) = local_task("send the message hello").await;
+        let mut first = turn(10);
+        assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        assert!(first.push_delta("press return\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_unrelated_success_cannot_submit() {
+        let (inner, mut writes, turn) = local_task("send the message hello").await;
+        let mut first = turn(10);
+        assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
+        let packet = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        text_result(&inner, &packet, "unrelated").await;
+        let summary = first
+            .finish_with_timeout(Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(!summary.ran_action);
+        assert!(summary.results.is_empty());
+        assert!(turn(20).push_delta("press return\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_negated_enter_blocks_click() {
+        assert_local_block("Do not press Enter", None, "click left\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_quoted_return_blocks_shortcut() {
+        assert_local_block("\"press return\"", None, "press cmd+d\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_allows_mail_icon() {
+        let (inner, mut writes, turn) = local_task("Click the Mail icon").await;
+        assert_eq!(turn(10).push_delta("click left\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_allows_text_selection() {
+        let (inner, mut writes, turn) = local_task("Select all text with Command-A").await;
+        assert_eq!(turn(10).push_delta("press cmd+a\n").await.unwrap(), 3);
+        assert!(writes.try_recv().is_ok());
+        inner.close_connection().await;
+    }
+
+    async fn assert_local_block(goal: &str, draft: Option<&str>, line: &str) {
+        let (inner, mut writes, turn) = local_task(goal).await;
+        if let Some(text) = draft {
+            assert_eq!(turn(10).push_delta(text).await.unwrap(), 1);
+            assert!(writes.try_recv().is_ok());
+        }
+        let err = turn(20).push_delta(line).await.unwrap_err();
+        assert!(err.is::<crate::named_app::InputBlocked>());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    fn publish_input_frame(inner: &SessionInner, capture_ntp_ms: i64) {
+        inner.frames.publish(Arc::new(DecodedVideoFrame {
+            width: 1,
+            height: 1,
+            rgb24: vec![0; 3],
+            capture_ntp_ms,
+            ntp_q32_32: 0,
+            source_capture_time_us: 0,
+            display_time_us: 0,
+            view_id: 0,
+            cursor_present: false,
+            cursor_x: 0,
+            cursor_y: 0,
+            rtp_timestamp: 0,
+            frame_seq: 1,
+            received_at: Instant::now(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_initial_release_requires_fresh_observation() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
         let handle = SessionHandle {
             inner: inner.clone(),
         };
-        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
-            .with_local_target("send the message hello", || None);
-        assert_eq!(turn.push_delta("text hello\n").await.unwrap(), 1);
-        assert!(writes.try_recv().is_ok());
+        let policy = crate::guardian::TaskInputPolicy::for_goal("send it");
+        publish_input_frame(&inner, 100);
+        let sampling = handle.latest_frame().unwrap();
+        policy.physical_input(&handle);
+        assert_eq!(handle.min_fresh_ntp_ms(), 151);
+        assert!(!policy.accept_observation(&handle, sampling.capture_ntp_ms));
+        publish_input_frame(&inner, 151);
+        let capture = handle.latest_frame().unwrap().capture_ntp_ms;
+        assert!(policy.accept_observation(&handle, capture));
+        let mut turn = crate::OgTurnStreamer::for_task(handle, capture, policy, None)
+            .with_local_target("send it", || None);
         assert_eq!(turn.push_delta("press return\n").await.unwrap(), 1);
-        assert!(writes.try_recv().is_ok());
-        turn.abort().await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(packet["updates"][0]["command"]["key"], "return");
         inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_physical_input_after_observation_survives_retry() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal("send it");
+        publish_input_frame(&inner, 100);
+        assert!(policy.accept_observation(&handle, 100));
+        policy.clone().physical_input(&handle);
+        publish_input_frame(&inner, 151);
+        assert!(policy.accept_observation(&handle, 151));
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 151, policy, None)
+            .with_local_target("send it", || None);
+        let err = turn.push_delta("press return\n").await.unwrap_err();
+        assert!(err.is::<crate::named_app::InputBlocked>());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_symbolic_prohibition_blocks_click() {
+        assert_local_block("Do not press ⏎", None, "click left\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_negation_blocks_shortcut() {
+        assert_local_block("Do not send the message", None, "key cmd+enter\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_dictated_send_cannot_authorize_click() {
+        assert_local_block("Type 'send it'", Some("text send it\n"), "click left\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_focus_cannot_confirm_blindly() {
+        assert_local_block("Focus the Hermes app", None, "press return\n").await;
     }
 
     struct TestGuardian(crate::guardian::Decision);
@@ -2367,6 +2609,7 @@ mod session_end_tests {
             1,
             PendingBatchWaiter {
                 expected_ids: vec!["first".into()],
+                strict_text: false,
                 collected_results: Vec::new(),
                 tx,
                 times: None,

@@ -384,6 +384,9 @@ impl SessionOrchestrator {
                     task_id: None,
                 };
             }
+            if let Some(task) = &st.current_task {
+                task.input_policy.revoke_submission();
+            }
             let had_active_run = if let Some(active) = st.active_run.take() {
                 active.cancel.cancel();
                 true
@@ -673,7 +676,7 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
-            let (task_id, prev_turn_ntp_ms, turn_index) = {
+            let (task_id, prev_turn_ntp_ms, turn_index, policy) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -696,19 +699,36 @@ impl SessionOrchestrator {
                     task.turns_started += 1;
                 }
                 task.last_turn = Some(turn_index);
-                (task.task_id, task.last_turn_ntp_ms, turn_index)
+                (
+                    task.task_id,
+                    task.last_turn_ntp_ms,
+                    turn_index,
+                    task.input_policy.clone(),
+                )
             };
             let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
 
-            let sampled = match self
-                .sampler
-                .sample_turn_frame(
-                    &self.handle,
-                    prev_turn_ntp_ms.max(retry_after_ntp_ms),
-                    &cancel,
-                )
-                .await
-            {
+            // A release can retire a frame while the sampler encodes it. Take
+            // another sample in this turn, before exposing any image to the model.
+            let sample = loop {
+                let result = self
+                    .sampler
+                    .sample_turn_frame(
+                        &self.handle,
+                        prev_turn_ntp_ms.max(retry_after_ntp_ms),
+                        &cancel,
+                    )
+                    .await;
+                if let Ok(Some(sample)) = &result {
+                    if self.frontmost.is_some()
+                        && !policy.accept_observation(&self.handle, sample.frame.capture_ntp_ms)
+                    {
+                        continue;
+                    }
+                }
+                break result;
+            };
+            let sampled = match sample {
                 Ok(Some(sampled)) => sampled,
                 Ok(None) => return Ok(()),
                 Err(err) => {
@@ -751,7 +771,7 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, policy) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, local) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -762,7 +782,8 @@ impl SessionOrchestrator {
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
-                let policy = task.input_policy.clone();
+                // Method corrections inform planning, never expand dispatch permission.
+                let local = self.frontmost.map(|observer| (task.goal.clone(), observer));
                 let subgoal = match &task.method {
                     Some(method) => format!(
                         "{}\nMethod only (keep all constraints): {method}",
@@ -786,7 +807,7 @@ impl SessionOrchestrator {
                     st.turn_peer_errors.clear();
                 }
 
-                (subgoal, enable_thinking, p, u, m, policy)
+                (subgoal, enable_thinking, p, u, m, local)
             };
 
             let turn_started_unix_ms = unix_now_ms();
@@ -824,9 +845,9 @@ impl SessionOrchestrator {
                 .as_ref()
                 .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
             let mut streamer =
-                OgTurnStreamer::for_task(self.handle.clone(), capture, policy, reviewer);
-            if let Some(frontmost) = self.frontmost {
-                streamer = streamer.with_local_target(&current_subgoal, frontmost);
+                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer);
+            if let Some((goal, frontmost)) = local {
+                streamer = streamer.with_local_observation(&goal, frontmost, prev_turn_ntp_ms);
             }
             if cancel.is_cancelled() {
                 return Ok(());
@@ -997,6 +1018,9 @@ impl SessionOrchestrator {
                 raw_content = std::mem::take(&mut delta_sink.filter.model_prefix);
             }
             let mut og_parse_errors = delta_sink.take_parse_errors();
+            if delta_sink.filter.rejected || !og_parse_errors.is_empty() {
+                policy.revoke_submission();
+            }
             let summary = match streamer.finish_with_timeout(Duration::from_secs(10)).await {
                 Ok(summary) => summary,
                 Err(err) => {
@@ -1629,6 +1653,7 @@ impl SessionOrchestrator {
             if !crate::spoken_intent::same_target(method, &task.goal) {
                 return false;
             }
+            task.input_policy.revoke_submission();
             // Keep just the latest correction. Never truncate a user constraint.
             if method.len() > 256 || method.contains(char::is_control) {
                 return true;
@@ -1757,11 +1782,18 @@ impl SessionOrchestrator {
             }
             ClientEvent::CommandResults { results, .. } => {
                 if results.iter().any(|r| r.status == "interrupted") {
+                    if let Some(task) = &self.state.lock().await.current_task {
+                        task.input_policy.revoke_submission();
+                    }
                     let _ = self.handle.mark_nack_fence();
                     let _ = self.handle.abort_in_flight().await;
                 }
             }
             ClientEvent::InputNack { .. } => {
+                let fence_ntp = match &self.state.lock().await.current_task {
+                    Some(task) => task.input_policy.physical_input(&self.handle),
+                    None => self.handle.mark_nack_fence(),
+                };
                 // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz on
                 // any physical HID event — including the `Return` key release or Submit click
                 // ~3 ms AFTER `input.text.append`, and minor trackpad movement while waiting for
@@ -1784,7 +1816,6 @@ impl SessionOrchestrator {
                             .await;
                     }
                 } else {
-                    let fence_ntp = self.handle.mark_nack_fence();
                     trace!(
                         session_id = %self.session_id,
                         fence_ntp,
@@ -1849,6 +1880,9 @@ impl SessionOrchestrator {
                     (None, None) => code,
                 };
                 let mut st = self.state.lock().await;
+                if let Some(task) = &st.current_task {
+                    task.input_policy.revoke_submission();
+                }
                 if st.turn_peer_errors.len() < 8 && !st.turn_peer_errors.contains(&detail) {
                     st.turn_peer_errors.push(detail);
                 }

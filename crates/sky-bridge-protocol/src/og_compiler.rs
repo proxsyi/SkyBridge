@@ -61,6 +61,7 @@ pub struct OgTurnStreamer {
     passive_ids: Vec<String>,
     model_signaled_finish: bool,
     pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
+    pending_text: Option<(u64, String)>,
     next_local_idx: u64,
     turn_prefix: String,
     command_times: Arc<TurnCommandTimes>,
@@ -89,6 +90,7 @@ impl OgTurnStreamer {
             passive_ids: Vec::new(),
             model_signaled_finish: false,
             pending_outcomes: Vec::new(),
+            pending_text: None,
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
             command_times: Arc::default(),
@@ -126,8 +128,25 @@ impl OgTurnStreamer {
     /// Only the embedded same-Mac profile owns a local foreground observer.
     /// Bind the turn's original request before accepting the first delta.
     #[must_use]
-    pub fn with_local_target(mut self, goal: &str, frontmost: crate::named_app::Frontmost) -> Self {
-        self.target = Some(crate::named_app::Target::bind(goal, frontmost));
+    pub fn with_local_target(self, goal: &str, frontmost: crate::named_app::Frontmost) -> Self {
+        self.with_local_observation(goal, frontmost, None)
+    }
+
+    /// A fallback picture can guide planning but cannot validate a prior edit.
+    #[must_use]
+    pub fn with_local_observation(
+        mut self,
+        goal: &str,
+        frontmost: crate::named_app::Frontmost,
+        post_execution: Option<i64>,
+    ) -> Self {
+        self.target = Some(crate::named_app::Target::bind(
+            goal,
+            frontmost,
+            &self.policy.local_input,
+            self.abort_epoch,
+            post_execution.is_some_and(|limit| self.capture_ntp_ms > limit),
+        ));
         self
     }
 
@@ -159,14 +178,39 @@ impl OgTurnStreamer {
     ) -> Result<usize> {
         let n = updates.len();
         let times = timed.then(|| self.command_times());
+        let submission = self
+            .target
+            .as_ref()
+            .filter(|target| target.submitting())
+            .filter(|_| {
+                matches!(
+                    updates.as_slice(),
+                    [CommandUpdate::Ready {
+                        command: CommandPayload::Text { .. } | CommandPayload::Press { .. },
+                        ..
+                    }]
+                )
+            })
+            .map(|_| self.policy.local_input.as_ref());
+        let text_id = match updates.as_slice() {
+            [CommandUpdate::Ready {
+                command_id,
+                command: CommandPayload::Text { .. },
+                ..
+            }] if submission.is_some() => Some(command_id.clone()),
+            _ => None,
+        };
         match self
             .handle
             .inner
-            .send_for_turn(updates, wait, times, Some(self.abort_epoch))
+            .send_for_turn(updates, wait, times, Some(self.abort_epoch), submission)
             .await
         {
-            Ok((_, rx)) => {
+            Ok((seq, rx)) => {
                 if let Some(rx) = rx {
+                    if let Some(id) = text_id {
+                        self.pending_text = Some((seq, id));
+                    }
                     self.pending_outcomes.push(rx);
                     self.emitted_commands += n;
                 }
@@ -332,17 +376,20 @@ impl OgTurnStreamer {
                     )
                     .await?;
                 }
-                if let Some(target) = &mut self.target {
-                    anyhow::ensure!(
-                        target.admit(&payloads),
-                        crate::named_app::InputBlocked
-                    );
-                }
-                if self.policy.restricted() {
-                    // Review can take seconds. Check known held input afterwards:
-                    // an inherited Shift could turn Command-W into a window close.
+                if self.policy.restricted()
+                    || (self.target.is_some()
+                        && crate::named_app::Target::needs_free_input(&payloads))
+                {
+                    // Check after review: an inherited modifier changes the
+                    // meaning of an otherwise bare Return or Command-W.
                     let held = self.handle.inner.last_held_modifiers.lock().await;
                     anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
+                }
+                if let Some(target) = &mut self.target {
+                    anyhow::ensure!(
+                        target.admit(&payloads, &self.policy.local_input),
+                        crate::named_app::InputBlocked
+                    );
                 }
                 let mut updates = Vec::with_capacity(payloads.len());
                 for payload in payloads {
@@ -364,6 +411,7 @@ impl OgTurnStreamer {
     /// Drop an unfinished last line instead of running it. Typing that has already started
     /// on the client is cancelled.
     pub async fn discard_partial_line(&mut self) -> Result<()> {
+        self.policy.revoke_submission();
         self.line_buf.clear();
         self.active_typing_sent_bytes = 0;
         if let Some(command_id) = self.active_typing_id.take() {
@@ -421,12 +469,21 @@ impl OgTurnStreamer {
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut text_succeeded = false;
         for rx in self.pending_outcomes {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
             }
             if let Ok(Ok(outcome)) = tokio::time::timeout(rem, rx).await {
+                if let (Some((seq, id)), [item]) = (&self.pending_text, outcome.results.as_slice())
+                {
+                    text_succeeded = *seq == outcome.batch_seq
+                        && *id == item.command_id
+                        && matches!(item.status.as_str(), "succeeded" | "completed" | "ok")
+                        && item.code.is_none()
+                        && outcome.held_modifiers.is_empty();
+                }
                 summary.held_modifiers = outcome.held_modifiers;
                 for item in outcome.results {
                     if item.code.as_deref() == Some("stale_context") {
@@ -435,10 +492,14 @@ impl OgTurnStreamer {
                     if item.status == "interrupted" {
                         summary.was_interrupted = true;
                     }
-                    // The same success words `computer.command.results` handling accepts.
-                    summary.ran_action |=
+                    // Missing status is tolerated by legacy peers but cannot
+                    // establish execution of a draft awaiting submission.
+                    summary.ran_action |= if self.pending_text.is_some() {
+                        text_succeeded
+                    } else {
                         matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
-                            && !self.passive_ids.contains(&item.command_id);
+                            && !self.passive_ids.contains(&item.command_id)
+                    };
                     summary.results.push(item);
                 }
             }
@@ -447,6 +508,18 @@ impl OgTurnStreamer {
         if self.handle.inner.abort_epoch() != self.abort_epoch {
             summary.was_interrupted = true;
             summary.model_signaled_finish = false;
+        }
+        // Only one clean, completed text command can arm the next turn.
+        // A timeout, dropped waiter, extra command or preemption cannot.
+        if text_succeeded
+            && !self.policy.local_input.revoked()
+            && summary.emitted_commands == 1
+            && !summary.was_interrupted
+            && !summary.model_signaled_finish
+        {
+            if let Some(target) = self.target {
+                target.confirm_text(&self.policy.local_input, self.abort_epoch);
+            }
         }
         Ok(summary)
     }
