@@ -881,6 +881,54 @@ final class BridgeViewModel: ObservableObject {
 
 // MARK: - Root Container Switching Onboarding & Main Control Panel
 
+private struct BridgeSettingsView: View {
+    @ObservedObject var vm: BridgeViewModel
+    @AppStorage("DisableLocalSpeech") private var speechDisabled = false
+    @State private var loginError: String?
+
+    var body: some View {
+        Form {
+            Section("General") {
+                Toggle("Launch at login", isOn: Binding(
+                    get: { vm.loginItemEnabled },
+                    set: { enabled in
+                        if enabled != BridgeViewModel.queryLoginItemEnabled() {
+                            vm.toggleLoginItem()
+                            loginError = vm.bannerMessage
+                        } else {
+                            vm.loginItemEnabled = enabled
+                            loginError = nil
+                        }
+                    }
+                ))
+                if let loginError {
+                    Text(loginError).foregroundStyle(.red).font(.callout)
+                } else if SMAppService.mainApp.status == .requiresApproval {
+                    Text("Approve SkyBridge in System Settings → General → Login Items.")
+                        .font(.callout)
+                }
+            }
+            Section {
+                Toggle("On-device voice input", isOn: Binding(
+                    get: { !speechDisabled },
+                    set: { speechDisabled = !$0 }
+                ))
+            } header: {
+                Text("Saved model profiles")
+            } footer: {
+                Text("Restart SkyBridge to apply voice changes. On macOS 26 or later, the bundled speech helper transcribes English locally. The selected model receives the text. Profile restrictions still apply.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 440, height: 330)
+        .onAppear {
+            vm.loginItemEnabled = BridgeViewModel.queryLoginItemEnabled()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+}
+
 struct BridgeRootView: View {
     @ObservedObject var vm: BridgeViewModel
 
@@ -1406,6 +1454,11 @@ struct BridgePopoverView: View {
 
                 Divider()
 
+                SettingsLink {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
                 Button {
                     vm.toggleLoginItem()
                 } label: {
@@ -1625,6 +1678,10 @@ struct SkyBridgeMenuBarApp: App {
                 }
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            BridgeSettingsView(vm: viewModel)
+        }
 
         Window("SkyBridge", id: "control") {
             BridgeRootView(vm: viewModel)

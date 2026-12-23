@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Open Settings with Command-comma or from the SkyBridge menu to manage launch at login and on-device voice input. Restart SkyBridge to apply voice changes.
+
 - The Mac app now uses English throughout. Removed the language switch from onboarding and the menu bar.
 
 - The model-facing command reference for `scroll` now tells the model to scale the `dy` magnitude to the user's wording, with example small-nudge and large-jump values, so phrases like "way more" or "significantly more" scrolling produce a visibly larger delta.
