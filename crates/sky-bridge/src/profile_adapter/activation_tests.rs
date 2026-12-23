@@ -9,11 +9,15 @@ use sky_bridge_protocol::{ServerWireEvent, TaskState};
 struct Desktop {
     requests: Mutex<Vec<&'static str>>,
     stuck: bool,
+    observations: Mutex<std::collections::VecDeque<Option<&'static str>>>,
 }
 
 #[async_trait::async_trait]
 impl AppActivation for Desktop {
     async fn frontmost_bundle(&self) -> Option<String> {
+        if let Some(bundle) = self.observations.lock().unwrap().pop_front() {
+            return bundle.map(str::to_owned);
+        }
         let requests = self.requests.lock().unwrap();
         Some(
             if self.stuck || requests.is_empty() {
@@ -112,6 +116,49 @@ async fn wrong_frontmost_stops_without_retry() {
         *desktop.requests.lock().unwrap(),
         ["com.nousresearch.hermes"]
     );
+}
+
+async fn check_focus_loss(after: Option<&'static str>) {
+    let desktop = Arc::new(Desktop {
+        observations: Mutex::new(
+            [
+                Some("com.openai.codex"),
+                Some(AppTarget::Hermes.bundle()),
+                after,
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    });
+    let reason = run(desktop.clone(), false).await;
+    assert_eq!(
+        *desktop.requests.lock().unwrap(),
+        [AppTarget::Hermes.bundle()]
+    );
+    assert_eq!(reason.as_deref(), Some("Could not verify app focus."));
+}
+
+#[tokio::test]
+async fn unreadable_identity_stops_without_reactivation() {
+    check_focus_loss(None).await;
+}
+
+#[tokio::test]
+async fn manual_switch_to_another_app_is_not_overridden() {
+    check_focus_loss(Some("com.apple.TextEdit")).await;
+}
+
+#[tokio::test]
+async fn already_frontmost_skips_guard_and_activation() {
+    let desktop = Arc::new(Desktop {
+        observations: Mutex::new(
+            [Some(AppTarget::Hermes.bundle()), Some("com.apple.finder")].into(),
+        ),
+        ..Default::default()
+    });
+    assert_eq!(run(desktop.clone(), false).await, None);
+    assert!(desktop.requests.lock().unwrap().is_empty());
+    assert_eq!(desktop.observations.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
