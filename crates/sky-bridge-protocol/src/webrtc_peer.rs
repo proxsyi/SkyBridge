@@ -1997,6 +1997,81 @@ mod session_end_tests {
         inner.close_connection().await;
     }
 
+    #[tokio::test]
+    async fn named_app_ambiguous_multiword_destination_fails_closed() {
+        // "Hermes Beta" must never fall back to the shorter known "Hermes"
+        // match just because that word appears first.
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
+            .with_local_target("In the Hermes Beta app, type hello", || {
+                Some(("Hermes".into(), "com.nousresearch.hermes".into()))
+            });
+        assert!(turn.push_delta("text hello\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn named_app_trailing_courtesy_word_keeps_focus_only() {
+        // A trailing "please" must not change the parsed request: it stays a
+        // focus-only switch and still allows no typing or clicking.
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
+            .with_local_target("Focus the Hermes app, please.", || {
+                Some(("Hermes".into(), "com.nousresearch.hermes".into()))
+            });
+        assert!(turn.push_delta("text hi\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn bare_return_without_explicit_send_is_blocked_after_drafting_text() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
+            .with_local_target("type hello into the message box", || None);
+        assert_eq!(turn.push_delta("text hello\n").await.unwrap(), 1);
+        let drafted: serde_json::Value =
+            serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(drafted["updates"][0]["command"]["text"], "hello");
+        assert!(turn.push_delta("press return\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_send_instruction_allows_return_press() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
+            .with_local_target("send the message hello", || None);
+        assert_eq!(turn.push_delta("text hello\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        assert_eq!(turn.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
     struct TestGuardian(crate::guardian::Decision);
 
     #[async_trait::async_trait]

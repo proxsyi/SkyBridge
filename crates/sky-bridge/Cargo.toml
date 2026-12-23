@@ -34,3 +34,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio-util = { version = "0.7", features = ["rt"] }
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
