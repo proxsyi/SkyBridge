@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod cert;
 pub mod events;
 pub mod h264_sei;
+pub mod guardian;
 pub mod og_compiler;
 pub mod proxy;
 pub mod session_traffic;
