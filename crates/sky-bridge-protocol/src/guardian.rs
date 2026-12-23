@@ -19,6 +19,7 @@ pub enum Decision {
 #[derive(Clone, Default)]
 pub struct TaskInputPolicy {
     close_attempted: Option<Arc<AtomicBool>>,
+    pub(crate) local_input: Arc<crate::named_app::LocalInput>,
 }
 
 impl TaskInputPolicy {
@@ -62,7 +63,23 @@ impl TaskInputPolicy {
         );
         Self {
             close_attempted: single.then(|| Arc::new(AtomicBool::new(false))),
+            ..Self::default()
         }
+    }
+
+    /// An initiating key release retires pictures, not a yet-unobserved task.
+    pub fn physical_input(&self, handle: &SessionHandle) -> i64 {
+        self.local_input.physical_input(handle)
+    }
+
+    /// Revalidate after sampling and encoding. Never reset revocation on retry.
+    pub fn accept_observation(&self, handle: &SessionHandle, capture: i64) -> bool {
+        self.local_input.accept_observation(handle, capture)
+    }
+
+    /// A method correction or interruption cannot carry forward a send grant.
+    pub fn revoke_submission(&self) {
+        self.local_input.revoke();
     }
 
     pub(crate) fn restricted(&self) -> bool {

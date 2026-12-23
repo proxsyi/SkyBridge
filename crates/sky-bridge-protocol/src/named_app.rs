@@ -1,8 +1,7 @@
-//! Same-host guard for explicit English app destinations and bare Return/Enter
-//! submission, scoped to the bundled local Mac helper only. No client-supplied
-//! identity: the frontmost app/bundle comes from an OS-level same-process
-//! query the caller provides, never anything reported over the wire.
+//! Same-host input guard for the bundled local Mac helper. Only the task
+//! supplies permission; an OS query supplies frontmost identity.
 use crate::events::CommandPayload;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A fresh (localized application name, bundle ID), or no reliable identity.
 pub type Frontmost = fn() -> Option<(String, String)>;
@@ -10,6 +9,54 @@ pub type Frontmost = fn() -> Option<(String, String)>;
 #[derive(Debug, thiserror::Error)]
 #[error("Named app input blocked.")]
 pub struct InputBlocked;
+
+#[derive(Default)]
+pub(crate) struct LocalInput {
+    drafted: AtomicBool,
+    submitted: AtomicBool,
+    revoked: AtomicBool,
+    // Serialize acceptance of the first sample with physical-input fences.
+    observed: std::sync::Mutex<bool>,
+    // One receipt, consumed when the next turn binds, never on text reservation.
+    confirmed: std::sync::Mutex<Option<(u64, String)>>,
+}
+
+impl LocalInput {
+    pub(crate) fn physical_input(&self, handle: &crate::SessionHandle) -> i64 {
+        let observed = self.observed.lock().unwrap();
+        let fence = handle.mark_nack_fence();
+        if *observed
+            || self.drafted.load(Ordering::Acquire)
+            || self.submitted.load(Ordering::Acquire)
+        {
+            self.revoke();
+        }
+        fence
+    }
+
+    pub(crate) fn accept_observation(&self, handle: &crate::SessionHandle, capture: i64) -> bool {
+        let mut observed = self.observed.lock().unwrap();
+        if capture < handle.min_fresh_ntp_ms() {
+            return false;
+        }
+        *observed = true;
+        true
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
+
+enum Submission {
+    Blocked,
+    Existing,
+    Message(String),
+}
 
 struct AppDestination {
     name: String,
@@ -22,7 +69,9 @@ struct AppDestination {
 pub(crate) struct Target {
     frontmost: Frontmost,
     app: Option<AppDestination>,
-    explicit_send: bool,
+    submission: Submission,
+    draft_request: bool,
+    confirmed: bool,
     needs_observation: bool,
 }
 
@@ -30,52 +79,123 @@ impl Target {
     /// Parse only a leading destination and a standalone send/submit
     /// instruction from the original request, never message content, prior
     /// turns, or planner/method text appended after it.
-    pub(crate) fn bind(goal: &str, frontmost: Frontmost) -> Self {
+    pub(crate) fn bind(
+        goal: &str,
+        frontmost: Frontmost,
+        input: &LocalInput,
+        epoch: u64,
+        fresh_after_execution: bool,
+    ) -> Self {
         let words = normalize_words(goal);
+        let submission = submission(goal);
+        let receipt = input.confirmed.lock().unwrap().take();
+        let confirmed = fresh_after_execution && matches!((&submission, receipt),
+            (Submission::Message(body), Some((prior, text))) if prior == epoch && body == &text
+        );
         Self {
             frontmost,
-            explicit_send: has_explicit_send(&words),
+            draft_request: concerns_draft(goal) || !matches!(submission, Submission::Blocked),
+            submission,
+            confirmed,
             app: parse_app_destination(&words),
             needs_observation: false,
         }
     }
 
-    /// Run before wire registration, once per compiled line.
-    pub(crate) fn admit(&mut self, payloads: &[CommandPayload]) -> bool {
-        if self.app.is_some() && is_sensitive(payloads) {
-            // A queued switch or click may not have executed yet. Never
-            // admit a second sensitive action against the old observation
-            // in this turn; the model must end the turn and re-observe.
-            if std::mem::replace(&mut self.needs_observation, true) {
-                return false;
-            }
-            // The app-switcher chord, and (only for a focus-only request)
-            // the blind Spotlight-open/type-name/confirm steps that reach an
-            // app the switcher cannot, are each individually authorized by
-            // the destination itself and skip both the match check below
-            // and the general send guard: none of them submits user content.
-            if is_blind_switch_step(payloads, self.app.as_ref().unwrap()) {
-                return true;
-            }
+    pub(crate) fn submitting(&self) -> bool {
+        !matches!(self.submission, Submission::Blocked)
+    }
+
+    pub(crate) fn confirm_text(&self, input: &LocalInput, epoch: u64) {
+        if let Submission::Message(body) = &self.submission {
+            *input.confirmed.lock().unwrap() = Some((epoch, body.clone()));
         }
-        // Drafting text never implies pressing Return/Send on its own,
-        // independent of whether a named app destination was recognized.
-        if !self.explicit_send && is_bare_return(payloads) {
-            return false;
-        }
-        let Some(app) = &self.app else {
-            return true;
-        };
+    }
+
+    pub(crate) fn needs_free_input(payloads: &[CommandPayload]) -> bool {
+        is_bare_return(payloads) || matches!(payloads, [CommandPayload::Text { .. }])
+    }
+
+    /// Run before wire registration, once per compiled line. Unlike the
+    /// observation fence, draft state survives every turn of this task.
+    pub(crate) fn admit(&mut self, payloads: &[CommandPayload], input: &LocalInput) -> bool {
         if !is_sensitive(payloads) {
             return true;
         }
-        if app.focus_only {
+        if input.submitted.load(Ordering::Relaxed) || (self.submitting() && input.revoked()) {
             return false;
         }
-        let Some((name, bundle)) = (self.frontmost)() else {
+        if let Some(app) = &self.app {
+            if std::mem::replace(&mut self.needs_observation, true) {
+                return false;
+            }
+            // Frontmost identity cannot verify Spotlight's field or selection.
+            if is_cmd_tab_chord(payloads) {
+                return true;
+            }
+            if app.focus_only {
+                return false;
+            }
+            let Some((name, bundle)) = (self.frontmost)() else {
+                return false;
+            };
+            if name.to_lowercase() != app.name || !bundle_is_plausible(&app.name, &bundle) {
+                return false;
+            }
+        }
+        if let [CommandPayload::Text { text }] = payloads {
+            if text.chars().any(is_control) {
+                return false;
+            }
+            // Reserve before the write: delivery may be uncertain on failure.
+            match &self.submission {
+                Submission::Existing => return false,
+                Submission::Message(body) => {
+                    if text != body || input.drafted.swap(true, Ordering::Relaxed) {
+                        return false;
+                    }
+                }
+                Submission::Blocked => input.drafted.store(true, Ordering::Relaxed),
+            }
+            return true;
+        }
+        if is_bare_return(payloads) {
+            let authorized = match self.submission {
+                Submission::Blocked => false,
+                Submission::Existing => !input.drafted.load(Ordering::Relaxed),
+                Submission::Message(_) => self.confirmed,
+            };
+            return authorized && !input.submitted.swap(true, Ordering::Relaxed);
+        }
+        // No target semantics on a coordinate click, mouse hold or shortcut.
+        // Don't guess which control would activate, even before typing.
+        if self.draft_request || input.drafted.load(Ordering::Relaxed) {
             return false;
-        };
-        name.to_lowercase() == app.name && bundle_is_plausible(&app.name, &bundle)
+        }
+        !payloads.iter().any(possible_submit)
+    }
+}
+
+fn is_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+const RETURN_SYMBOLS: [char; 3] = ['↵', '⏎', '⌤'];
+
+fn possible_submit(payload: &CommandPayload) -> bool {
+    match payload {
+        CommandPayload::Press { key, character } | CommandPayload::Hold { key, character } => {
+            // Unknown multi-character names pass through the compiler unchanged.
+            key.iter().chain(character).any(|value| {
+                value.chars().any(is_control)
+                    || value.contains(RETURN_SYMBOLS)
+                    || ["return", "enter", "send", "submit"]
+                        .iter()
+                        .any(|alias| value.contains(alias))
+            })
+        }
+        CommandPayload::Hotkey { name } => name != "spotlight",
+        _ => false,
     }
 }
 
@@ -100,6 +220,7 @@ fn is_sensitive(payloads: &[CommandPayload]) -> bool {
                 | CommandPayload::Press { .. }
                 | CommandPayload::Hold { .. }
                 | CommandPayload::Hotkey { .. }
+                | CommandPayload::Confirm { .. }
                 | CommandPayload::Click { .. }
                 | CommandPayload::Drag { .. }
                 | CommandPayload::TaskActivate { .. }
@@ -125,36 +246,6 @@ fn is_cmd_tab_chord(payloads: &[CommandPayload]) -> bool {
             CommandPayload::Press { key: Some(key), character: None },
             CommandPayload::Release {},
         ] if modifier == "command" && key == "tab"
-    )
-}
-
-fn is_cmd_space_chord(payloads: &[CommandPayload]) -> bool {
-    matches!(
-        payloads,
-        [
-            CommandPayload::Hold { key: Some(modifier), character: None },
-            CommandPayload::Press { key: Some(key), character: None },
-            CommandPayload::Release {},
-        ] if modifier == "command" && key == "space"
-    )
-}
-
-/// A blind, individually-authorized step of the two switch mechanisms this
-/// guard understands: the app-switcher chord (always), and -- only for a
-/// focus-only request, since nothing else is authorized in that case -- the
-/// Spotlight open/type-name/confirm sequence the system prompt also teaches.
-fn is_blind_switch_step(payloads: &[CommandPayload], app: &AppDestination) -> bool {
-    is_cmd_tab_chord(payloads)
-        || (app.focus_only
-            && (is_cmd_space_chord(payloads)
-                || is_app_name_text(payloads, &app.name)
-                || is_bare_return(payloads)))
-}
-
-fn is_app_name_text(payloads: &[CommandPayload], app_name: &str) -> bool {
-    matches!(
-        payloads,
-        [CommandPayload::Text { text }] if text.trim().to_lowercase() == app_name
     )
 }
 
@@ -193,11 +284,89 @@ fn normalize_words(goal: &str) -> Vec<String> {
     words
 }
 
-fn has_explicit_send(words: &[String]) -> bool {
-    words.iter().any(|w| w == "send" || w == "submit")
-        || words
-            .windows(2)
-            .any(|w| matches!(w[0].as_str(), "press" | "hit") && matches!(w[1].as_str(), "enter" | "return"))
+/// Match the whole, unquoted instruction, not the lossy destination tokens.
+/// Accept only a standalone command or a simple single-word message body.
+fn submission(goal: &str) -> Submission {
+    let original = goal.trim().trim_end_matches(['.', '!']);
+    let lower = original.to_ascii_lowercase();
+    let request = lower.strip_prefix("please ").unwrap_or(&lower);
+    match request {
+        "send" | "submit" | "send it" | "submit it" | "send the message" | "submit the form"
+        | "press enter" | "press return" | "hit enter" | "hit return" => Submission::Existing,
+        _ => {
+            let Some(body) = request.strip_prefix("send the message ") else {
+                return Submission::Blocked;
+            };
+            const QUALIFIERS: &[&str] = &[
+                "not", "never", "no", "dont", "later", "tomorrow", "instead", "yet", "please",
+                "now", "unless", "if", "without", "but", "after", "when", "stop", "cancel", "wait",
+            ];
+            if body.is_empty()
+                || !body.chars().all(|c| c.is_ascii_alphabetic())
+                || QUALIFIERS.contains(&body)
+            {
+                return Submission::Blocked;
+            }
+            // ASCII case folding preserves offsets; keep the original spelling.
+            Submission::Message(original[original.len() - body.len()..].to_owned())
+        }
+    }
+}
+
+// These words can only restrict input. Never derive permission from them.
+fn concerns_draft(goal: &str) -> bool {
+    // Tokenization below would discard symbolic key names as punctuation.
+    if goal.contains(RETURN_SYMBOLS) {
+        return true;
+    }
+    const DRAFT_WORDS: &[&str] = &[
+        "draft",
+        "type",
+        "typing",
+        "write",
+        "compose",
+        "dictate",
+        "paste",
+        "insert",
+        "reply",
+        "message",
+        "email",
+        "chat",
+        "send",
+        "submit",
+        "post",
+        "publish",
+        "respond",
+        "enter",
+        "return",
+        "numpadenter",
+        "keypadenter",
+        "drafting",
+        "dictation",
+        "sending",
+        "submitting",
+        "unsent",
+        "drafts",
+        "composing",
+    ];
+    // Mail and text can also be objects of navigation or selection. Only
+    // exempt that usage; other draft or submit cues still take precedence.
+    let lower = goal.to_ascii_lowercase();
+    let mut navigation = false;
+    for word in lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        if DRAFT_WORDS.contains(&word) || (!navigation && matches!(word, "mail" | "text")) {
+            return true;
+        }
+        navigation = match word {
+            "click" | "open" | "select" | "highlight" | "focus" => true,
+            "the" | "all" | "on" | "of" => navigation,
+            _ => false,
+        };
+    }
+    false
 }
 
 /// Only an explicit leading destination binds; ambiguity fails closed rather
@@ -223,6 +392,13 @@ fn parse_app_destination(words: &[String]) -> Option<AppDestination> {
         .take_while(|w| !STOP_WORDS.contains(w))
         .position(|w| matches!(*w, "app" | "application"));
     let (name_end, suffix_start) = match marker_end {
+        // A plain switch/focus request still grants no typing permission
+        // when its destination isn't one of the known bundle names.
+        None if matches!(*verb, "switch" | "focus" | "activate")
+            && !rest.iter().any(|word| STOP_WORDS.contains(word)) =>
+        {
+            (rest.len(), rest.len())
+        }
         Some(end) => (end, end + 1),
         None => {
             // Without a marker, only a bare known app name immediately
