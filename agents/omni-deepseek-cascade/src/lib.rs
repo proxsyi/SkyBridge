@@ -2,6 +2,7 @@ pub mod anthropic_client;
 pub mod config;
 pub mod cua_client;
 pub mod deepseek_client;
+mod guardian;
 pub mod local_speech;
 pub mod model_check;
 pub mod model_trace;
@@ -247,6 +248,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -416,6 +418,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: 5_000,
@@ -596,6 +599,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -683,6 +687,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{mock_addr}/v1/messages"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -769,6 +774,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -882,6 +888,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1108,6 +1115,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1266,6 +1274,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1383,6 +1392,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: 250,
@@ -1566,6 +1576,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_placeholder_key"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1721,6 +1732,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("sk-unit-test-secret-credential"),
             dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -1869,6 +1881,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&trace_root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guardian_model_reviews_compiled_actions_before_dispatch() {
+        use clap::Parser;
+        use serde_json::{json, Value};
+        use sky_bridge_protocol::CommandPayload;
+
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let mut requests = recorded.lock().unwrap();
+                    requests.push(body);
+                    let content = match requests.len() {
+                        1 => "text hello\nclick left\npress return\n",
+                        2 => r#"{"decision":"allow"}"#,
+                        _ => r#"{"decision":"confirm"}"#,
+                    };
+                    axum::Json(json!({
+                        "model": requests.last().unwrap()["model"],
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": content}}]
+                    }))
+                }
+            }),
+        );
+        let service = tokio::spawn(async move { axum::serve(mock, app).await.unwrap() });
+        let args = crate::config::CliArgs::try_parse_from([
+            "agent",
+            "--provider",
+            "openai-compatible",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--cua-base-url",
+            &endpoint,
+            "--cua-model",
+            "planner",
+            "--api-key",
+            "fixture",
+            "--voice-model",
+            "none",
+            "--no-model-trace",
+            "--env-file",
+            "/dev/null",
+            "--guardian-endpoint",
+            &endpoint,
+            "--guardian-model",
+            "reviewer",
+        ])
+        .unwrap();
+        let cfg = AgentServerConfig::from_cli(args).unwrap();
+        let (addr, _, server) = spawn_ephemeral_server(cfg).await.unwrap();
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..Default::default()
+            },
+            Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+        sim.send_text_prompt("Type hello").await.unwrap();
+        let mut outcomes = Vec::new();
+        let mut actions = Vec::new();
+        let mut failed = false;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut rx = sim.server_events_rx.lock().await;
+            let mut frames = tokio::time::interval(Duration::from_millis(40));
+            let rgb = vec![64u8; 640 * 360 * 3];
+            loop {
+                tokio::select! {
+                    _ = frames.tick() => { sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap(); },
+                    event = rx.recv() => match event.unwrap() {
+                        ServerWireEvent::ComputerSafetyFinished { outcome, .. } => outcomes.push(outcome),
+                        ServerWireEvent::ComputerCommands { updates, .. } => for update in updates {
+                            match update {
+                                CommandUpdate::Ready { command: CommandPayload::Inspect {}, .. } => {},
+                                CommandUpdate::Ready { command, .. } => {
+                                    assert_eq!(outcomes, ["allow"]);
+                                    actions.push(command);
+                                }
+                                _ => panic!("unexpected partial command"),
+                            }
+                        },
+                        ServerWireEvent::Error { .. } => failed = true,
+                        ServerWireEvent::MemoryUpdate { update: Some(update), .. }
+                            if update.upsert_tasks.iter().any(|t| t.state == TaskState::Done) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }).await.unwrap();
+        let _ = sim.close().await;
+        server.abort();
+        service.abort();
+        assert!(failed);
+        assert_eq!(outcomes, ["allow", "confirm"]);
+        assert_eq!(
+            actions,
+            [CommandPayload::Text {
+                text: "hello".into()
+            }]
+        );
+        let requests = calls.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["model"], "planner");
+        for (body, action) in requests[1..].iter().zip([
+            json!(actions[0]),
+            json!({"type":"computer.click","button":"left"}),
+        ]) {
+            assert_eq!(body["model"], "reviewer");
+            assert_eq!(body["stream"], false);
+            assert!(body.get("tools").is_none());
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            let evidence: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                evidence,
+                json!({"request":"Type hello","commands":[action]})
+            );
+        }
+    }
+
+    #[test]
+    fn guardian_model_rejects_a_different_mount() {
+        use clap::Parser;
+        let args = crate::config::CliArgs::try_parse_from([
+            "agent",
+            "--provider",
+            "openai-compatible",
+            "--env-file",
+            "/dev/null",
+            "--voice-model",
+            "none",
+            "--cua-base-url",
+            "http://127.0.0.1/a/v1",
+            "--cua-model",
+            "planner",
+            "--guardian-model",
+            "planner",
+            "--guardian-endpoint",
+            "http://127.0.0.1/b/v1/chat/completions",
+        ])
+        .unwrap();
+        let error = AgentServerConfig::from_cli(args).unwrap_err();
+        assert!(error.to_string().contains("Guardian endpoint"));
+    }
+
     /// A stream cut mid-turn must not leave a key held or partial text typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_truncated_stream_releases_hold_and_cancels_typing() {
@@ -1920,6 +2086,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -2021,6 +2188,7 @@ mod tests {
                 dashscope_api_key: SecretApiKey::default(),
                 dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
                 cua_model: "fixture".to_owned(),
+                guardian: None,
                 frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
                 max_settle_ms: DEFAULT_MAX_SETTLE_MS,
                 fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -2147,6 +2315,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
             cua_model: "fixture".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -2277,6 +2446,7 @@ while (read(STDIN, my $head, 9) == 9) {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{addr}/v1/chat/completions"),
             cua_model: "test".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -2411,6 +2581,7 @@ while (read(STDIN, my $head, 9) == 9) {
             dashscope_api_key: SecretApiKey::new("sk-ant-test-key"),
             dashscope_http_url: format!("http://{ant_addr}/v1/messages"),
             cua_model: "claude-sonnet-4-20250514".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -2510,6 +2681,7 @@ while (read(STDIN, my $head, 9) == 9) {
             dashscope_api_key: SecretApiKey::new(""),
             dashscope_http_url: format!("http://{local_addr}/v1/chat/completions"),
             cua_model: "qwen3-vl:4b-instruct".to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,

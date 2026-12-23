@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The standalone `openai-compatible` agent can now ask an explicitly selected model on the same endpoint to review each compiled command line. Guardian is off by default. Only `allow` permits dispatch; confirmation stops the task without a consent prompt. Rust callers constructing `AgentServerConfig` or `CliArgs` literals must supply the new optional Guardian fields.
+
 - The Rust protocol SDK now offers optional pre-dispatch review for streamed command turns. Guarded typing waits for a complete line. Only explicit approval permits dispatch; this does not enable a reviewer in the app.
 
 - The agent now stops processing a model reply at the first command that fails to parse. For example, a malformed move no longer lets a later click run at the old pointer location. Earlier actions are not undone.

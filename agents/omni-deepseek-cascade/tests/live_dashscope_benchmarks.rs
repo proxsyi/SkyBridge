@@ -796,6 +796,7 @@ async fn offline_webrtc_stateful_calculator_137x42_burst_zero_stale_context() {
         dashscope_api_key: SecretApiKey::new("offline_unit_test_key"),
         dashscope_http_url: format!("http://{llm_addr}/compatible-mode/v1/chat/completions"),
         cua_model: CUA_MODEL.to_owned(),
+        guardian: None,
         frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
         max_settle_ms: 40,
         fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -886,6 +887,8 @@ fn load_live_config() -> Result<AgentServerConfig> {
         .filter(|p| p.is_file());
     let cli = CliArgs {
         check_model: false,
+        guardian_endpoint: None,
+        guardian_model: None,
         host: "127.0.0.1".to_string(),
         port: 0,
         tls_cert: None,

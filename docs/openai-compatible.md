@@ -31,3 +31,20 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 **Changed:** `--provider openai-compatible` used to be another name for `local`, which defaults to Ollama. It is now a separate provider and needs an endpoint and a model. `local`, `ollama`, `lmstudio`, `vllm` and `custom` are unchanged. `--cua-model` now sets `SKY_BRIDGE_CUA_MODEL` for every provider and wins over it.
 
 For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.
+
+## Optional Guardian
+
+Guardian is **off by default**. To enable it for every session of the standalone `openai-compatible` agent, add both CLI flags to the example above:
+
+```sh
+--guardian-endpoint http://127.0.0.1:8000/v1/chat/completions \
+--guardian-model your-vision-model
+```
+
+Repeat the primary model ID or explicitly name another authorized model served at that same URL. The full endpoint must exactly match the resolved primary URL, including path and query. Avoid secrets in command-line arguments. Missing, conflicting or mismatched settings fail rather than silently disabling review. There is no Guardian setting in the environment, `.env`, saved single-model profiles, native passthrough or `--check-model`.
+
+Each compiled command line adds a separate, potentially billable request using the same API key. It contains the current task request and the exact compiled actions, including literal text, which may be sensitive. Accepted typed or spoken replacements start a fresh task; there is no separate steering stream. No screenshots, conversation history, retry feedback, previous actions or tools are supplied. Use a trusted, tool-free inference service: the bridge cannot verify its internal routing or prevent server-side behavior. Review requests do not follow redirects or use a proxy.
+
+The service must support nonstreaming strict JSON schema output and return the exact requested model ID, a single stopped assistant choice at index zero and only a decision object in its content. The review has a 10-second deadline and a 16 KiB reply limit. Only `{"decision":"allow"}` permits that line. `block`, `confirm`, invalid or unsupported replies, errors and timeouts stop the task without retry or an interactive consent prompt. Cancellation still interrupts review. Partial typing waits for approval. Earlier actions are not undone; safety cleanup can still release held input.
+
+This is not visual verification or a review of the whole sequence. A reviewer cannot identify a target from coordinates alone, see focus or judge cumulative effects. It may reject legitimate steps or miss unsafe ones. Existing validation and client permissions still apply.

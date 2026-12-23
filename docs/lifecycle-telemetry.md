@@ -25,7 +25,7 @@ The agent server logs one event for each step of an instruction, from arrival to
 | End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled`, `failed` or `retried` (the model request failed and [can be tried again](reconnection.md)). |
 | End of a task | `cua_task_completed`, `cua_task_failed`, `cua_task_cancelled`, `cua_task_replaced` | Each task logs exactly one of these, with a `reason`. |
 
-Guardian does not exist yet, so it has no event.
+The [optional Guardian](openai-compatible.md#optional-guardian) uses `computer.safety.started` and `computer.safety.finished` wire events. There is no separate Guardian latency log; review time can delay command dispatch.
 
 ## Durations
 
