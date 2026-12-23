@@ -178,12 +178,48 @@ enum Segment {
     TooLong,
 }
 
+/// Track a sustained drop separately from ordinary quiet frames. Freeze the
+/// speech reference during a candidate so the tail cannot erase the contrast.
+#[derive(Default)]
+struct BackgroundTail {
+    speech_rms: f32,
+    low: f32,
+    high: f32,
+    frames: usize,
+}
+
+impl BackgroundTail {
+    fn observe(&mut self, rms: f32) -> Option<f32> {
+        const MAX_BACKGROUND_RMS: f32 = 1_200.0;
+        const MAX_SPREAD: f32 = 1.35;
+        if !(MIN_SPEECH_RMS..=MAX_BACKGROUND_RMS).contains(&rms)
+            || rms * NOISE_RATIO > self.speech_rms
+        {
+            self.frames = 0;
+            if rms >= MIN_SPEECH_RMS {
+                self.speech_rms += 0.2 * (rms - self.speech_rms);
+            }
+            return None;
+        }
+        self.low = self.low.min(rms);
+        self.high = self.high.max(rms);
+        if self.frames == 0 || self.high > self.low * MAX_SPREAD {
+            self.low = rms;
+            self.high = rms;
+            self.frames = 0;
+        }
+        self.frames += 1;
+        (self.frames >= END_FRAMES).then_some(self.low)
+    }
+}
+
 /// Finds speech by comparing loudness with the recent background level.
 struct Segmenter {
     pending: Vec<i16>,
     pending_epoch: u64,
     preroll: VecDeque<i16>,
     floor: f32,
+    tail: BackgroundTail,
     loud_frames: usize,
     onset_epoch: u64,
     quiet_frames: usize,
@@ -200,6 +236,7 @@ impl Segmenter {
             pending_epoch: 0,
             preroll: VecDeque::new(),
             floor: MIN_SPEECH_RMS / NOISE_RATIO,
+            tail: BackgroundTail::default(),
             loud_frames: 0,
             onset_epoch: 0,
             quiet_frames: 0,
@@ -273,6 +310,7 @@ impl Segmenter {
             self.loud_frames = if loud { self.loud_frames + 1 } else { 0 };
             if self.loud_frames >= START_FRAMES {
                 self.speaking = true;
+                self.tail.speech_rms = rms;
                 self.quiet_frames = 0;
                 self.speech_frames = 0;
                 out.push(Segment::Audio(
@@ -286,6 +324,11 @@ impl Segmenter {
         out.push(Segment::Audio(frame.to_vec(), self.onset_epoch));
         self.speech_frames += 1;
         self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
+        if let Some(background) = self.tail.observe(rms) {
+            // Keep the same noise from immediately starting another utterance.
+            self.floor = self.floor.max(background * 0.5);
+            self.quiet_frames = END_FRAMES;
+        }
         if self.quiet_frames >= END_FRAMES {
             self.reset();
             out.push(Segment::End);
@@ -778,6 +821,36 @@ mod tests {
         assert!(segmenter.push(&tone(900.0, 200)).is_empty());
         segmenter.push(&tone(9_000.0, 10));
         assert!(segmenter.speaking, "speech is still heard over the noise");
+    }
+
+    #[test]
+    fn ends_once_over_a_steady_background_after_a_brief_pause() {
+        let mut segmenter = Segmenter::new();
+        let mut ends = Vec::new();
+        let mut audio_frames = 0;
+        // 20 ms square waves with a varying envelope, including a 600 ms pause.
+        for i in 0..400 {
+            let level = match i {
+                100..130 | 200.. => 600 + (i % 5) * 20,
+                _ => 4_000 + (i % 7) * 300,
+            } as i16;
+            let pcm =
+                std::array::from_fn::<_, FRAME, _>(|j| if j % 80 < 40 { level } else { -level });
+            for event in segmenter.push_for_epoch(&pcm, if i < 100 { 7 } else { 8 }) {
+                match event {
+                    Segment::Audio(samples, epoch) => {
+                        assert_eq!(epoch, 7);
+                        audio_frames += samples.len() / FRAME;
+                    }
+                    Segment::End => ends.push(i + 1),
+                    Segment::TooLong => panic!("lost the instruction"),
+                }
+            }
+        }
+        eprintln!("audio frames: {audio_frames}, end positions: {ends:?}");
+        assert_eq!(ends, [200 + END_FRAMES]);
+        assert_eq!(audio_frames, 200 + END_FRAMES);
+        assert!(!segmenter.speaking);
     }
 
     #[test]
