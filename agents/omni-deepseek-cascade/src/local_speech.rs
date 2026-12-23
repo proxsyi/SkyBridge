@@ -126,6 +126,62 @@ impl SpeechInbox {
 pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     /// `utterance` is the number of this piece of speech in the session.
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String);
+
+    /// Optional incremental preview of a not-yet-final recognizer revision for
+    /// `utterance`. Never an instruction: the caller must not execute, queue or
+    /// otherwise act on this text. A recognizer that never emits previews needs
+    /// no override; the default does nothing.
+    async fn on_partial_preview(&self, _utterance: u32, _text: &str) {}
+}
+
+/// One decoded event from a speech recognizer backend, independent of its wire
+/// format or process model.
+#[derive(Debug, PartialEq)]
+enum RecognizerEvent {
+    /// The backend finished loading (or reported its loaded state again).
+    Ready(bool),
+    Error(String),
+    /// A revisable, non-final decode of `id`. A recognizer may emit any number of
+    /// these, including zero, before its `Final` for the same id. Never treated
+    /// as an instruction. The bundled on-device [`Helper`] never emits this
+    /// today; the variant exists for a future/alternate recognizer backend.
+    #[allow(dead_code)] // no bundled recognizer emits previews yet
+    Partial { id: u32, text: String },
+    /// The one verified result for `id`. Only this variant may ever reach
+    /// [`SpokenInstructionHandler::on_spoken_instruction`].
+    Final { id: u32, text: String },
+}
+
+impl From<HelperReply> for RecognizerEvent {
+    fn from(reply: HelperReply) -> Self {
+        match reply {
+            HelperReply::Ready { ready } => RecognizerEvent::Ready(ready),
+            HelperReply::Error { error } => RecognizerEvent::Error(error),
+            HelperReply::Final { id, text } => RecognizerEvent::Final { id, text },
+        }
+    }
+}
+
+/// A speech recognizer backend: turns one session's PCM16 audio, keyed by
+/// utterance id, into [`RecognizerEvent`]s. Implementations own their own
+/// process/model lifecycle; the bundled on-device [`Helper`] subprocess is the
+/// default. A different on-device model or vendor can implement this trait
+/// without touching [`Segmenter`], [`LocalSpeech`]'s epoch/staleness fencing, or
+/// how sessions wire up a [`LocalSpeechClient`].
+#[async_trait]
+trait SpeechRecognizer: Send {
+    /// Streams one chunk of 16 kHz mono PCM16 audio belonging to utterance `id`.
+    async fn send_audio(&mut self, id: u32, samples: &[i16]) -> Result<()>;
+    /// Marks utterance `id` as finished speaking; a `Final` (and, optionally,
+    /// trailing `Partial`s that must be ignored) may follow for it.
+    async fn end_utterance(&mut self, id: u32) -> Result<()>;
+    /// Tells the backend utterance `id` was abandoned before it finished; no
+    /// result for `id` should be produced, and any already produced is void.
+    async fn discard_utterance(&mut self, id: u32) -> Result<()>;
+    /// Waits for the next event, or `None` once the backend has exited.
+    async fn next_event(&mut self) -> Option<RecognizerEvent>;
+    /// True once the backend has finished loading and is answering promptly.
+    fn is_ready(&self) -> bool;
 }
 
 /// Handle to the speech task of one session.
@@ -431,6 +487,37 @@ impl Helper {
     }
 }
 
+/// The bundled on-device [`SpeechRecognizer`]: a local subprocess speaking the
+/// framed-request/JSON-line protocol documented at the top of this module.
+#[async_trait]
+impl SpeechRecognizer for Helper {
+    async fn send_audio(&mut self, id: u32, samples: &[i16]) -> Result<()> {
+        self.send(b'a', id, samples).await
+    }
+
+    async fn end_utterance(&mut self, id: u32) -> Result<()> {
+        self.send(b'e', id, &[]).await
+    }
+
+    async fn discard_utterance(&mut self, id: u32) -> Result<()> {
+        self.send(b'x', id, &[]).await
+    }
+
+    async fn next_event(&mut self) -> Option<RecognizerEvent> {
+        let reply = self.replies.recv().await?;
+        // Only this implementation's own loaded-state signal may flip its own
+        // readiness; a trait default could not see wire-specific shapes like this.
+        if let HelperReply::Ready { ready: true } = reply {
+            self.ready = true;
+        }
+        Some(reply.into())
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready
+    }
+}
+
 struct Waiting {
     id: u32,
     epoch: u64,
@@ -443,7 +530,7 @@ struct Waiting {
 struct LocalSpeech {
     session_id: String,
     path: PathBuf,
-    helper: Option<Helper>,
+    helper: Option<Box<dyn SpeechRecognizer>>,
     failures: u32,
     segmenter: Segmenter,
     id: u32,
@@ -488,7 +575,7 @@ impl LocalSpeech {
             return;
         }
         match Helper::start(&self.path) {
-            Ok(helper) => self.helper = Some(helper),
+            Ok(helper) => self.helper = Some(Box::new(helper)),
             Err(err) => self.helper_failed(&format!("{err:#}")),
         }
     }
@@ -508,9 +595,25 @@ impl LocalSpeech {
         }
     }
 
-    async fn send(&mut self, tag: u8, samples: &[i16]) {
+    async fn send_audio_frame(&mut self, samples: &[i16]) {
         if let Some(helper) = self.helper.as_mut() {
-            if let Err(err) = helper.send(tag, self.id, samples).await {
+            if let Err(err) = helper.send_audio(self.id, samples).await {
+                self.helper_failed(&format!("{err:#}"));
+            }
+        }
+    }
+
+    async fn send_end_of_speech(&mut self) {
+        if let Some(helper) = self.helper.as_mut() {
+            if let Err(err) = helper.end_utterance(self.id).await {
+                self.helper_failed(&format!("{err:#}"));
+            }
+        }
+    }
+
+    async fn send_discard_current(&mut self) {
+        if let Some(helper) = self.helper.as_mut() {
+            if let Err(err) = helper.discard_utterance(self.id).await {
                 self.helper_failed(&format!("{err:#}"));
             }
         }
@@ -525,9 +628,9 @@ impl LocalSpeech {
         }
         self.last_audio = queued;
         if let (Some(helper), Some(oldest)) = (&self.helper, self.waiting.front()) {
-            if helper.ready && oldest.asked.elapsed() > REPLY_TIMEOUT {
+            if helper.is_ready() && oldest.asked.elapsed() > REPLY_TIMEOUT {
                 self.helper_failed("the helper stopped answering");
-            } else if !helper.ready && oldest.ended.elapsed() > MAX_RESULT_AGE {
+            } else if !helper.is_ready() && oldest.ended.elapsed() > MAX_RESULT_AGE {
                 // Still loading, and this would be too late to use. Do not let audio pile up.
                 if !self.warned_loading {
                     warn!("speech is ignored until the speech helper finishes loading");
@@ -549,12 +652,12 @@ impl LocalSpeech {
                     if self.started.map(|(id, ..)| id) != Some(self.id) {
                         self.speech_started(onset);
                     }
-                    self.send(b'a', &samples).await;
+                    self.send_audio_frame(&samples).await;
                 }
                 Segment::End => self.end_speech().await,
                 Segment::TooLong => {
                     warn!("ignored speech that was too long to be one instruction");
-                    self.send(b'x', &[]).await;
+                    self.send_discard_current().await;
                     self.id += 1;
                 }
             }
@@ -594,7 +697,7 @@ impl LocalSpeech {
             ended: self.last_audio,
             asked: Instant::now(),
         });
-        self.send(b'e', &[]).await;
+        self.send_end_of_speech().await;
         self.id += 1;
     }
 
@@ -611,60 +714,88 @@ impl LocalSpeech {
 
     async fn drop_speech(&mut self) {
         if self.segmenter.speaking {
-            self.send(b'x', &[]).await;
+            self.send_discard_current().await;
             self.id += 1;
         }
         self.segmenter.drop_sentence();
     }
 
-    /// Returns the text when it is still wanted and recent enough to act on.
-    fn accept(&mut self, reply: HelperReply) -> Option<(u32, u64, String)> {
-        let (id, text) = match reply {
-            HelperReply::Error { error } => {
+    /// What one recognizer event produced, for the caller to act on. Only
+    /// `Instruction` may ever be dispatched as a command.
+    fn accept_event(&mut self, event: RecognizerEvent) -> SpeechOutcome {
+        match event {
+            RecognizerEvent::Error(error) => {
                 warn!(
                     error_bytes = error.len(),
                     "speech helper reported a problem"
                 );
-                return None;
+                SpeechOutcome::None
             }
-            HelperReply::Ready { ready } => {
+            RecognizerEvent::Ready(ready) => {
                 if ready {
-                    if let Some(helper) = self.helper.as_mut() {
-                        helper.ready = true;
-                    }
                     self.waiting
                         .retain(|waiting| waiting.ended.elapsed() <= MAX_RESULT_AGE);
                 }
-                return None;
+                SpeechOutcome::None
             }
-            HelperReply::Final { id, text } => (id, text),
-        };
-        let index = self.waiting.iter().position(|waiting| waiting.id == id)?;
-        let Waiting { ended, epoch, .. } = self.waiting.remove(index)?;
-        let text = text.trim().to_owned();
-        self.failures = 0;
-        let elapsed = ended.elapsed();
-        if elapsed > MAX_RESULT_AGE {
-            warn!(
-                elapsed_ms = elapsed.as_millis() as u64,
-                "ignored a late speech result"
-            );
-            return None;
+            RecognizerEvent::Partial { id, text } => {
+                // Only a preview for speech we are still actually waiting on. A
+                // finished, discarded or superseded id must never surface a
+                // preview, exactly like a stale/duplicate final is rejected below.
+                if self.waiting.iter().any(|waiting| waiting.id == id) {
+                    SpeechOutcome::Preview {
+                        utterance: id,
+                        text,
+                    }
+                } else {
+                    SpeechOutcome::None
+                }
+            }
+            RecognizerEvent::Final { id, text } => {
+                let Some(index) = self.waiting.iter().position(|waiting| waiting.id == id) else {
+                    return SpeechOutcome::None;
+                };
+                let Waiting { ended, epoch, .. } = self.waiting.remove(index).unwrap();
+                let text = text.trim().to_owned();
+                self.failures = 0;
+                let elapsed = ended.elapsed();
+                if elapsed > MAX_RESULT_AGE {
+                    warn!(
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "ignored a late speech result"
+                    );
+                    return SpeechOutcome::None;
+                }
+                if text.is_empty() {
+                    return SpeechOutcome::None;
+                }
+                info!(
+                    stage = "local_speech_final",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    utterance = id,
+                    text_chars = text.chars().count(),
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "speech recognized"
+                );
+                SpeechOutcome::Instruction {
+                    utterance: id,
+                    epoch,
+                    text,
+                }
+            }
         }
-        if text.is_empty() {
-            return None;
-        }
-        info!(
-            stage = "local_speech_final",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            utterance = id,
-            text_chars = text.chars().count(),
-            elapsed_ms = elapsed.as_millis() as u64,
-            "speech recognized"
-        );
-        Some((id, epoch, text))
     }
+}
+
+/// Outcome of handing one [`RecognizerEvent`] to [`LocalSpeech::accept_event`].
+#[derive(Debug, PartialEq)]
+enum SpeechOutcome {
+    None,
+    /// A non-final preview; forward only to the optional preview seam.
+    Preview { utterance: u32, text: String },
+    /// The single verified final result; forward to the instruction handler.
+    Instruction { utterance: u32, epoch: u64, text: String },
 }
 
 async fn run_local_speech(
@@ -689,12 +820,16 @@ async fn run_local_speech(
                 Command::Gap(at) => speech.gap(at).await,
                 Command::Shutdown => break,
             },
-            reply = next_reply(&mut speech.helper) => match reply {
-                Some(reply) => {
-                    if let Some((utterance, epoch, text)) = speech.accept(reply) {
+            reply = next_recognizer_event(&mut speech.helper) => match reply {
+                Some(event) => match speech.accept_event(event) {
+                    SpeechOutcome::Instruction { utterance, epoch, text } => {
                         handler.on_spoken_instruction(utterance, epoch, text).await;
                     }
-                }
+                    SpeechOutcome::Preview { utterance, text } => {
+                        handler.on_partial_preview(utterance, &text).await;
+                    }
+                    SpeechOutcome::None => {}
+                },
                 None => speech.helper_failed("the helper exited"),
             },
             _ = tokio::time::sleep_until(gap), if speaking => {
@@ -704,9 +839,9 @@ async fn run_local_speech(
     }
 }
 
-async fn next_reply(helper: &mut Option<Helper>) -> Option<HelperReply> {
+async fn next_recognizer_event(helper: &mut Option<Box<dyn SpeechRecognizer>>) -> Option<RecognizerEvent> {
     match helper {
-        Some(helper) => helper.replies.recv().await,
+        Some(helper) => helper.next_event().await,
         None => std::future::pending().await,
     }
 }
@@ -741,12 +876,150 @@ mod tests {
             warned_loading: false,
             last_audio: now,
         };
-        let mut receive =
-            |line: &str| HelperReply::parse(line).and_then(|reply| speech.accept(reply));
-        assert_eq!(receive(r#"{"id":7,"text":"send","final":false}"#), None);
+        let mut receive = |line: &str| {
+            HelperReply::parse(line)
+                .map(|reply| speech.accept_event(reply.into()))
+                .unwrap_or(SpeechOutcome::None)
+        };
+        assert_eq!(
+            receive(r#"{"id":7,"text":"send","final":false}"#),
+            SpeechOutcome::None
+        );
         let correction = r#"{"id":7,"text":"send nothing"}"#;
-        assert_eq!(receive(correction), Some((7, 1, "send nothing".into())));
-        assert_eq!(receive(correction), None);
+        assert_eq!(
+            receive(correction),
+            SpeechOutcome::Instruction {
+                utterance: 7,
+                epoch: 1,
+                text: "send nothing".into(),
+            }
+        );
+        assert_eq!(receive(correction), SpeechOutcome::None);
+    }
+
+    /// New backends may revise a decode any number of times before the final
+    /// result; only the final one may ever reach the instruction handler.
+    #[test]
+    fn partial_revisions_never_become_the_dispatched_instruction() {
+        let now = Instant::now();
+        let mut speech = LocalSpeech {
+            session_id: "test".into(),
+            path: PathBuf::new(),
+            helper: None,
+            failures: 0,
+            segmenter: Segmenter::new(),
+            id: 2,
+            started: None,
+            waiting: VecDeque::from([Waiting {
+                id: 1,
+                epoch: 9,
+                ended: now,
+                asked: now,
+            }]),
+            restart_at: None,
+            warned_loading: false,
+            last_audio: now,
+        };
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Partial {
+                id: 1,
+                text: "turn".into(),
+            }),
+            SpeechOutcome::Preview {
+                utterance: 1,
+                text: "turn".into(),
+            }
+        );
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Partial {
+                id: 1,
+                text: "turn left".into(),
+            }),
+            SpeechOutcome::Preview {
+                utterance: 1,
+                text: "turn left".into(),
+            }
+        );
+        // The utterance must still be pending (not already consumed by a preview)
+        // and the final is the only event that produces an Instruction.
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Final {
+                id: 1,
+                text: "turn left".into(),
+            }),
+            SpeechOutcome::Instruction {
+                utterance: 1,
+                epoch: 9,
+                text: "turn left".into(),
+            }
+        );
+    }
+
+    /// A late preview for an id that already finalized, or was discarded, must
+    /// not surface a preview callback -- the same staleness/discard safety that
+    /// already applies to finals.
+    #[test]
+    fn stale_or_discarded_partial_is_dropped_not_previewed() {
+        let now = Instant::now();
+        let mut speech = LocalSpeech {
+            session_id: "test".into(),
+            path: PathBuf::new(),
+            helper: None,
+            failures: 0,
+            segmenter: Segmenter::new(),
+            id: 2,
+            started: None,
+            waiting: VecDeque::from([Waiting {
+                id: 1,
+                epoch: 9,
+                ended: now,
+                asked: now,
+            }]),
+            restart_at: None,
+            warned_loading: false,
+            last_audio: now,
+        };
+        // Sanity: previews work for the live pending utterance, so the later
+        // `None`s below prove staleness/discard rejection, not an absent feature.
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Partial {
+                id: 1,
+                text: "stop ev".into(),
+            }),
+            SpeechOutcome::Preview {
+                utterance: 1,
+                text: "stop ev".into(),
+            }
+        );
+        // Finalize utterance 1, removing it from `waiting`.
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Final {
+                id: 1,
+                text: "stop".into(),
+            }),
+            SpeechOutcome::Instruction {
+                utterance: 1,
+                epoch: 9,
+                text: "stop".into(),
+            }
+        );
+        // A late partial for the same, already-finished id must not preview.
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Partial {
+                id: 1,
+                text: "stop everything".into(),
+            }),
+            SpeechOutcome::None
+        );
+        // A partial for an id that was never registered as waiting (e.g.
+        // discarded before any result arrived) must not preview either.
+        assert_eq!(
+            speech.accept_event(RecognizerEvent::Partial {
+                id: 42,
+                text: "unexpected".into(),
+            }),
+            SpeechOutcome::None
+        );
     }
 
     #[tokio::test]
