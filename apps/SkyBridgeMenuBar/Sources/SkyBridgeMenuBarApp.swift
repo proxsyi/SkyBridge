@@ -561,6 +561,17 @@ final class BridgeViewModel: ObservableObject {
         proc.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["HOME"] = NSHomeDirectory()
+        // Advertise local speech only for the packaged, supported helper pair.
+        env.removeValue(forKey: "SKY_BRIDGE_BUNDLED_SPEECH")
+        let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
+        if #available(macOS 26.0, *),
+           binPath == helpers.appendingPathComponent("sky-bridge").path,
+           FileManager.default.isExecutableFile(atPath: helpers.appendingPathComponent("sky-bridge-speech").path) {
+            env["SKY_BRIDGE_BUNDLED_SPEECH"] = "1"
+        }
+        if UserDefaults.standard.bool(forKey: "DisableLocalSpeech") {
+            env["SKY_BRIDGE_SPEECH_PROFILE_URL"] = "off"
+        }
         proc.environment = env
         if let logHandle {
             proc.standardOutput = logHandle

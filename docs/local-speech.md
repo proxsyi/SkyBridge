@@ -31,13 +31,11 @@ The bridge ignores corrections without an executing task or from an older run, i
 
 ## Saved loopback profiles
 
-Speech is off by default. To opt in for one saved profile, quit the menu app and its bridge, then launch the menu executable with the exact saved base URL (no trailing slash):
+**Voice is on by default** in the menu app on macOS 26 or newer with the bundled speech helper. This includes existing saved loopback profiles after an update. Use Skydive’s voice controls to speak or mute. SkyBridge processes incoming session audio on your Mac, not through a separate microphone. The selected model receives final transcripts and may forward them remotely. Only use profiles you trust. This does not enable recording.
 
-```sh
-SKY_BRIDGE_SPEECH_PROFILE_URL=http://127.0.0.1:8181/p/local/v1 /Applications/SkyBridge.app/Contents/MacOS/SkyBridgeMenuBar
-```
+To keep the app typed-only across restarts, quit it, run `defaults write com.skybridge.menubar DisableLocalSpeech -bool true` and reopen it. Set that preference to `false` and relaunch to restore the default. This opt-out takes priority over any speech URL.
 
-Use a trusted endpoint: the selected model receives transcripts, and a service behind that URL may forward them remotely. Consent follows the URL, not the identity of the service listening there. Other URLs remain typed-only in the embedded adapter. Restart without the variable to turn speech off. This setting does not change official forwarding or the standalone agent.
+For a single launch, set `SKY_BRIDGE_SPEECH_PROFILE_URL=off` to disable speech or set it to one exact saved base URL (no trailing slash) to restrict transcripts to that profile. An empty, invalid or mismatched value keeps speech off. A matching URL still explicitly requires the helper. Unset the variable to use the bundled default. Standalone bridge processes without the app capability remain typed-only by default. Official forwarding and standalone agent flags are unchanged.
 
 [Guardian](openai-compatible.md#optional-guardian) is independent of speech. A speech URL mismatch leaves speech off, but a set `SKY_BRIDGE_GUARDIAN_PROFILE_URL` that does not exactly match the saved profile blocks session startup.
 
@@ -45,7 +43,7 @@ Use macOS 26 or newer and build with SDK 26 or newer. The bridge only looks besi
 
 **Changed: cloud voice was removed**
 
-The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are spoken replies. This is a breaking change. Each session now uses one main model, and voice is off unless you turn on on-device speech.
+The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are spoken replies. This is a breaking change. Each session uses one main model. The standalone agent still requires `--voice-model local` to enable speech unless configured through its environment.
 
 - If `--voice-model` or `SKY_BRIDGE_VOICE_MODEL` names a cloud model, the server stops with an error. Use `local` or `none`.
 - Old variables such as `OMNI_MODEL`, `OMNI_VOICE` and `DASHSCOPE_REALTIME_WS_URL` also stop the server, with an error that names them. Delete them, or set `SKY_BRIDGE_VOICE_MODEL` to `local` or `none` and they are ignored.

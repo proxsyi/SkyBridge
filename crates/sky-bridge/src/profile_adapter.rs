@@ -155,6 +155,19 @@ impl<'a> Profile<'a> {
         Ok(())
     }
 
+    // A configured URL is a restriction, even when empty or not UTF-8.
+    // Never widen it to the app default when changing profiles.
+    fn speech_target<'s>(
+        &'s self,
+        setting: Option<&'s std::ffi::OsStr>,
+        bundled: bool,
+    ) -> Option<&'s str> {
+        match setting {
+            Some(value) => value.to_str(),
+            None => bundled.then_some(self.base),
+        }
+    }
+
     fn agent_config(
         &self,
         speech_url: Option<&str>,
@@ -204,13 +217,16 @@ impl<'a> Profile<'a> {
     }
 
     pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
-        let speech_url = std::env::var("SKY_BRIDGE_SPEECH_PROFILE_URL").ok();
+        let setting = std::env::var_os("SKY_BRIDGE_SPEECH_PROFILE_URL");
+        let bundled = std::env::var_os("SKY_BRIDGE_BUNDLED_SPEECH").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let speech_url = self.speech_target(setting.as_deref(), bundled);
         let guardian_url = match std::env::var("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
             Ok(url) => Some(url),
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("Guardian URL must be UTF-8"),
         };
-        let config = self.agent_config(speech_url.as_deref(), guardian_url.as_deref())?;
+        let config = self.agent_config(speech_url, guardian_url.as_deref())?;
         config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
         #[allow(deprecated)]
@@ -224,6 +240,22 @@ impl<'a> Profile<'a> {
 #[cfg(test)]
 mod speech_tests {
     use super::*;
+
+    #[test]
+    fn bundled_voice_defaults_on_without_guardian_or_recording() {
+        let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
+        let config = profile.agent_config(profile.speech_target(None, true), None).unwrap();
+        assert_eq!(config.voice_protocol, VoiceProtocol::LocalSpeech);
+        assert!(config.guardian.is_none());
+        assert!(config.trace_dir.is_none());
+    }
+
+    #[test]
+    fn explicit_off_overrides_app_default() {
+        let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
+        let target = profile.speech_target(Some(std::ffi::OsStr::new("off")), true);
+        assert_eq!(profile.agent_config(target, None).unwrap().voice_protocol, VoiceProtocol::None);
+    }
 
     #[test]
     fn exact_profile_selects_local_speech() {
@@ -243,17 +275,18 @@ mod speech_tests {
     #[test]
     fn switching_ports_does_not_transfer_speech_consent() {
         let profile = Profile::parse("http://127.0.0.1:8182/p/local/v1").unwrap();
+        let other = std::ffi::OsStr::new("http://127.0.0.1:8181/p/local/v1");
         let config = profile
-            .agent_config(Some("http://127.0.0.1:8181/p/local/v1"), None)
+            .agent_config(profile.speech_target(Some(other), true), None)
             .unwrap();
         assert_eq!(config.voice_protocol, VoiceProtocol::None);
         assert!(config.speech_helper.is_none());
     }
 
     #[test]
-    fn speech_and_guardian_are_off_by_default() {
+    fn no_app_capability_keeps_typed_sessions_available() {
         let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
-        let config = profile.agent_config(None, None).unwrap();
+        let config = profile.agent_config(profile.speech_target(None, false), None).unwrap();
         assert!(config.guardian.is_none());
         assert_eq!(config.voice_protocol, VoiceProtocol::None);
         assert!(config.speech_helper.is_none());
