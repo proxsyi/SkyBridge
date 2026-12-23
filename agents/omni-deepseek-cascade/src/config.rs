@@ -259,6 +259,14 @@ impl fmt::Debug for GuardianConfig {
 }
 
 impl GuardianConfig {
+    /// Build Guardian settings for the exact endpoint and model already resolved
+    /// for this session's own provider configuration. Validity is established by
+    /// `validate` below, run from `AgentServerConfig::validate`; this constructor
+    /// performs no checks itself.
+    pub fn new(endpoint: String, model: String) -> Self {
+        Self { endpoint, model }
+    }
+
     pub(crate) fn validate(&self, config: &AgentServerConfig) -> Result<()> {
         if config.provider != ProviderId::OpenAiCompatible
             || self.endpoint != config.cua_http_url()

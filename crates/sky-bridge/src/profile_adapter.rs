@@ -155,7 +155,11 @@ impl<'a> Profile<'a> {
         Ok(())
     }
 
-    fn agent_config(&self, speech_url: Option<&str>) -> anyhow::Result<AgentServerConfig> {
+    fn agent_config(
+        &self,
+        speech_url: Option<&str>,
+        guardian_url: Option<&str>,
+    ) -> anyhow::Result<AgentServerConfig> {
         // Scope consent to the whole endpoint, not a model name shared by other ports.
         let (voice_protocol, speech_helper) = if speech_url == Some(self.base) {
             let helper = std::env::current_exe()?.with_file_name("sky-bridge-speech");
@@ -163,6 +167,16 @@ impl<'a> Profile<'a> {
         } else {
             (VoiceProtocol::None, None)
         };
+        let chat_url = format!("{}/chat/completions", self.base);
+        // Guardian opt-in is scoped to this exact saved base, the same way speech
+        // consent is. A mismatched, missing or Unicode-altered value fails closed:
+        // it simply leaves review off for this session rather than approximating a
+        // match. Reusing `chat_url` and `self.model` verbatim for both the primary
+        // and Guardian fields means a matched opt-in is always internally
+        // consistent, so there is no path where it "matches" but still ends up
+        // running the session unguarded.
+        let guardian = (guardian_url == Some(self.base))
+            .then(|| GuardianConfig::new(chat_url.clone(), self.model.to_owned()));
         // Never inherit unrelated provider credentials or CLI dotenv settings.
         let config = AgentServerConfig {
             host: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -174,9 +188,9 @@ impl<'a> Profile<'a> {
             speech_helper,
             coordinate_space: CoordinateSpace::Auto,
             dashscope_api_key: SecretApiKey::default(),
-            dashscope_http_url: format!("{}/chat/completions", self.base),
+            dashscope_http_url: chat_url,
             cua_model: self.model.to_owned(),
-            guardian: None,
+            guardian,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -192,7 +206,8 @@ impl<'a> Profile<'a> {
 
     pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
         let speech_url = std::env::var("SKY_BRIDGE_SPEECH_PROFILE_URL").ok();
-        let config = self.agent_config(speech_url.as_deref())?;
+        let guardian_url = std::env::var("SKY_BRIDGE_GUARDIAN_PROFILE_URL").ok();
+        let config = self.agent_config(speech_url.as_deref(), guardian_url.as_deref())?;
         config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
         #[allow(deprecated)]
@@ -211,7 +226,7 @@ mod speech_tests {
     fn exact_profile_selects_local_speech() {
         let url = "http://127.0.0.1:8181/p/local/v1";
         let profile = Profile::parse(url).unwrap();
-        let config = profile.agent_config(Some(url)).unwrap();
+        let config = profile.agent_config(Some(url), None).unwrap();
         assert_eq!(config.voice_protocol, VoiceProtocol::LocalSpeech);
         assert_eq!(
             config.speech_helper.unwrap(),
@@ -226,7 +241,7 @@ mod speech_tests {
     fn switching_ports_does_not_transfer_speech_consent() {
         let profile = Profile::parse("http://127.0.0.1:8182/p/local/v1").unwrap();
         let config = profile
-            .agent_config(Some("http://127.0.0.1:8181/p/local/v1"))
+            .agent_config(Some("http://127.0.0.1:8181/p/local/v1"), None)
             .unwrap();
         assert_eq!(config.voice_protocol, VoiceProtocol::None);
         assert!(config.speech_helper.is_none());
@@ -235,8 +250,57 @@ mod speech_tests {
     #[test]
     fn speech_is_off_by_default() {
         let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
-        let config = profile.agent_config(None).unwrap();
+        let config = profile.agent_config(None, None).unwrap();
         assert_eq!(config.voice_protocol, VoiceProtocol::None);
         assert!(config.speech_helper.is_none());
+    }
+}
+
+#[cfg(test)]
+mod guardian_tests {
+    use super::*;
+
+    #[test]
+    fn exact_profile_guardian_url_enables_review_with_verified_model() {
+        let url = "http://127.0.0.1:8181/p/local/v1";
+        let profile = Profile::parse(url).unwrap();
+        let config = profile.agent_config(None, Some(url)).unwrap();
+        assert!(
+            config.guardian.is_some(),
+            "exact saved-profile opt-in must enable Guardian"
+        );
+        // GuardianConfig's fields stay private to the agent-server crate; proving
+        // AgentServerConfig::validate (which runs GuardianConfig::validate) still
+        // succeeds is the only cross-crate evidence that the review endpoint and
+        // model agree with this profile's own verified primary model.
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn mismatched_profile_port_does_not_grant_guardian_consent() {
+        let profile = Profile::parse("http://127.0.0.1:8182/p/local/v1").unwrap();
+        let config = profile
+            .agent_config(None, Some("http://127.0.0.1:8181/p/local/v1"))
+            .unwrap();
+        assert!(
+            config.guardian.is_none(),
+            "opt-in for a different saved profile must not cross over"
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn unicode_lookalike_opt_in_fails_closed_without_guardian() {
+        let url = "http://127.0.0.1:8181/p/local/v1";
+        let profile = Profile::parse(url).unwrap();
+        // A trailing zero-width space is invisible but makes this value
+        // byte-for-byte different from the saved base.
+        let lookalike = format!("{url}\u{200B}");
+        let config = profile.agent_config(None, Some(&lookalike)).unwrap();
+        assert!(
+            config.guardian.is_none(),
+            "a non-exact opt-in must fail closed rather than guess a match"
+        );
+        assert!(config.validate().is_ok());
     }
 }
