@@ -13,6 +13,7 @@ pub mod h264_sei;
 pub mod guardian;
 pub mod named_app;
 pub mod og_compiler;
+pub mod outcome_verifier;
 pub mod proxy;
 pub mod session_traffic;
 pub mod sim_client;

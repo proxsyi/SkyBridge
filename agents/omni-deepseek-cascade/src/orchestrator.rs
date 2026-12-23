@@ -16,6 +16,7 @@ use sky_bridge_protocol::{
     SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
 use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
+use sky_bridge_protocol::outcome_verifier::{NoopOutcomeVerifier, OutcomeVerifier};
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
@@ -48,6 +49,10 @@ pub struct CascadeOrchestratorBackend {
     sampler: AdaptiveFrameSampler,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
     local_checks: Option<LocalChecks>,
+    /// Architectural seam only (#19): off by default (the no-op pass-through
+    /// below), not invoked by any dispatch/completion/safety path in this
+    /// pass. See `sky_bridge_protocol::outcome_verifier`.
+    outcome_verifier: Arc<dyn OutcomeVerifier>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -65,6 +70,7 @@ impl CascadeOrchestratorBackend {
             sampler,
             spoken_intent: Arc::new(StopPhraseClassifier),
             local_checks: None,
+            outcome_verifier: Arc::new(NoopOutcomeVerifier),
         })
     }
 
@@ -108,8 +114,24 @@ impl CascadeOrchestratorBackend {
         self
     }
 
+    /// Attach a future outcome-verification role. Replacing the no-op
+    /// pass-through here changes which `OutcomeVerifier` this backend
+    /// holds, but nothing in this pass calls `verify()`, so no behavior
+    /// changes until a real verification call site is added.
+    #[must_use]
+    pub fn with_outcome_verifier(mut self, verifier: Arc<dyn OutcomeVerifier>) -> Self {
+        self.outcome_verifier = verifier;
+        self
+    }
+
     pub fn config(&self) -> &AgentServerConfig {
         &self.config
+    }
+
+    /// Exposed so the attached verifier is a real (non-dead) field; not
+    /// called from any dispatch/completion/safety path in this pass.
+    pub fn outcome_verifier(&self) -> &Arc<dyn OutcomeVerifier> {
+        &self.outcome_verifier
     }
 }
 
@@ -2855,6 +2877,78 @@ mod tests {
         assert_eq!(f.push("computer.hold command\n"), "computer.hold command\n");
         assert_eq!(f.push("move500,oops\nrelease\n"), "release\n");
         assert_eq!(f.finish(), "");
+    }
+
+    fn minimal_cascade_config() -> AgentServerConfig {
+        use crate::config::{
+            SecretApiKey, DEFAULT_FRAME_SETTLE_THRESHOLD, DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            DEFAULT_JPEG_QUALITY, DEFAULT_MAX_SETTLE_MS, DEFAULT_SLIDING_WINDOW_IMAGES,
+            DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        use crate::providers::{CoordinateSpace, ProviderId};
+        AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::OpenAiCompatible,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Auto,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: "http://127.0.0.1:1/v1/chat/completions".to_owned(),
+            cua_model: "test-model".to_owned(),
+            guardian: None,
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 10,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        }
+    }
+
+    /// #19 seam: unconfigured sessions default to the no-op pass-through
+    /// (proving "off by default"), and `with_outcome_verifier` can replace
+    /// it (proving the role is independently swappable) -- without any
+    /// production call site invoking `verify()` in this pass.
+    #[tokio::test]
+    async fn outcome_verifier_defaults_to_noop_and_is_independently_swappable() {
+        use sky_bridge_protocol::outcome_verifier::{VerificationInput, VerificationOutcome};
+
+        let default_backend = CascadeOrchestratorBackend::new(minimal_cascade_config()).unwrap();
+        let default_input = VerificationInput {
+            request: "irrelevant to the default seam",
+            reported_success: false,
+        };
+        assert_eq!(
+            default_backend.outcome_verifier().verify(default_input).await,
+            VerificationOutcome::Verified,
+            "unconfigured sessions must use the off-by-default no-op pass-through"
+        );
+
+        struct AlwaysUnverified;
+        #[async_trait]
+        impl OutcomeVerifier for AlwaysUnverified {
+            async fn verify(&self, _input: VerificationInput<'_>) -> VerificationOutcome {
+                VerificationOutcome::Unverified
+            }
+        }
+        let swapped_backend = CascadeOrchestratorBackend::new(minimal_cascade_config())
+            .unwrap()
+            .with_outcome_verifier(Arc::new(AlwaysUnverified));
+        let swapped_input = VerificationInput {
+            request: "irrelevant to the swapped seam",
+            reported_success: true,
+        };
+        assert_eq!(
+            swapped_backend.outcome_verifier().verify(swapped_input).await,
+            VerificationOutcome::Unverified,
+            "the role must be independently replaceable, exactly like DraftClassifier/SpokenIntentClassifier"
+        );
     }
 
     #[test]
