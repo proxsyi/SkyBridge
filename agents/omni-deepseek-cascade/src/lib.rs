@@ -929,6 +929,9 @@ mod tests {
         let mut saw_input_accepted = false;
         let mut saw_task_active = false;
         let mut saw_task_done = false;
+        // Liveness signal (`computer.inspect.started`) observed per CUA turn, so
+        // Skydive's frontend has evidence of progress during slow model turns.
+        let mut inspect_started: Vec<i64> = Vec::new();
         for i in 0..40 {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let rgb_next = vec![(80 + (i % 10)) as u8; 640 * 360 * 3];
@@ -942,6 +945,11 @@ mod tests {
                     ServerWireEvent::InputAccepted { delivery, .. } => {
                         assert_eq!(delivery, "inference_transport");
                         saw_input_accepted = true;
+                    }
+                    ServerWireEvent::ComputerInspectStarted {
+                        input_video_capture_ntp_ms,
+                    } => {
+                        inspect_started.push(input_video_capture_ntp_ms);
                     }
                     ServerWireEvent::MemoryUpdate {
                         update: Some(mutation),
@@ -1012,6 +1020,17 @@ mod tests {
         assert!(steps[1..]
             .iter()
             .all(|stage| events[at(stage)]["task_id"] == 1));
+        // One computer.inspect.started liveness event per CUA turn, carrying that
+        // turn's exact capture_ntp_ms (same value logged at cua_turn_start).
+        let turn_start_captures: Vec<i64> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_start")
+            .map(|event| event["capture_ntp_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            inspect_started, turn_start_captures,
+            "expected a computer.inspect.started liveness event per CUA turn"
+        );
         assert_eq!(task_ends(&events, 1), ["cua_task_completed model_finished"]);
         let turns: Vec<_> = events
             .iter()

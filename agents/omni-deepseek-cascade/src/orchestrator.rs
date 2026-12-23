@@ -794,6 +794,11 @@ impl SessionOrchestrator {
             // Only the original user goal and accepted method carry authorization.
             // Never bind history, planner guidance or retry feedback.
             let capture = sampled.frame.capture_ntp_ms;
+            // Native Skydive otherwise sees nothing while the model is slow to
+            // respond (observed ttft up to ~39s locally). Signal liveness for the
+            // frame under analysis the moment this turn starts waiting on the
+            // model, so a slow response reads as "working" rather than stalled.
+            let _ = self.handle.send_inspect_started(capture).await;
             let mut streamer = match &self.guardian {
                 Some(reviewer) => OgTurnStreamer::guarded(
                     self.handle.clone(),
