@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- After a direct app switch, the bundled Mac helper checks focus for 1.5 seconds. If it detects a switch away or cannot verify focus, it reports failure without taking focus back. Already-focused apps and Command-Tab requests skip this check.
+
 - On authenticated same-Mac custom sessions, standalone focus requests for Hermes, ChatGPT, Messages/iMessage and TextEdit now use one verified bundle-ID switch instead of cycling apps. Unverified sessions and Guardian-enabled profiles stop rather than falling back to input.
 
 - The bundled Mac helper now interprets draft intent once per task through replaceable Rust rules. The default stays local; changing the classifier does not grant send permission.
