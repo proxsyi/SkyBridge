@@ -423,6 +423,28 @@ impl OgTurnStreamer {
                         crate::named_app::InputBlocked
                     );
                 }
+                // A line that bundles its own Hold/Drag with a trailing Release (a
+                // "chord": `press ctrl+c`, `drag X Y`) assumes nothing else is held.
+                // The wire `computer.release` has no selectivity -- it releases every
+                // currently held key/button, not just the ones this line just pressed
+                // (see CommandBatchOutcome::held_modifiers and sim_client's `held.clear()`
+                // on any Release). If an unrelated `hold` from an earlier, separate line
+                // is still open, dispatching this line's own release would silently drop
+                // it without the model asking to -- stopping, e.g., an in-progress game
+                // movement key the model never mentioned in this line. Reject the line
+                // instead of executing a chord that would have that hidden side effect;
+                // the model can `release` explicitly first if it really means to.
+                if self.has_open_press()
+                    && payloads.len() > 1
+                    && matches!(payloads.last(), Some(CommandPayload::Release {}))
+                    && payloads.iter().any(|p| {
+                        matches!(p, CommandPayload::Hold { .. } | CommandPayload::Drag { .. })
+                    })
+                {
+                    bail!(
+                        "`{raw_line}` would also release an unrelated already-held key or button; release it explicitly first"
+                    );
+                }
                 let mut updates = Vec::with_capacity(payloads.len());
                 for payload in payloads {
                     let command_id = self.alloc_command_id();

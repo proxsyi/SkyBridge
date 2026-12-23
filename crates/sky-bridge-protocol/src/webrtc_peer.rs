@@ -2067,6 +2067,37 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn chord_release_does_not_drop_unrelated_held_key() {
+        // Regression for item 17: a held movement key from one line (`hold w`)
+        // must not be silently released by a later, unrelated chord line
+        // (`press ctrl+c`) whose own trailing `computer.release` has no
+        // selectivity on the wire and would otherwise clear every open hold.
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None);
+        turn.push_delta("hold w\n").await.unwrap();
+        let chord = turn.push_delta("press ctrl+c\n").await;
+        assert!(
+            chord.is_err(),
+            "chord that would also drop the already-held w key must be rejected"
+        );
+        // The earlier hold must remain tracked as open; the rejected chord
+        // must not have reached the wire at all.
+        assert!(turn.has_open_press());
+        let batches: Vec<_> = std::iter::from_fn(|| writes.try_recv().ok())
+            .map(|wire| serde_json::from_str::<serde_json::Value>(&wire).unwrap())
+            .filter(|event| event["type"] == "computer.commands")
+            .collect();
+        assert_eq!(batches.len(), 1, "only the original `hold w` batch was sent");
+        turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn single_tab_close_rejects_normalized_key_alias() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
