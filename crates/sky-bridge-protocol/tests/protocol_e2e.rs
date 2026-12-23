@@ -1130,17 +1130,30 @@ fn test_real_v26_1214_command_results_without_timestamp_and_inspect_started() ->
 }
 
 #[test]
-fn test_hold_mouse_button_compiles_to_computer_drag_and_nested_symbolic_hotkeys() -> Result<()> {
+fn test_hold_mouse_button_requires_explicit_button_prefix_and_nested_symbolic_hotkeys()
+-> Result<()> {
     use sky_bridge_protocol::{
         compile_og_line, BootstrapOfferEnvelope, BootstrapSessionOffer, CommandPayload,
         OgCompiledLine,
     };
 
-    // Mouse button hold (`hold left`) MUST compile to `computer.drag` (`{"type":"computer.drag","button":"left"}`),
-    // never `computer.hold` with a nonexistent `"button"` field.
+    // SAFETY FIX: bare `hold left` is the dangerous ambiguous case the user hit live (the
+    // model meant the Left ARROW key but got a mouse button hold instead). It now compiles
+    // to `computer.hold` with key="left" -- a KEYBOARD hold, not `computer.drag`.
     let compiled = compile_og_line("hold left")?.expect("expected command");
+    let wire = match compiled {
+        OgCompiledLine::Commands(cmds) => serde_json::to_value(&cmds[0])?,
+        other => panic!("unexpected compiled hold line: {other:?}"),
+    };
+    assert_eq!(wire["type"], "computer.hold");
+    assert_eq!(wire["key"], "left");
+    assert!(wire.get("button").is_none());
+
+    // Mouse button hold now requires the explicit `button:<name>` prefix and MUST compile to
+    // `computer.drag` (`{"type":"computer.drag","button":"left"}`), never `computer.hold`.
+    let explicit_mouse_hold = compile_og_line("hold button:left")?.expect("expected command");
     assert_eq!(
-        compiled,
+        explicit_mouse_hold,
         OgCompiledLine::Commands(vec![CommandPayload::Drag {
             button: "left".to_string()
         }])
@@ -1170,6 +1183,7 @@ fn test_hold_mouse_button_compiles_to_computer_drag_and_nested_symbolic_hotkeys(
     assert_eq!(wire["type"], "computer.hold");
     assert_eq!(wire["key"], "command");
     assert!(wire.get("button").is_none());
+
 
     // Real v26.1214 `Skydive.app` nests `symbolic_hotkeys` inside `session.computer.keyboard.symbolic_hotkeys`.
     let offer_json = r#"{
@@ -1239,5 +1253,114 @@ fn test_cold_typed_offer_video_ssrc_and_embedded_submission_id() -> Result<()> {
         sky_bridge_protocol::events::extract_input_submission_id(&input_val).as_deref(),
         Some("2CC666CC-70C1-4AE2-8222-F9C3BA9A0618")
     );
+    Ok(())
+}
+
+#[test]
+fn test_click_left_compiles_to_single_atomic_down_up_command() -> Result<()> {
+    // `click left` (no coordinate, current cursor position) must compile to exactly ONE
+    // wire command -- a single atomic `computer.click` down+up -- never a separate
+    // `computer.hold` + `computer.release` chord the model would have to balance itself.
+    let compiled = compile_og_line("click left")?.expect("expected click command");
+    assert_eq!(
+        compiled,
+        OgCompiledLine::Commands(vec![CommandPayload::Click {
+            button: "left".to_string()
+        }])
+    );
+    match compiled {
+        OgCompiledLine::Commands(cmds) => assert_eq!(cmds.len(), 1, "click must be one command"),
+        other => panic!("unexpected compiled click line: {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn test_click_right_distinct_from_hold_key_right_arrow() -> Result<()> {
+    // `click right` at a coordinate is an atomic mouse right-click (button="right").
+    let click_right = compile_og_line("click 300,400 right")?.expect("expected click command");
+    assert_eq!(
+        click_right,
+        OgCompiledLine::Commands(vec![
+            CommandPayload::Move {
+                x: CoordinateAxis::Absolute(300),
+                y: CoordinateAxis::Absolute(400),
+            },
+            CommandPayload::Click {
+                button: "right".to_string(),
+            },
+        ])
+    );
+
+    // `hold key:Right` remains an accepted explicit alias for the (now-default) keyboard hold.
+    // It must compile to `computer.hold` with key="right" and MUST NEVER collapse into a
+    // mouse button hold/drag.
+    let key_hold = compile_og_line("hold key:Right")?.expect("expected key hold");
+    assert_eq!(
+        key_hold,
+        OgCompiledLine::Commands(vec![CommandPayload::Hold {
+            key: Some("right".to_string()),
+            character: None,
+        }])
+    );
+
+    // SAFETY FIX: bare `hold right` now means the KEYBOARD Right arrow key by default --
+    // this is the fix for the direction-word-vs-mouse-button ambiguity that produced stray
+    // right-clicks (e.g. during Snake) when the model meant to hold the Right arrow key.
+    let bare_hold = compile_og_line("hold right")?.expect("expected key hold");
+    assert_eq!(
+        bare_hold,
+        OgCompiledLine::Commands(vec![CommandPayload::Hold {
+            key: Some("right".to_string()),
+            character: None,
+        }])
+    );
+
+    // The rare mouse-button-hold case now requires the explicit `button:` prefix.
+    let explicit_mouse_hold = compile_og_line("hold button:right")?.expect("expected mouse hold");
+    assert_eq!(
+        explicit_mouse_hold,
+        OgCompiledLine::Commands(vec![CommandPayload::Drag {
+            button: "right".to_string()
+        }])
+    );
+    Ok(())
+}
+
+#[test]
+fn test_click_middle_button4_button5_round_trip() -> Result<()> {
+    // `click middle`, `click button4` (back) and `click button5` (forward) each compile to
+    // one atomic `computer.click` with the exact button name on the wire -- button4/button5
+    // previously had no recognized token and silently fell back to "left".
+    let middle = compile_og_line("click middle")?.expect("expected middle click");
+    assert_eq!(
+        middle,
+        OgCompiledLine::Commands(vec![CommandPayload::Click {
+            button: "middle".to_string()
+        }])
+    );
+
+    let back = compile_og_line("click button4")?.expect("expected button4 click");
+    assert_eq!(
+        back,
+        OgCompiledLine::Commands(vec![CommandPayload::Click {
+            button: "button4".to_string()
+        }])
+    );
+
+    let forward = compile_og_line("click button5")?.expect("expected button5 click");
+    assert_eq!(
+        forward,
+        OgCompiledLine::Commands(vec![CommandPayload::Click {
+            button: "button5".to_string()
+        }])
+    );
+
+    // Round-trip through serde to confirm the wire shape is `{"type":"computer.click","button":"button4"}`.
+    let wire = serde_json::to_value(&CommandPayload::Click {
+        button: "button4".to_string(),
+    })?;
+    assert_eq!(wire["type"], "computer.click");
+    assert_eq!(wire["button"], "button4");
     Ok(())
 }

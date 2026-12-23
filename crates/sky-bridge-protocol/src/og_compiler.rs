@@ -1417,6 +1417,11 @@ fn normalize_button(s: &str) -> String {
     match s.trim().to_ascii_lowercase().as_str() {
         "right" | "secondary" => "right".to_string(),
         "middle" | "center" => "middle".to_string(),
+        // "Back"/"forward" browser-navigation mouse buttons (XButton1/XButton2 on Windows,
+        // button 8/9 on X11, "back"/"forward" aux buttons on macOS). Previously unrecognized
+        // and silently coerced to "left" below.
+        "button4" | "back" | "mouse4" | "x1" | "b4" => "button4".to_string(),
+        "button5" | "forward" | "mouse5" | "x2" | "b5" => "button5".to_string(),
         _ => "left".to_string(),
     }
 }
@@ -1570,16 +1575,39 @@ fn compile_hold(rest: &str) -> Result<CommandPayload> {
         bail!("hold requires key, character, or button");
     }
     let lower = r.to_ascii_lowercase();
-    // On the wire, `computer.hold` only decodes keyboard `key`/`character`, whereas mouse button
-    // press-and-hold is `computer.drag` (`{"type":"computer.drag","button":"left"}`).
-    if matches!(lower.as_str(), "left" | "right" | "middle") {
-        return Ok(CommandPayload::Drag { button: lower });
-    }
-    if let Some(btn) = lower.strip_prefix("button:") {
+    // SAFETY DEFAULT (flipped from the prior round): a bare direction/arrow word (`left`,
+    // `right`, `middle`, `up`, `down`, ...) under `hold` resolves to the KEYBOARD key by
+    // default. This is overwhelmingly the common case (games, navigation) and the dangerous
+    // one to get wrong -- the reported bug was the model saying `hold Right` meaning the
+    // Right ARROW key and getting a mouse right-button hold/drag instead (stray right-clicks
+    // mid-game, e.g. during Snake). Mouse-button hold/drag is now the RARE case and requires
+    // an explicit, unambiguous `button:<name>` (or `mouse:<name>`) prefix.
+    if let Some(btn) = lower
+        .strip_prefix("button:")
+        .or_else(|| lower.strip_prefix("mouse:"))
+    {
+        if btn.is_empty() {
+            bail!("hold button: requires a mouse button name");
+        }
         return Ok(CommandPayload::Drag {
             button: normalize_button(btn),
         });
     }
+    // `key:<name>` is still accepted as an explicit (now redundant, but harmless) alias for
+    // the keyboard-hold default below, kept for anyone who already adopted it.
+    if let Some(k) = lower.strip_prefix("key:") {
+        if k.is_empty() {
+            bail!("hold key: requires a key name or character");
+        }
+        let raw = r[r.len() - k.len()..].trim();
+        let (key, character) = normalize_key_or_char(raw);
+        return Ok(CommandPayload::Hold { key, character });
+    }
+    // Default: everything else -- including `left`/`right`/`middle`/`up`/`down` and modifier
+    // names like `command`/`shift` -- is a KEYBOARD hold. On the wire, `computer.hold` only
+    // decodes keyboard `key`/`character`; mouse button press-and-hold is `computer.drag`
+    // (`{"type":"computer.drag","button":"left"}`) and must now be requested explicitly via
+    // `hold button:left` / `hold mouse:left`.
     let (key, character) = normalize_key_or_char(r);
     Ok(CommandPayload::Hold { key, character })
 }
