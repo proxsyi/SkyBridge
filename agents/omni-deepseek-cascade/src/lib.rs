@@ -849,8 +849,8 @@ mod tests {
                     let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
                     let stream = async_stream_chunks(if turn == 1 {
                         vec![
-                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"bad_private_fragment\\nmove528,314\\nclick left\\ntext hello \"}}]}\n\n"),
-                            (8, "data: {\"choices\":[{\"delta\":{\"content\":\"skydive rust\\n\"}}],\"usage\":{\"prompt_tokens\":1920,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":1856,\"image_tokens\":407}}}\n\n"),
+                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move528,314\\nclick left\\ntext hello \"}}]}\n\n"),
+                            (8, "data: {\"choices\":[{\"delta\":{\"content\":\"skydive rust\\nbad_private_fragment\\nclick left\\n\"}}],\"usage\":{\"prompt_tokens\":1920,\"completion_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":1856,\"image_tokens\":407}}}\n\n"),
                             (2, "data: [DONE]\n\n"),
                         ]
                     } else {

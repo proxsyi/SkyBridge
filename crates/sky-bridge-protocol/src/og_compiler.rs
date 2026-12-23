@@ -96,6 +96,11 @@ impl OgTurnStreamer {
         Arc::clone(&self.command_times)
     }
 
+    /// A mouse press may still be active when a new model reply starts.
+    pub fn has_open_press(&self) -> bool {
+        !self.interrupted() && self.handle.inner.open_press.lock().unwrap().is_some()
+    }
+
     fn interrupted(&self) -> bool {
         self.handle.inner.abort_epoch() != self.abort_epoch
     }
