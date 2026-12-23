@@ -259,6 +259,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         probe_client,
         trace_dir: trace_dir_abs,
         resources: Default::default(),
+        capability_check: Default::default(),
     });
 
     let admin_router = crate::admin_api::build_admin_router(Arc::clone(&control_state));
