@@ -1,12 +1,15 @@
 //! Same-host input guard for the bundled local Mac helper. Only the task
 //! supplies permission; an OS query supplies frontmost identity.
 use crate::events::CommandPayload;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// A fresh (localized application name, bundle ID), or no reliable identity.
 pub type Frontmost = fn() -> Option<(String, String)>;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("Named app input blocked.")]
 pub struct InputBlocked;
 
@@ -52,62 +55,157 @@ impl LocalInput {
     }
 }
 
+#[derive(Clone)]
 enum Submission {
     Blocked,
     Existing,
     Message(String),
 }
 
+#[derive(Clone)]
 struct AppDestination {
     name: String,
     focus_only: bool,
 }
 
-/// Built once per CUA turn from that turn's original request text. Never
-/// shared across turns, so a stale match from an earlier screen cannot
-/// authorize a sensitive action against the current one.
-pub(crate) struct Target {
+/// A proposal, not an input permission. Uncertain results must return an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftIntent {
+    NonDraft,
+    Draft,
+    Submit,
+}
+
+/// Only facts from the original task; no planner text, receipts or mutable permissions.
+#[derive(Clone, Copy)]
+pub struct DraftInput<'a> {
+    pub goal: &'a str,
+    pub explicit_submission: bool,
+    pub guarded: bool,
+}
+
+/// Implementations must not block the runtime. Return Err on uncertainty.
+#[async_trait::async_trait]
+pub trait DraftClassifier: Send + Sync {
+    async fn classify(&self, input: DraftInput<'_>) -> Result<DraftIntent, InputBlocked>;
+}
+
+pub struct DraftRules;
+
+impl DraftRules {
+    fn interpret(input: DraftInput<'_>) -> DraftIntent {
+        if input.explicit_submission {
+            DraftIntent::Submit
+        } else if input.guarded || concerns_draft(input.goal) {
+            DraftIntent::Draft
+        } else {
+            DraftIntent::NonDraft
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DraftClassifier for DraftRules {
+    async fn classify(&self, input: DraftInput<'_>) -> Result<DraftIntent, InputBlocked> {
+        Ok(Self::interpret(input))
+    }
+}
+
+/// A method correction may replace the run while classification is pending.
+/// Share the same future (including failure) rather than retrying on resume.
+pub type LocalTask = Shared<BoxFuture<'static, Result<LocalRequest, InputBlocked>>>;
+
+pub fn classify_task(
+    goal: String,
+    frontmost: Frontmost,
+    classifier: Arc<dyn DraftClassifier>,
+) -> LocalTask {
+    async move {
+        let mut request = LocalRequest::new(&goal, frontmost);
+        let input = request.input(&goal);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let intent = tokio::time::timeout_at(deadline, classifier.classify(input))
+            .await
+            .map_err(|_| InputBlocked)??;
+        // Neither an invented send nor a downgrade that frees exact-body typing is safe.
+        if tokio::time::Instant::now() >= deadline
+            || (intent == DraftIntent::Submit) != input.explicit_submission
+        {
+            return Err(InputBlocked);
+        }
+        request.draft_request |= intent != DraftIntent::NonDraft;
+        Ok(request)
+    }
+    .boxed()
+    .shared()
+}
+
+#[derive(Clone)]
+pub struct LocalRequest {
     frontmost: Frontmost,
     app: Option<AppDestination>,
     submission: Submission,
     draft_request: bool,
+}
+
+impl LocalRequest {
+    pub(crate) fn from_rules(goal: &str, frontmost: Frontmost) -> Self {
+        let mut request = Self::new(goal, frontmost);
+        let intent = DraftRules::interpret(request.input(goal));
+        request.draft_request |= intent != DraftIntent::NonDraft;
+        request
+    }
+
+    fn new(goal: &str, frontmost: Frontmost) -> Self {
+        Self {
+            frontmost,
+            app: parse_app_destination(&normalize_words(goal)),
+            submission: submission(goal),
+            draft_request: requires_draft_guard(goal),
+        }
+    }
+
+    fn input<'a>(&self, goal: &'a str) -> DraftInput<'a> {
+        DraftInput {
+            goal,
+            explicit_submission: !matches!(self.submission, Submission::Blocked),
+            guarded: self.draft_request,
+        }
+    }
+}
+
+/// Only the interpretation survives turns. Rebind evidence on every picture.
+pub(crate) struct Target {
+    request: LocalRequest,
     confirmed: bool,
     needs_observation: bool,
 }
 
 impl Target {
-    /// Parse only a leading destination and a standalone send/submit
-    /// instruction from the original request, never message content, prior
-    /// turns, or planner/method text appended after it.
     pub(crate) fn bind(
-        goal: &str,
-        frontmost: Frontmost,
+        request: &LocalRequest,
         input: &LocalInput,
         epoch: u64,
         fresh_after_execution: bool,
     ) -> Self {
-        let words = normalize_words(goal);
-        let submission = submission(goal);
         let receipt = input.confirmed.lock().unwrap().take();
-        let confirmed = fresh_after_execution && matches!((&submission, receipt),
-            (Submission::Message(body), Some((prior, text))) if prior == epoch && body == &text
-        );
+        let confirmed = fresh_after_execution
+            && matches!((&request.submission, receipt),
+                (Submission::Message(body), Some((prior, text))) if prior == epoch && body == &text
+            );
         Self {
-            frontmost,
-            draft_request: concerns_draft(goal) || !matches!(submission, Submission::Blocked),
-            submission,
+            request: request.clone(),
             confirmed,
-            app: parse_app_destination(&words),
             needs_observation: false,
         }
     }
 
     pub(crate) fn submitting(&self) -> bool {
-        !matches!(self.submission, Submission::Blocked)
+        !matches!(self.request.submission, Submission::Blocked)
     }
 
     pub(crate) fn confirm_text(&self, input: &LocalInput, epoch: u64) {
-        if let Submission::Message(body) = &self.submission {
+        if let Submission::Message(body) = &self.request.submission {
             *input.confirmed.lock().unwrap() = Some((epoch, body.clone()));
         }
     }
@@ -125,7 +223,7 @@ impl Target {
         if input.submitted.load(Ordering::Relaxed) || (self.submitting() && input.revoked()) {
             return false;
         }
-        if let Some(app) = &self.app {
+        if let Some(app) = &self.request.app {
             if std::mem::replace(&mut self.needs_observation, true) {
                 return false;
             }
@@ -136,7 +234,7 @@ impl Target {
             if app.focus_only {
                 return false;
             }
-            let Some((name, bundle)) = (self.frontmost)() else {
+            let Some((name, bundle)) = (self.request.frontmost)() else {
                 return false;
             };
             if name.to_lowercase() != app.name || !bundle_is_plausible(&app.name, &bundle) {
@@ -148,7 +246,7 @@ impl Target {
                 return false;
             }
             // Reserve before the write: delivery may be uncertain on failure.
-            match &self.submission {
+            match &self.request.submission {
                 Submission::Existing => return false,
                 Submission::Message(body) => {
                     if text != body || input.drafted.swap(true, Ordering::Relaxed) {
@@ -160,7 +258,7 @@ impl Target {
             return true;
         }
         if is_bare_return(payloads) {
-            let authorized = match self.submission {
+            let authorized = match self.request.submission {
                 Submission::Blocked => false,
                 Submission::Existing => !input.drafted.load(Ordering::Relaxed),
                 Submission::Message(_) => self.confirmed,
@@ -169,7 +267,7 @@ impl Target {
         }
         // No target semantics on a coordinate click, mouse hold or shortcut.
         // Don't guess which control would activate, even before typing.
-        if self.draft_request || input.drafted.load(Ordering::Relaxed) {
+        if self.request.draft_request || input.drafted.load(Ordering::Relaxed) {
             return false;
         }
         !payloads.iter().any(possible_submit)
@@ -313,13 +411,9 @@ fn submission(goal: &str) -> Submission {
     }
 }
 
-// These words can only restrict input. Never derive permission from them.
-fn concerns_draft(goal: &str) -> bool {
-    // Tokenization below would discard symbolic key names as punctuation.
-    if goal.contains(RETURN_SYMBOLS) {
-        return true;
-    }
-    const DRAFT_WORDS: &[&str] = &[
+// Never let a classifier erase explicit editing, submission or no-send cues.
+fn requires_draft_guard(goal: &str) -> bool {
+    const GUARDED: &[&str] = &[
         "draft",
         "type",
         "typing",
@@ -329,9 +423,6 @@ fn concerns_draft(goal: &str) -> bool {
         "paste",
         "insert",
         "reply",
-        "message",
-        "email",
-        "chat",
         "send",
         "submit",
         "post",
@@ -349,6 +440,16 @@ fn concerns_draft(goal: &str) -> bool {
         "drafts",
         "composing",
     ];
+    goal.contains(RETURN_SYMBOLS)
+        || goal
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| GUARDED.contains(&w))
+}
+
+// Ambiguous nouns are interpretation, not authorization.
+fn concerns_draft(goal: &str) -> bool {
+    const DRAFT_WORDS: &[&str] = &["message", "email", "chat"];
     // Mail and text can also be objects of navigation or selection. Only
     // exempt that usage; other draft or submit cues still take precedence.
     let lower = goal.to_ascii_lowercase();

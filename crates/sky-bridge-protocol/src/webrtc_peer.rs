@@ -2094,10 +2094,16 @@ mod session_end_tests {
             inner: inner.clone(),
         };
         let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
-        let goal = goal.to_owned();
+        let request = crate::named_app::classify_task(
+            goal.to_owned(),
+            || None,
+            Arc::new(crate::named_app::DraftRules),
+        )
+        .await
+        .unwrap();
         (inner, writes, move |capture| {
             crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
-                .with_local_observation(&goal, || None, Some(10))
+                .with_local_request(&request, Some(10))
         })
     }
 
@@ -2198,6 +2204,61 @@ mod session_end_tests {
     #[tokio::test]
     async fn draft_dispatch_quoted_return_blocks_shortcut() {
         assert_local_block("\"press return\"", None, "press cmd+d\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_chat_icon_defaults_to_draft() {
+        assert_local_block("Click the Chat icon", None, "click left\n").await;
+    }
+
+    struct IconIntent(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::named_app::DraftClassifier for IconIntent {
+        async fn classify(
+            &self,
+            input: crate::named_app::DraftInput<'_>,
+        ) -> Result<crate::named_app::DraftIntent, crate::named_app::InputBlocked> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match input.goal {
+                "Click the Chat icon" => Ok(crate::named_app::DraftIntent::NonDraft),
+                _ => Err(crate::named_app::InputBlocked),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_swaps_interpretation_not_send_permission() {
+        let goal = "Click the Chat icon";
+        let classifier = Arc::new(IconIntent(Default::default()));
+        let task = crate::named_app::classify_task(goal.to_owned(), || None, classifier.clone());
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
+        let mut first = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None)
+            .with_local_request(&task.clone().await.unwrap(), None);
+        assert_eq!(first.push_delta("click left\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        let mut next = crate::OgTurnStreamer::for_task(handle, 20, policy, None)
+            .with_local_request(&task.await.unwrap(), Some(10));
+        let err = next.push_delta("press return\n").await.unwrap_err();
+        assert!(err.is::<crate::named_app::InputBlocked>());
+        assert!(writes.try_recv().is_err());
+        assert_eq!(classifier.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_classifier_failure_stays_closed_on_resume() {
+        let classifier = Arc::new(IconIntent(Default::default()));
+        let task = crate::named_app::classify_task("send it".into(), || None, classifier.clone());
+        assert!(task.clone().await.is_err());
+        assert!(task.await.is_err());
+        assert_eq!(classifier.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

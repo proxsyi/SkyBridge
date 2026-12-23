@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The bundled Mac helper now interprets draft intent once per task through replaceable Rust rules. The default stays local; changing the classifier does not grant send permission.
+
 - The bundled Mac helper now checks the original task before dispatching Return. Sending new text requires a matching success result from the preceding turn and a fresh post-execution picture. An initial key release refreshes the screen; later physical input invalidates send permission. Drafting, quoted or negated submit keys (including ↵, ⏎ and ⌤) and method corrections do not authorize sending. Mail icon clicks and text selection remain available outside drafts. Draft tasks block shortcuts, control characters and unverified clicks or mouse holds, including across turns. Focus-only app switching uses Command-Tab, not blind Spotlight typing and confirmation. [Scope and limits](README.md#named-app-input)
 
 - Limit standalone requests to close one tab to one Command-W attempt per task, even across retries and method corrections. Block other input rather than risking additional closes.
