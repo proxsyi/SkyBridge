@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Mac app now uses English throughout. Removed the language switch from onboarding and the menu bar.
+
 - The model-facing command reference for `scroll` now tells the model to scale the `dy` magnitude to the user's wording, with example small-nudge and large-jump values, so phrases like "way more" or "significantly more" scrolling produce a visibly larger delta.
 
 - Fixed `scroll` direction: Cash confirmed on the real native Skydive executor that saying "scroll down" revealed content further UP the page, the opposite of the intended effect, and the model sometimes reversed direction repeatedly instead of checking the result. The `down`/`up` keyword-to-sign mapping in the og command parser is now inverted so "down" emits the sign that actually reveals content below, and the model prompt's documented convention (`scroll dx,dy`) and magnitude-scaling guidance from the change above are updated to match. The prompt now also tells the model to confirm the real outcome from the next screenshot before reversing direction again. The raw numeric and `dy=`/`dx=` wire forms are unchanged; no other scroll or command behavior was touched.

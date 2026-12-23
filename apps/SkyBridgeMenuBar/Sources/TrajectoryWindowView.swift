@@ -5,7 +5,6 @@ import SwiftUI
 
 struct TrajectoryWindowView: View {
     @ObservedObject var store: TrajectoryStore
-    @ObservedObject private var l10n = AppLocalization.shared
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -30,12 +29,12 @@ struct TrajectoryWindowView: View {
                 }
             }
         }
-        .searchable(text: $store.searchText, placement: .sidebar, prompt: l10n.text("Search voice commands, goals, or session ID", "搜索语音指令、目标或会话 ID"))
+        .searchable(text: $store.searchText, placement: .sidebar, prompt: "Search voice commands, goals, or session ID")
         .navigationTitle(windowTitle)
         .navigationSubtitle(windowSubtitle)
         .toolbar {
             ToolbarItemGroup(placement: .principal) {
-                Picker(l10n.text("View Mode", "视图模式"), selection: $store.stageMode) {
+                Picker("View Mode", selection: $store.stageMode) {
                     ForEach(TrajectoryStore.VisualStageMode.allCases) { mode in
                         Text(mode.label).tag(mode)
                     }
@@ -58,11 +57,11 @@ struct TrajectoryWindowView: View {
                             store.toggleAudioPlayback(.mic)
                         } label: {
                             Label(
-                                store.activeAudioTrack == .mic ? l10n.text("Stop Mic", "停止原声") : l10n.text("User Mic", "用户原声"),
+                                store.activeAudioTrack == .mic ? "Stop Mic" : "User Mic",
                                 systemImage: store.activeAudioTrack == .mic ? "stop.circle.fill" : "mic.fill"
                             )
                         }
-                        .help(l10n.text("Play recorded 16 kHz user microphone audio", "播放录制的 16 kHz 用户麦克风原声"))
+                        .help("Play recorded 16 kHz user microphone audio")
                     }
 
                     if summary.hasTtsAudio {
@@ -70,81 +69,75 @@ struct TrajectoryWindowView: View {
                             store.toggleAudioPlayback(.tts)
                         } label: {
                             Label(
-                                store.activeAudioTrack == .tts ? l10n.text("Stop Voice", "停止播报") : l10n.text("Agent Voice", "语音播报"),
+                                store.activeAudioTrack == .tts ? "Stop Voice" : "Agent Voice",
                                 systemImage: store.activeAudioTrack == .tts ? "stop.circle.fill" : "waveform"
                             )
                         }
-                        .help(l10n.text("Play recorded 24 kHz agent voice output", "播放录制的 24 kHz 模型合成语音"))
+                        .help("Play recorded 24 kHz agent voice output")
                     }
                 }
 
                 Button {
                     store.reloadSessions()
                 } label: {
-                    Label(l10n.text("Refresh", "刷新"), systemImage: "arrow.clockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .keyboardShortcut("r", modifiers: [.command])
-                .help(l10n.text("Rescan trajectory archive directory (⌘R)", "重新扫描轨迹归档目录 (⌘R)"))
+                .help("Rescan trajectory archive directory (⌘R)")
 
                 Button {
                     store.chooseCustomTraceDirectory()
                 } label: {
-                    Label(l10n.text("Open Folder", "打开目录"), systemImage: "folder")
+                    Label("Open Folder", systemImage: "folder")
                 }
-                .help(l10n.text("Choose another trajectory archive folder", "选择其他历史轨迹目录"))
+                .help("Choose another trajectory archive folder")
 
                 Button {
                     store.revealInFinder()
                 } label: {
-                    Label(l10n.text("Reveal in Finder", "在 Finder 中显示"), systemImage: "arrow.up.forward.app")
+                    Label("Reveal in Finder", systemImage: "arrow.up.forward.app")
                 }
-                .help(l10n.text("Reveal current session folder in Finder", "在 Finder 中定位当前会话归档文件夹"))
+                .help("Reveal current session folder in Finder")
 
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
                         store.showInspector.toggle()
                     }
                 } label: {
-                    Label(l10n.text("Inspector", "检视器"), systemImage: "sidebar.right")
+                    Label("Inspector", systemImage: "sidebar.right")
                 }
-                .help(l10n.text("Toggle right inspector panel", "显示或隐藏右侧检视器"))
+                .help("Toggle right inspector panel")
             }
         }
         .confirmationDialog(
-            l10n.text("Delete this trajectory session?", "确认删除该条历史轨迹？"),
+            "Delete this trajectory session?",
             isPresented: Binding(
                 get: { store.sessionPendingDelete != nil },
                 set: { if !$0 { store.sessionPendingDelete = nil } }
             ),
             presenting: store.sessionPendingDelete
         ) { item in
-            Button(l10n.text("Delete Permanently", "移到废纸篓 / 永久删除"), role: .destructive) {
+            Button("Delete Permanently", role: .destructive) {
                 store.deleteSession(item)
                 store.sessionPendingDelete = nil
             }
-            Button(l10n.text("Cancel", "取消"), role: .cancel) {
+            Button("Cancel", role: .cancel) {
                 store.sessionPendingDelete = nil
             }
         } message: { item in
-            Text(l10n.text(
-                "This removes recorded video and request logs for \"\(item.headline)\" (\(item.sessionID)).",
-                "将删除会话 “\(item.headline)” (\(item.sessionID)) 的本地视频与请求记录。"
-            ))
+            Text(verbatim: "This removes recorded video and request logs for \"\(item.headline)\" (\(item.sessionID)).")
         }
     }
 
     private var windowTitle: String {
-        store.loadedDetail?.summary.headline ?? l10n.text("SkyBridge Trajectories", "SkyBridge 历史轨迹")
+        store.loadedDetail?.summary.headline ?? "SkyBridge Trajectories"
     }
 
     private var windowSubtitle: String {
         guard let s = store.loadedDetail?.summary else {
             return store.traceRootURL.path
         }
-        return l10n.text(
-            "\(s.sessionID) · \(s.cuaTurnCount) visual turns · \(s.formattedDuration) · \(s.formattedBytes)",
-            "\(s.sessionID) · \(s.cuaTurnCount) 步视觉决策 · \(s.formattedDuration) · \(s.formattedBytes)"
-        )
+        return "\(s.sessionID) · \(s.cuaTurnCount) visual turns · \(s.formattedDuration) · \(s.formattedBytes)"
     }
 
     // MARK: - Left Sidebar
@@ -153,7 +146,7 @@ struct TrajectoryWindowView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Toggle(isOn: $store.hideConnectOnlySessions) {
-                    Text(l10n.text("Hide probe-only sessions", "隐藏预检空会话"))
+                    Text("Hide probe-only sessions")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -182,11 +175,11 @@ struct TrajectoryWindowView: View {
 
             if store.filteredSessions.isEmpty {
                 ContentUnavailableView(
-                    l10n.text("No Matching Trajectories", "暂无匹配的轨迹会话"),
+                    "No Matching Trajectories",
                     systemImage: "clock.arrow.circlepath",
                     description: Text(store.sessions.isEmpty
-                        ? l10n.text("Recorded screen frames and model requests from SkyBridge runs will appear here automatically.", "通过 SkyBridge 执行任务后，完整的屏幕抽帧视频与模型请求将自动归档于此。")
-                        : l10n.text("Try unchecking \"Hide probe-only sessions\" or clearing your search query.", "可尝试取消勾选“隐藏预检空会话”或清空搜索词。"))
+                        ? "Recorded screen frames and model requests from SkyBridge runs will appear here automatically."
+                        : "Try unchecking \"Hide probe-only sessions\" or clearing your search query.")
                 )
             } else {
                 List(
@@ -199,15 +192,15 @@ struct TrajectoryWindowView: View {
                     SessionSidebarRow(item: item, formattedDate: Self.timeFormatter.string(from: item.startedDate))
                         .tag(item.id)
                         .contextMenu {
-                            Button(l10n.text("Reveal in Finder", "在 Finder 中显示")) {
+                            Button("Reveal in Finder") {
                                 store.revealInFinder(item)
                             }
-                            Button(l10n.text("Copy Session ID", "复制 Session ID")) {
+                            Button("Copy Session ID") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(item.sessionID, forType: .string)
                             }
                             Divider()
-                            Button(l10n.text("Delete Trajectory…", "删除此条轨迹…"), role: .destructive) {
+                            Button("Delete Trajectory…", role: .destructive) {
                                 store.sessionPendingDelete = item
                             }
                         }
@@ -235,7 +228,6 @@ struct TrajectoryWindowView: View {
 private struct SessionSidebarRow: View {
     let item: TrajectorySummaryItem
     let formattedDate: String
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -264,7 +256,7 @@ private struct SessionSidebarRow: View {
                 Spacer(minLength: 4)
 
                 if item.cuaTurnCount > 0 {
-                    Text(l10n.text(item.cuaTurnCount == 1 ? "1 step" : "\(item.cuaTurnCount) steps", "\(item.cuaTurnCount) 步"))
+                    Text(item.cuaTurnCount == 1 ? "1 step" : "\(item.cuaTurnCount) steps")
                         .font(.caption2.weight(.medium).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -302,7 +294,6 @@ private struct SessionSidebarRow: View {
 
 private struct VisualStageCanvas: View {
     @ObservedObject var store: TrajectoryStore
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         ZStack {
@@ -317,9 +308,9 @@ private struct VisualStageCanvas: View {
                 }
             } else {
                 ContentUnavailableView(
-                    l10n.text("Select a Session", "选择左侧会话查看轨迹"),
+                    "Select a Session",
                     systemImage: "viewfinder.rectangular",
-                    description: Text(l10n.text("Inspect frame-accurate click coordinates, keystrokes, and full 1 fps screen replays.", "支持逐帧检视 CUA 像素落点、键盘输入流以及 1 fps 全程屏幕录像。"))
+                    description: Text("Inspect frame-accurate click coordinates, keystrokes, and full 1 fps screen replays.")
                 )
             }
         }
@@ -368,11 +359,11 @@ private struct VisualStageCanvas: View {
                                 )
                             }
                         } else if store.isDecodingFrame {
-                            ProgressView(l10n.text("Decoding frame #\(turn.frameIndex)…", "正在解码第 \(turn.frameIndex) 帧…"))
+                            ProgressView("Decoding frame #\(turn.frameIndex)…")
                                 .controlSize(.regular)
                         } else {
                             ContentUnavailableView(
-                                l10n.text("Frame Not Available", "未找到该轮抽帧画面"),
+                                "Frame Not Available",
                                 systemImage: "photo.badge.exclamationmark",
                                 description: Text(turn.videoRef)
                             )
@@ -382,11 +373,11 @@ private struct VisualStageCanvas: View {
             }
         } else {
             ContentUnavailableView(
-                l10n.text("No Visual Action Turns", "该会话未触发 CUA 视觉动作轮"),
+                "No Visual Action Turns",
                 systemImage: "waveform.badge.magnifyingglass",
                 description: Text(detail.summary.hasOmniVideo
-                    ? l10n.text("Switch to \"Screen Replay\" above to watch the 1 fps session recording.", "可切换顶部“全程屏幕回放”查看语音问答期间的 1 fps 屏幕录像。")
-                    : l10n.text("This session is a connection probe or voice-only interaction.", "当前为建连预检或纯语音会话。"))
+                    ? "Switch to \"Screen Replay\" above to watch the 1 fps session recording."
+                    : "This session is a connection probe or voice-only interaction.")
             )
         }
     }
@@ -404,7 +395,7 @@ private struct VisualStageCanvas: View {
                 .disabled(store.selectedCuaTurnIndex <= 0)
                 .keyboardShortcut("[", modifiers: [.command])
 
-                Text(l10n.text("Step \(turn.index + 1) / \(detail.cuaTurns.count)", "步骤 \(turn.index + 1) / \(detail.cuaTurns.count)"))
+                Text(verbatim: "Step \(turn.index + 1) / \(detail.cuaTurns.count)")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .frame(minWidth: 74)
 
@@ -419,7 +410,7 @@ private struct VisualStageCanvas: View {
                 .keyboardShortcut("]", modifiers: [.command])
             }
 
-            Text(turn.isVerification ? l10n.text("Verification", "结果校验轮") : l10n.text("Action Turn", "动作执行轮"))
+            Text(turn.isVerification ? "Verification" : "Action Turn")
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(turn.isVerification ? .teal : .accentColor)
                 .padding(.horizontal, 7)
@@ -433,12 +424,12 @@ private struct VisualStageCanvas: View {
 
             Spacer()
 
-            Text(l10n.text("\(turn.frameWidth)×\(turn.frameHeight) · Frame #\(turn.frameIndex)", "\(turn.frameWidth)×\(turn.frameHeight) · 帧 #\(turn.frameIndex)"))
+            Text(verbatim: "\(turn.frameWidth)×\(turn.frameHeight) · Frame #\(turn.frameIndex)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
 
             Toggle(isOn: $store.showSpatialOverlay) {
-                Label(l10n.text("Overlay", "动作标注"), systemImage: "scope")
+                Label("Overlay", systemImage: "scope")
                     .font(.caption)
             }
             .toggleStyle(.button)
@@ -453,13 +444,13 @@ private struct VisualStageCanvas: View {
     private func screenVideoContent(detail: LoadedTrajectoryDetail) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Label(l10n.text("Screen Video Replay", "屏幕视频流回放"), systemImage: "film")
+                Label("Screen Video Replay", systemImage: "film")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
                 Spacer()
 
-                Picker(l10n.text("Video Source", "视频源"), selection: $store.videoSourceKind) {
+                Picker("Video Source", selection: $store.videoSourceKind) {
                     ForEach(TrajectoryStore.VideoSourceKind.allCases) { src in
                         Text(src.label).tag(src)
                     }
@@ -482,9 +473,9 @@ private struct VisualStageCanvas: View {
                     .padding(12)
             } else {
                 ContentUnavailableView(
-                    l10n.text("No Recorded MP4 Video", "当前会话没有录制 MP4 视频"),
+                    "No Recorded MP4 Video",
                     systemImage: "video.slash",
-                    description: Text(l10n.text("cua_frames.mp4 is archived automatically when ffmpeg is installed.", "当会话包含屏幕抽帧且系统安装有 ffmpeg 时，自动生成 cua_frames.mp4。"))
+                    description: Text("cua_frames.mp4 is archived automatically when ffmpeg is installed.")
                 )
             }
         }
@@ -597,16 +588,15 @@ private struct SpatialOverlayCanvas: View {
 
 private struct UnifiedTimelinePane: View {
     @ObservedObject var store: TrajectoryStore
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label(l10n.text("Multimodal Execution Timeline", "跨模态执行时间轴"), systemImage: "timeline.selection")
+                Label("Multimodal Execution Timeline", systemImage: "timeline.selection")
                     .font(.subheadline.weight(.semibold))
 
                 if let count = store.loadedDetail?.unifiedTimeline.count {
-                    Text(l10n.text("\(count) events", "\(count) 条事件"))
+                    Text(verbatim: "\(count) events")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -616,7 +606,7 @@ private struct UnifiedTimelinePane: View {
 
                 Spacer()
 
-                Picker(l10n.text("Filter", "过滤"), selection: $store.timelineFilter) {
+                Picker("Filter", selection: $store.timelineFilter) {
                     ForEach(TrajectoryStore.TimelineCategoryFilter.allCases) { f in
                         Text(f.label).tag(f)
                     }
@@ -634,9 +624,9 @@ private struct UnifiedTimelinePane: View {
 
             if store.filteredTimeline.isEmpty {
                 ContentUnavailableView(
-                    l10n.text("No Timeline Events", "无时间轴事件"),
+                    "No Timeline Events",
                     systemImage: "list.bullet.indent",
-                    description: Text(l10n.text("No voice or visual action events match the current filter.", "该筛选条件下暂无语音或视觉动作事件。"))
+                    description: Text("No voice or visual action events match the current filter.")
                 )
             } else {
                 let baseMs = store.loadedDetail?.summary.startedUnixMs ?? 0
@@ -664,7 +654,6 @@ private struct UnifiedTimelinePane: View {
 private struct TimelineEntryRow: View {
     let entry: UnifiedTimelineEntry
     let baseUnixMs: UInt64
-    @ObservedObject private var l10n = AppLocalization.shared
 
     private var relativeTimeText: String {
         guard entry.unixMs >= baseUnixMs, baseUnixMs > 0 else { return "+0.00s" }
@@ -712,10 +701,10 @@ private struct TimelineEntryRow: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
-                        Text(l10n.text("CUA Step \(turn.index + 1)", "CUA 第 \(turn.index + 1) 步"))
+                        Text(verbatim: "CUA Step \(turn.index + 1)")
                             .font(.caption.weight(.semibold))
                         if turn.isVerification {
-                            Text(l10n.text("Verify", "校验"))
+                            Text("Verify")
                                 .font(.caption2)
                                 .foregroundStyle(.teal)
                         }
@@ -744,7 +733,7 @@ private struct TimelineEntryRow: View {
                         .background(.quaternary.opacity(0.6), in: Capsule())
                 }
 
-                Text(turn.isPreempted ? l10n.text("Preempted", "已抢占") : (turn.hasIssue ? l10n.text("Error", "异常") : (turn.isRetried ? l10n.text("Retried", "已重试") : l10n.text("Executed", "已执行"))))
+                Text(turn.isPreempted ? "Preempted" : (turn.hasIssue ? "Error" : (turn.isRetried ? "Retried" : "Executed")))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted || turn.isRetried ? .orange : .green))
             }
@@ -757,11 +746,10 @@ private struct TimelineEntryRow: View {
 
 private struct TrajectoryInspectorColumn: View {
     @ObservedObject var store: TrajectoryStore
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(l10n.text("Inspector", "检视器面板"), selection: $store.inspectorTab) {
+            Picker("Inspector", selection: $store.inspectorTab) {
                 ForEach(TrajectoryStore.TrajectoryInspectorTab.allCases) { tab in
                     Text(tab.label).tag(tab)
                 }
@@ -785,7 +773,7 @@ private struct TrajectoryInspectorColumn: View {
                             promptInspectorTab(detail: detail)
                         }
                     } else {
-                        Text(l10n.text("No session selected", "未选择轨迹会话"))
+                        Text("No session selected")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -800,34 +788,34 @@ private struct TrajectoryInspectorColumn: View {
     @ViewBuilder
     private func metricsInspectorTab(detail: LoadedTrajectoryDetail) -> some View {
         if let turn = store.selectedCuaTurn, let tel = turn.telemetry {
-            InspectorSectionCard(title: l10n.text("Step Inference Latency Breakdown", "当前步骤推理时延分解"), symbol: "gauge.with.dots.needle.33percent") {
+            InspectorSectionCard(title: "Step Inference Latency Breakdown", symbol: "gauge.with.dots.needle.33percent") {
                 LatencyBreakdownBar(telemetry: tel)
 
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                    MetricTile(title: l10n.text("TTFT", "首字延迟 TTFT"), value: String(format: "%.0f ms", tel.ttftMs), accent: .blue)
-                    MetricTile(title: l10n.text("Total Latency", "流式总耗时"), value: String(format: "%.0f ms", tel.totalMs), accent: .teal)
-                    MetricTile(title: l10n.text("KV Cache Hit", "KV Cache 命中"), value: String(format: "%.0f%%", tel.cacheHitRatio * 100), subtitle: "\(tel.cachedTokens)/\(tel.promptTokens)", accent: .green)
-                    MetricTile(title: l10n.text("Output Tokens", "动作输出 Token"), value: "\(tel.completionTokens)", subtitle: l10n.text("Image \(tel.imageTokens) tok", "图像 \(tel.imageTokens) tok"), accent: .indigo)
+                    MetricTile(title: "TTFT", value: String(format: "%.0f ms", tel.ttftMs), accent: .blue)
+                    MetricTile(title: "Total Latency", value: String(format: "%.0f ms", tel.totalMs), accent: .teal)
+                    MetricTile(title: "KV Cache Hit", value: String(format: "%.0f%%", tel.cacheHitRatio * 100), subtitle: "\(tel.cachedTokens)/\(tel.promptTokens)", accent: .green)
+                    MetricTile(title: "Output Tokens", value: "\(tel.completionTokens)", subtitle: "Image \(tel.imageTokens) tok", accent: .indigo)
                 }
             }
         }
 
-        InspectorSectionCard(title: l10n.text("Session Environment & Models", "会话环境与模型配置"), symbol: "cpu") {
+        InspectorSectionCard(title: "Session Environment & Models", symbol: "cpu") {
             VStack(alignment: .leading, spacing: 7) {
-                InspectorKeyValueRow(key: l10n.text("Session ID", "会话 ID"), value: detail.summary.sessionID, monospaced: true)
+                InspectorKeyValueRow(key: "Session ID", value: detail.summary.sessionID, monospaced: true)
                 // Only older recordings have a voice model.
                 if !detail.summary.omniModel.isEmpty {
-                    InspectorKeyValueRow(key: l10n.text("Voice Model", "语音模型"), value: detail.summary.omniModel, monospaced: true)
+                    InspectorKeyValueRow(key: "Voice Model", value: detail.summary.omniModel, monospaced: true)
                 }
-                InspectorKeyValueRow(key: l10n.text("Visual Model", "视觉模型"), value: detail.summary.cuaModel.isEmpty ? "—" : detail.summary.cuaModel, monospaced: true)
-                InspectorKeyValueRow(key: l10n.text("Reasoning", "推理档位"), value: detail.reasoningEffort, monospaced: true)
-                InspectorKeyValueRow(key: l10n.text("Hotkeys", "系统热键"), value: detail.enabledHotkeys.isEmpty ? l10n.text("None", "无开启") : detail.enabledHotkeys.joined(separator: ", "), monospaced: true)
-                InspectorKeyValueRow(key: l10n.text("Archive Size", "归档体积"), value: detail.summary.formattedBytes, monospaced: true)
+                InspectorKeyValueRow(key: "Visual Model", value: detail.summary.cuaModel.isEmpty ? "—" : detail.summary.cuaModel, monospaced: true)
+                InspectorKeyValueRow(key: "Reasoning", value: detail.reasoningEffort, monospaced: true)
+                InspectorKeyValueRow(key: "Hotkeys", value: detail.enabledHotkeys.isEmpty ? "None" : detail.enabledHotkeys.joined(separator: ", "), monospaced: true)
+                InspectorKeyValueRow(key: "Archive Size", value: detail.summary.formattedBytes, monospaced: true)
             }
         }
 
         if !detail.contextText.isEmpty {
-            InspectorSectionCard(title: l10n.text("Host Display Topology", "宿主显示器拓扑快照"), symbol: "display.2") {
+            InspectorSectionCard(title: "Host Display Topology", symbol: "display.2") {
                 Text(detail.contextText)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -839,13 +827,13 @@ private struct TrajectoryInspectorColumn: View {
     @ViewBuilder
     private func actionsInspectorTab(detail: LoadedTrajectoryDetail) -> some View {
         if let turn = store.selectedCuaTurn {
-            InspectorSectionCard(title: l10n.text("Visual Subgoal (Task #\(turn.taskID))", "视觉子目标 (Task #\(turn.taskID))"), symbol: "target") {
+            InspectorSectionCard(title: "Visual Subgoal (Task #\(turn.taskID))", symbol: "target") {
                 Text(turn.subgoal)
                     .font(.callout)
                     .textSelection(.enabled)
             }
 
-            InspectorSectionCard(title: l10n.text("Client Execution Receipt", "客户端执行回执"), symbol: "checkmark.shield") {
+            InspectorSectionCard(title: "Client Execution Receipt", symbol: "checkmark.shield") {
                 HStack(spacing: 6) {
                     Image(systemName: turn.hasIssue ? "exclamationmark.triangle.fill" : (turn.isPreempted ? "bolt.horizontal.circle.fill" : (turn.isRetried ? "arrow.clockwise.circle.fill" : "checkmark.circle.fill")))
                         .foregroundStyle(turn.hasIssue ? .red : (turn.isPreempted || turn.isRetried ? .orange : .green))
@@ -865,7 +853,7 @@ private struct TrajectoryInspectorColumn: View {
                 }
             }
 
-            InspectorSectionCard(title: l10n.text("Parsed og Action Sequence", "解析的 og 动作序列"), symbol: "list.number") {
+            InspectorSectionCard(title: "Parsed og Action Sequence", symbol: "list.number") {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(turn.parsedActions) { cmd in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -887,11 +875,11 @@ private struct TrajectoryInspectorColumn: View {
                 Divider()
 
                 HStack {
-                    Text(l10n.text("Raw Streamed Output", "原始流式输出"))
+                    Text("Raw Streamed Output")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(l10n.text("Copy", "复制")) {
+                    Button("Copy") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(turn.rawContent, forType: .string)
                     }
@@ -907,7 +895,7 @@ private struct TrajectoryInspectorColumn: View {
                     .textSelection(.enabled)
             }
         } else {
-            Text(l10n.text("No CUA actions recorded in this session", "当前会话无 CUA 动作记录"))
+            Text("No CUA actions recorded in this session")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -916,12 +904,12 @@ private struct TrajectoryInspectorColumn: View {
     @ViewBuilder
     private func promptInspectorTab(detail: LoadedTrajectoryDetail) -> some View {
         if let omni = store.selectedOmniEvent {
-            InspectorSectionCard(title: l10n.text("Raw Voice Realtime Event", "Omni Realtime 原始报文"), symbol: "waveform.badge.magnifyingglass") {
+            InspectorSectionCard(title: "Raw Voice Realtime Event", symbol: "waveform.badge.magnifyingglass") {
                 HStack {
                     Text(omni.title)
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    Button(l10n.text("Copy JSON", "复制 JSON")) {
+                    Button("Copy JSON") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(omni.rawPrettyJSON, forType: .string)
                     }
@@ -937,13 +925,13 @@ private struct TrajectoryInspectorColumn: View {
                     .textSelection(.enabled)
             }
         } else if let turn = store.selectedCuaTurn {
-            InspectorSectionCard(title: l10n.text("CUA Request Context (\(turn.promptMessages.count) msgs)", "CUA 请求上下文 (\(turn.promptMessages.count) 条消息)"), symbol: "doc.text.magnifyingglass") {
+            InspectorSectionCard(title: "CUA Request Context (\(turn.promptMessages.count) msgs)", symbol: "doc.text.magnifyingglass") {
                 HStack {
-                    Text(l10n.text("Video frame references deduplicated", "视频帧引用已自动去重"))
+                    Text("Video frame references deduplicated")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button(l10n.text("Copy Request JSON", "复制请求 JSON")) {
+                    Button("Copy Request JSON") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(turn.rawRequestPrettyJSON, forType: .string)
                     }
@@ -959,14 +947,14 @@ private struct TrajectoryInspectorColumn: View {
                                 .foregroundStyle(roleColor(msg.role))
                             Spacer()
                             if !msg.imageRefs.isEmpty {
-                                Label(l10n.text("\(msg.imageRefs.count) frames", "\(msg.imageRefs.count) 帧"), systemImage: "photo")
+                                Label("\(msg.imageRefs.count) frames", systemImage: "photo")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
                         }
 
                         Text(msg.role == "system"
-                             ? String(msg.textSummary.prefix(260)) + (msg.textSummary.count > 260 ? l10n.text(" … [System prompt collapsed; copy JSON for full text]", " … [System Prompt 已折叠，复制 JSON 查看全文]") : "")
+                             ? String(msg.textSummary.prefix(260)) + (msg.textSummary.count > 260 ? " … [System prompt collapsed; copy JSON for full text]" : "")
                              : msg.textSummary)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.primary)
@@ -987,7 +975,7 @@ private struct TrajectoryInspectorColumn: View {
                 }
             }
         } else {
-            Text(l10n.text("Select a timeline event or CUA step", "请选择时间轴中的事件或 CUA 步骤"))
+            Text("Select a timeline event or CUA step")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -1080,7 +1068,6 @@ private struct InspectorKeyValueRow: View {
 
 private struct LatencyBreakdownBar: View {
     let telemetry: CuaTurnTelemetryItem
-    @ObservedObject private var l10n = AppLocalization.shared
 
     var body: some View {
         let total = max(1.0, telemetry.totalMs)
@@ -1112,8 +1099,8 @@ private struct LatencyBreakdownBar: View {
 
             HStack(spacing: 10) {
                 legendDot(color: .blue, text: String(format: "TTFT %.0fms", telemetry.ttftMs))
-                legendDot(color: .indigo, text: String(format: l10n.text("1st line %.0fms", "首行 %.0fms"), telemetry.firstLineMs))
-                legendDot(color: .teal, text: String(format: l10n.text("Total %.0fms", "总计 %.0fms"), telemetry.totalMs))
+                legendDot(color: .indigo, text: String(format: "1st line %.0fms", telemetry.firstLineMs))
+                legendDot(color: .teal, text: String(format: "Total %.0fms", telemetry.totalMs))
             }
         }
     }

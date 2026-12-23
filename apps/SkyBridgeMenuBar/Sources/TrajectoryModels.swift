@@ -40,7 +40,7 @@ struct TrajectorySummaryItem: Identifiable, Hashable {
 
     var sourceBadgeLabel: String? {
         switch source {
-        case "remote_agent": return L("Remote", "远端")
+        case "remote_agent": return "Remote"
         default: return nil
         }
     }
@@ -77,10 +77,10 @@ enum SessionOutcomeStatus: String, Hashable {
 
     var label: String {
         switch self {
-        case .completed: return L("Completed", "已完成")
-        case .interrupted: return L("Preempted", "已抢占/中断")
-        case .error: return L("Error", "执行异常")
-        case .connectOnly: return L("Probe Only", "预检建连")
+        case .completed: return "Completed"
+        case .interrupted: return "Preempted"
+        case .error: return "Error"
+        case .connectOnly: return "Probe Only"
         }
     }
 
@@ -269,12 +269,12 @@ enum SpatialMarkerStyle: Hashable {
 
     var badgeText: String {
         switch self {
-        case .leftClick: return L("Click", "单击")
-        case .rightClick: return L("Right Click", "右击")
-        case .doubleClick: return L("Double Click", "双击")
-        case .moveOnly: return L("Move", "移动")
-        case .scroll(_, let dy): return dy < 0 ? L("Scroll Down", "下滑") : L("Scroll Up", "上滑")
-        case .note: return L("Note", "便签")
+        case .leftClick: return "Click"
+        case .rightClick: return "Right Click"
+        case .doubleClick: return "Double Click"
+        case .moveOnly: return "Move"
+        case .scroll(_, let dy): return dy < 0 ? "Scroll Down" : "Scroll Up"
+        case .note: return "Note"
         }
     }
 }
@@ -348,7 +348,7 @@ enum OgActionParser {
                         lineNumber: ln,
                         rawLine: line,
                         verb: "move",
-                        summary: L("Move cursor to (\(Int(nx)), \(Int(ny)))", "移动光标至 (\(Int(nx)), \(Int(ny)))"),
+                        summary: "Move cursor to (\(Int(nx)), \(Int(ny)))",
                         symbolName: "cursorarrow.motionlines"
                     ))
                     continue
@@ -373,7 +373,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "click",
-                    summary: btn == "right" ? L("Right click", "右键单击") : L("Left click", "左键单击"),
+                    summary: btn == "right" ? "Right click" : "Left click",
                     symbolName: "cursorarrow.click"
                 ))
                 continue
@@ -386,7 +386,7 @@ enum OgActionParser {
                         x: cx,
                         y: cy,
                         style: .doubleClick,
-                        label: "\(L("Double Click", "双击")) (\(Int(cx)), \(Int(cy)))"
+                        label: "Double Click (\(Int(cx)), \(Int(cy)))"
                     ))
                     stepCounter += 1
                     cursorConsumed = true
@@ -395,7 +395,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "double_click",
-                    summary: L("Double click", "左键双击"),
+                    summary: "Double click",
                     symbolName: "cursorarrow.click.2"
                 ))
                 continue
@@ -413,7 +413,7 @@ enum OgActionParser {
                         x: x2,
                         y: y2,
                         style: .leftClick,
-                        label: "\(L("Drag End", "拖拽终点")) (\(Int(x2)), \(Int(y2)))"
+                        label: "Drag End (\(Int(x2)), \(Int(y2)))"
                     ))
                     stepCounter += 1
                     cursorX = x2
@@ -427,7 +427,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "drag",
-                    summary: L("Drag (\(arg))", "按住拖拽 (\(arg))"),
+                    summary: "Drag (\(arg))",
                     symbolName: "hand.draw"
                 ))
                 continue
@@ -439,7 +439,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "release",
-                    summary: L("Release key / modifier", "释放按键/修饰键"),
+                    summary: "Release key / modifier",
                     symbolName: "hand.raised"
                 ))
                 continue
@@ -454,7 +454,7 @@ enum OgActionParser {
                         x: cx,
                         y: cy,
                         style: .scroll(dx: dx, dy: dy),
-                        label: "\(L("Scroll", "滚动")) (\(dx), \(dy))"
+                        label: "Scroll (\(dx), \(dy))"
                     ))
                     stepCounter += 1
                     cursorConsumed = true
@@ -463,7 +463,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "scroll",
-                    summary: L("Scroll wheel dx=\(dx), dy=\(dy)", "滚轮滚动 dx=\(dx), dy=\(dy)"),
+                    summary: "Scroll wheel dx=\(dx), dy=\(dy)",
                     symbolName: "arrow.up.and.down.circle"
                 ))
                 continue
@@ -471,12 +471,12 @@ enum OgActionParser {
 
             if line.hasPrefix("text ") {
                 let literal = String(line.dropFirst(5))
-                keystrokes.append(L("Type \"\(literal)\"", "输入 “\(literal)”"))
+                keystrokes.append("Type \"\(literal)\"")
                 commands.append(ParsedOgCommand(
                     lineNumber: ln,
                     rawLine: line,
                     verb: "text",
-                    summary: L("Live-type \"\(literal)\"", "流式输入文本 “\(literal)”"),
+                    summary: "Live-type \"\(literal)\"",
                     symbolName: "character.cursor.ibeam"
                 ))
                 continue
@@ -484,12 +484,12 @@ enum OgActionParser {
 
             if line.hasPrefix("press ") {
                 let key = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-                keystrokes.append(L("Key \(key)", "按键 \(key)"))
+                keystrokes.append("Key \(key)")
                 commands.append(ParsedOgCommand(
                     lineNumber: ln,
                     rawLine: line,
                     verb: "press",
-                    summary: L("Press key \(key)", "敲击按键 \(key)"),
+                    summary: "Press key \(key)",
                     symbolName: "keyboard"
                 ))
                 continue
@@ -497,12 +497,12 @@ enum OgActionParser {
 
             if line.hasPrefix("hold ") {
                 let key = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-                keystrokes.append(L("Hold \(key)", "按住 \(key)"))
+                keystrokes.append("Hold \(key)")
                 commands.append(ParsedOgCommand(
                     lineNumber: ln,
                     rawLine: line,
                     verb: "hold",
-                    summary: L("Hold modifier \(key)", "按住修饰键 \(key)"),
+                    summary: "Hold modifier \(key)",
                     symbolName: "command"
                 ))
                 continue
@@ -510,12 +510,12 @@ enum OgActionParser {
 
             if line.hasPrefix("hotkey ") {
                 let hk = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-                keystrokes.append(L("Hotkey \(hk)", "系统热键 \(hk)"))
+                keystrokes.append("Hotkey \(hk)")
                 commands.append(ParsedOgCommand(
                     lineNumber: ln,
                     rawLine: line,
                     verb: "hotkey",
-                    summary: L("Trigger symbolic hotkey \(hk)", "触发系统符号热键 \(hk)"),
+                    summary: "Trigger symbolic hotkey \(hk)",
                     symbolName: "command.square"
                 ))
                 continue
@@ -527,7 +527,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "sleep",
-                    summary: L("Wait \(ms) ms", "等待 \(ms) ms"),
+                    summary: "Wait \(ms) ms",
                     symbolName: "timer"
                 ))
                 continue
@@ -541,7 +541,7 @@ enum OgActionParser {
                         x: cx,
                         y: cy,
                         style: .note,
-                        label: L("Screen Note", "屏幕便签")
+                        label: "Screen Note"
                     ))
                     stepCounter += 1
                     cursorConsumed = true
@@ -550,7 +550,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "note",
-                    summary: L("Screen note: \(body)", "屏幕便签: \(body)"),
+                    summary: "Screen note: \(body)",
                     symbolName: "note.text"
                 ))
                 continue
@@ -579,7 +579,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "draw",
-                    summary: L("Screen ink stroke (\(pts.count) pts)", "屏幕画笔标注 (\(pts.count) 点)"),
+                    summary: "Screen ink stroke (\(pts.count) pts)",
                     symbolName: "pencil.tip.crop.circle"
                 ))
                 continue
@@ -590,7 +590,7 @@ enum OgActionParser {
                     lineNumber: ln,
                     rawLine: line,
                     verb: "finish",
-                    summary: L("Mark visual task completed", "宣告当前视觉任务完成"),
+                    summary: "Mark visual task completed",
                     symbolName: "checkmark.seal.fill"
                 ))
                 continue
@@ -611,7 +611,7 @@ enum OgActionParser {
                 x: cx,
                 y: cy,
                 style: .moveOnly,
-                label: "\(L("Move", "移动")) (\(Int(cx)), \(Int(cy)))"
+                label: "Move (\(Int(cx)), \(Int(cy)))"
             ))
         }
 
@@ -780,9 +780,9 @@ final class TrajectoryStore: ObservableObject {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .all: return L("All", "全部")
-            case .cuaOnly: return L("Visual Actions", "视觉动作")
-            case .omniOnly: return L("Voice & Dispatch", "语音与派单")
+            case .all: return "All"
+            case .cuaOnly: return "Visual Actions"
+            case .omniOnly: return "Voice & Dispatch"
             }
         }
     }
@@ -793,8 +793,8 @@ final class TrajectoryStore: ObservableObject {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .stepInspector: return L("Step Inspector", "帧级动作检视")
-            case .screenVideo: return L("Screen Replay", "全程屏幕回放")
+            case .stepInspector: return "Step Inspector"
+            case .screenVideo: return "Screen Replay"
             }
         }
     }
@@ -805,8 +805,8 @@ final class TrajectoryStore: ObservableObject {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .omniFullSession: return L("Full Session (1 fps)", "全程画面 (1 fps)")
-            case .cuaDecisionFrames: return L("Decision Frames (2 fps)", "决策抽帧 (2 fps)")
+            case .omniFullSession: return "Full Session (1 fps)"
+            case .cuaDecisionFrames: return "Decision Frames (2 fps)"
             }
         }
     }
@@ -818,9 +818,9 @@ final class TrajectoryStore: ObservableObject {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .metrics: return L("Latency", "时延与概览")
-            case .actions: return L("Actions", "动作与回执")
-            case .prompt: return L("Request", "模型请求")
+            case .metrics: return "Latency"
+            case .actions: return "Actions"
+            case .prompt: return "Request"
             }
         }
     }
@@ -895,7 +895,7 @@ final class TrajectoryStore: ObservableObject {
 
     func chooseCustomTraceDirectory() {
         let panel = NSOpenPanel()
-        panel.title = L("Choose SkyBridge Trajectory Directory", "选择 SkyBridge 历史轨迹目录")
+        panel.title = "Choose SkyBridge Trajectory Directory"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -957,7 +957,7 @@ final class TrajectoryStore: ObservableObject {
             let startedMs = (obj["started_unix_ms"] as? NSNumber)?.uint64Value ?? 0
             let endedMs = (obj["ended_unix_ms"] as? NSNumber)?.uint64Value ?? startedMs
             let durationMs = (obj["duration_ms"] as? NSNumber)?.uint64Value ?? (endedMs >= startedMs ? (endedMs - startedMs) : 0)
-            let headline = (obj["headline"] as? String) ?? L("Connection Probe Session", "预检建连会话")
+            let headline = (obj["headline"] as? String) ?? "Connection Probe Session"
             let statusStr = (obj["status"] as? String) ?? "completed"
             let status = SessionOutcomeStatus(rawValue: statusStr) ?? .completed
             let cuaCount = (obj["cua_turn_count"] as? NSNumber)?.intValue ?? 0
@@ -1473,7 +1473,7 @@ final class TrajectoryStore: ObservableObject {
             }
         }
 
-        let headline = firstUtterance ?? firstSubgoal ?? L("Connection Probe Session", "预检建连会话")
+        let headline = firstUtterance ?? firstSubgoal ?? "Connection Probe Session"
         let status: SessionOutcomeStatus
         if cuaTurnCount == 0 && utteranceCount == 0 && toolCallCount == 0 {
             status = .connectOnly
@@ -1680,7 +1680,7 @@ final class TrajectoryStore: ObservableObject {
                 let tr = ((ev["transcript"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tr.isEmpty {
                     let lang = (ev["language"] as? String) ?? ""
-                    let base = L("User Voice", "用户语音指令")
+                    let base = "User Voice"
                     let title = lang.isEmpty ? base : "\(base) · \(lang.uppercased())"
                     matched = (.userSpeech, title, tr)
                 }
@@ -1691,9 +1691,9 @@ final class TrajectoryStore: ObservableObject {
                     let txt = extractOmniItemText(item)
                     if txt.contains("[AUTHORITATIVE_UI_TASK_UPDATE]") {
                         let clean = txt.replacingOccurrences(of: "[AUTHORITATIVE_UI_TASK_UPDATE]", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        matched = (.taskUpdate, L("CUA Result → Voice Model", "CUA 结果回传语音模型"), clean)
+                        matched = (.taskUpdate, "CUA Result → Voice Model", clean)
                     } else if role == "user" && !txt.isEmpty {
-                        matched = (.userText, L("User Text Input", "用户文本输入"), txt)
+                        matched = (.userText, "User Text Input", txt)
                     }
                 }
             case "response.function_call_arguments.done":
@@ -1702,40 +1702,40 @@ final class TrajectoryStore: ObservableObject {
                    let argsDict = (try? JSONSerialization.jsonObject(with: argsData)) as? [String: Any] {
                     let intent = (argsDict["intent"] as? String) ?? (argsDict["action"] as? String) ?? "call"
                     let goal = (argsDict["goal"] as? String) ?? (argsDict["content"] as? String) ?? argsRaw
-                    matched = (.toolCall, "\(L("Dispatch Visual Task", "派发视觉任务")) · \(intent)", goal)
+                    matched = (.toolCall, "Dispatch Visual Task · \(intent)", goal)
                 } else {
-                    matched = (.toolCall, L("Dispatch Tool Call", "派发工具调用"), argsRaw)
+                    matched = (.toolCall, "Dispatch Tool Call", argsRaw)
                 }
             case "response.audio_transcript.done":
                 let tr = ((ev["transcript"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tr.isEmpty {
-                    matched = (.assistantSpeech, L("Voice Reply", "Omni 语音播报"), tr)
+                    matched = (.assistantSpeech, "Voice Reply", tr)
                 }
             case "response.text.done":
                 let tx = ((ev["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tx.isEmpty {
-                    matched = (.assistantText, L("Text Reply", "Omni 文本响应"), tx)
+                    matched = (.assistantText, "Text Reply", tx)
                 }
             case "bridge.user_text":
                 let tx = ((ev["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tx.isEmpty {
-                    matched = (.userText, L("User Text Input", "用户文本输入"), tx)
+                    matched = (.userText, "User Text Input", tx)
                 }
             case "bridge.task_start":
-                let title = (ev["title"] as? String) ?? L("WS Task", "WS 任务")
+                let title = (ev["title"] as? String) ?? "WS Task"
                 let goal = (ev["goal_text"] as? String) ?? title
-                matched = (.toolCall, "\(L("WS Task Started", "WS 任务启动")) · \(title)", goal)
+                matched = (.toolCall, "WS Task Started · \(title)", goal)
             case "bridge.screen_note":
                 let tx = ((ev["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tx.isEmpty {
-                    matched = (.assistantText, L("Screen Note", "屏幕悬浮笔记"), tx)
+                    matched = (.assistantText, "Screen Note", tx)
                 }
             case "bridge.user_interrupted":
                 let reason = (ev["reason"] as? String) ?? "interrupted"
-                matched = (.taskUpdate, L("User Interrupted", "用户中断 / 接管"), reason)
+                matched = (.taskUpdate, "User Interrupted", reason)
             case "error":
                 let msg = ((ev["error"] as? [String: Any])?["message"] as? String) ?? "Realtime Error"
-                matched = (.error, L("Voice Channel Error", "实时语音通道异常"), msg)
+                matched = (.error, "Voice Channel Error", msg)
             default:
                 break
             }

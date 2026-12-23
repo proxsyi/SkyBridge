@@ -5,7 +5,6 @@ import SwiftUI
 
 struct OnboardingView: View {
     @ObservedObject var vm: BridgeViewModel
-    @ObservedObject private var l10n = AppLocalization.shared
 
     private var step1ReadyBinding: Binding<Bool> {
         Binding(
@@ -66,7 +65,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.white)
             }
 
-            Text(l10n.text("Welcome to SkyBridge", "欢迎使用 SkyBridge"))
+            Text("Welcome to SkyBridge")
                 .font(.headline)
                 .lineLimit(1)
 
@@ -78,29 +77,12 @@ struct OnboardingView: View {
                         vm.dismissManualOnboarding()
                     }
                 } label: {
-                    Text(l10n.text("Done", "返回"))
+                    Text("Done")
                         .font(.caption2.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
-
-            Button {
-                l10n.toggle()
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 10, weight: .medium))
-                    Text(l10n.language.shortCode)
-                        .font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(.quaternary.opacity(0.65), in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(l10n.text("Switch language (English / 简体中文)", "切换语言（简体中文 / English）"))
         }
     }
 
@@ -112,7 +94,7 @@ struct OnboardingView: View {
                 HStack(spacing: 8) {
                     OnboardingStepBadge(number: 1, isComplete: vm.isStep1Complete)
 
-                    Text(l10n.text("Skydive Ready", "Skydive 就绪"))
+                    Text("Skydive Ready")
                         .font(.subheadline.weight(.semibold))
 
                     Spacer()
@@ -122,9 +104,9 @@ struct OnboardingView: View {
                     appDetectionRow(
                         name: "ChatGPT",
                         installed: vm.chatGPTInstalled,
-                        missingStatusText: l10n.text("Install", "未安装"),
-                        openButtonTitle: l10n.text("Open", "打开"),
-                        missingButtonTitle: l10n.text("Install", "下载"),
+                        missingStatusText: "Install",
+                        openButtonTitle: "Open",
+                        missingButtonTitle: "Install",
                         action: {
                             vm.openChatGPTAppOrDownload()
                         }
@@ -133,9 +115,9 @@ struct OnboardingView: View {
                     appDetectionRow(
                         name: "Skydive",
                         installed: vm.skydiveInstalled,
-                        missingStatusText: l10n.text("Missing", "未安装"),
-                        openButtonTitle: l10n.text("Open", "打开"),
-                        missingButtonTitle: l10n.text("Open", "打开"),
+                        missingStatusText: "Missing",
+                        openButtonTitle: "Open",
+                        missingButtonTitle: "Open",
                         action: {
                             if vm.skydiveInstalled {
                                 Task { await vm.openSkydiveApp() }
@@ -155,10 +137,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     OnboardingCheckboxRow(
                         isChecked: step1ReadyBinding,
-                        title: l10n.text(
-                            "ChatGPT signed in & Skydive permissions granted",
-                            "已登录 ChatGPT 并授予 Skydive 权限"
-                        )
+                        title: "ChatGPT signed in & Skydive permissions granted"
                     )
 
                     HStack {
@@ -167,7 +146,7 @@ struct OnboardingView: View {
                             vm.openPrivacySecuritySettings()
                         } label: {
                             HStack(spacing: 2) {
-                                Text(l10n.text("Privacy Settings", "隐私设置"))
+                                Text("Privacy Settings")
                                 Image(systemName: "arrow.up.right")
                                     .font(.system(size: 8.5, weight: .semibold))
                             }
@@ -228,7 +207,7 @@ struct OnboardingView: View {
                 HStack(spacing: 8) {
                     OnboardingStepBadge(number: 2, isComplete: vm.isStep2Complete)
 
-                    Text(l10n.text("System Auth", "系统授权"))
+                    Text("System Auth")
                         .font(.subheadline.weight(.semibold))
 
                     Spacer()
@@ -237,7 +216,7 @@ struct OnboardingView: View {
                         HStack(spacing: 3) {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.caption2)
-                            Text(l10n.text("Ready", "已就绪"))
+                            Text("Ready")
                                 .font(.caption.weight(.semibold))
                         }
                         .foregroundStyle(.green)
@@ -246,7 +225,7 @@ struct OnboardingView: View {
 
                 HStack(spacing: 8) {
                     inlineStatusChip(
-                        title: l10n.text("Root CA", "根证书"),
+                        title: "Root CA",
                         isReady: caTrusted,
                         isLoading: isLoading
                     )
@@ -256,7 +235,7 @@ struct OnboardingView: View {
                         .foregroundStyle(.secondary.opacity(0.55))
 
                     inlineStatusChip(
-                        title: l10n.text("Route Watchdog", "路由守护"),
+                        title: "Route Watchdog",
                         isReady: watchdogReady,
                         isLoading: isLoading
                     )
@@ -275,7 +254,7 @@ struct OnboardingView: View {
                         vm.launchLocalBridgeDaemon()
                     } label: {
                         Label(
-                            l10n.text("Start Bridge Daemon", "启动 Bridge 守护进程"),
+                            "Start Bridge Daemon",
                             systemImage: "bolt.fill"
                         )
                         .frame(maxWidth: .infinity)
@@ -295,12 +274,12 @@ struct OnboardingView: View {
                             }
                             if upgradeNeeded {
                                 Text(vm.isRunningBootstrap
-                                     ? l10n.text("Updating…", "正在更新…")
-                                     : l10n.text("Update Watchdog…", "更新路由守护…"))
+                                     ? "Updating…"
+                                     : "Update Watchdog…")
                             } else {
                                 Text(vm.isRunningBootstrap
-                                     ? l10n.text("Authorizing…", "正在授权…")
-                                     : l10n.text("One-Click Setup…", "一键授权…"))
+                                     ? "Authorizing…"
+                                     : "One-Click Setup…")
                             }
                         }
                         .frame(maxWidth: .infinity)
@@ -349,7 +328,7 @@ struct OnboardingView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Text(l10n.text("Continue", "进入 SkyBridge"))
+                Text("Continue")
                     .font(.subheadline.weight(.semibold))
                 Image(systemName: "arrow.right")
                     .font(.caption.weight(.bold))
@@ -372,7 +351,7 @@ struct OnboardingView: View {
                 vm.refreshInstalledApps()
                 Task { await vm.refreshStatus() }
             } label: {
-                Text(l10n.text("Re-check", "重新检测"))
+                Text("Re-check")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -386,7 +365,7 @@ struct OnboardingView: View {
                 vm.stopOwnedBridgeDaemon()
                 NSApplication.shared.terminate(nil)
             } label: {
-                Text(l10n.text("Quit", "退出"))
+                Text("Quit")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
