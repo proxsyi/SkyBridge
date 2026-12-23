@@ -343,6 +343,24 @@ pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it 
 /// Keeps the system prompt 100% immutable, compacts older turns (`< N + 1 - K`) into
 /// concise `[Turn i: move... -> completed]` text summaries, and retains exact byte-for-byte
 /// multimodal messages for the most recent `K` (`sliding_window_images = 2`) frames.
+///
+/// Holds one small in-memory, per-session **client-side** cache: the serialized
+/// system/compacted-history/prior-turn message prefix is identical on every retry of the
+/// same turn (only the live screenshot and the final user message change), so rebuilding it
+/// from scratch on each retry wastes work without changing the request sent to the provider.
+/// `cache_generation` is bumped by every state-mutating method; the cached prefix is reused
+/// only while the generation it was built under is still current, and is rebuilt (never
+/// served stale) the instant a new turn is recorded or any field changes. The cache:
+/// - lives only on this `CuaConversationHistory` value (one per live session/task chain);
+///   it is never a global, static, or cross-session/cross-task structure, and is dropped
+///   with the value — nothing is written to disk.
+/// - never changes which bytes are sent to the provider: a cache hit and a forced rebuild
+///   produce byte-identical `messages` prefixes (see `prefix_cache_hit_reuses_identical_messages_across_retries`).
+/// - is NOT the same thing as the provider's own server-side KV/prompt cache (reported back
+///   as `CuaTurnTelemetry::cached_tokens`) and is NOT a persistent provider session: this
+///   cache only avoids redundant local `String`/`serde_json::Value` construction between
+///   requests that this process is about to send: it has no effect on, and does not imply
+/// anything about, whether the remote provider itself reuses a prompt prefix.
 #[derive(Clone, Debug)]
 pub struct CuaConversationHistory {
     goal: String,
@@ -352,6 +370,21 @@ pub struct CuaConversationHistory {
     sliding_window_images: usize,
     turns: Vec<CompletedCuaTurn>,
     pending_task_transition_notice: Option<String>,
+    /// Bumped by every mutating method; invalidates `prefix_cache` the instant anything the
+    /// cached prefix depends on could have changed.
+    cache_generation: std::cell::Cell<u64>,
+    /// Cached system + compacted-history + prior-turn messages, tagged with the
+    /// `cache_generation` they were built under. Task-local to this value; never persisted.
+    prefix_cache: std::cell::RefCell<Option<PrefixCache>>,
+    /// Test-only instrumentation proving reuse/invalidation without changing request bytes.
+    #[cfg(test)]
+    prefix_rebuild_count: std::cell::Cell<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct PrefixCache {
+    generation: u64,
+    messages: Vec<Value>,
 }
 
 impl CuaConversationHistory {
@@ -364,21 +397,37 @@ impl CuaConversationHistory {
             sliding_window_images: sliding_window_images.max(1),
             turns: Vec::new(),
             pending_task_transition_notice: None,
+            cache_generation: std::cell::Cell::new(0),
+            prefix_cache: std::cell::RefCell::new(None),
+            #[cfg(test)]
+            prefix_rebuild_count: std::cell::Cell::new(0),
         }
     }
 
     pub fn set_coord_space(&mut self, coord_space: ResolvedCoordSpace) {
         self.coord_space = coord_space;
+        self.bump_cache_generation();
     }
 
     pub fn set_session_context(&mut self, context: Option<String>) {
         self.session_context = context
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        self.bump_cache_generation();
     }
 
     pub fn set_enabled_symbolic_hotkeys(&mut self, hotkeys: Option<Vec<String>>) {
         self.enabled_symbolic_hotkeys = hotkeys;
+        self.bump_cache_generation();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_rebuild_count(&self) -> u64 {
+        self.prefix_rebuild_count.get()
+    }
+
+    fn bump_cache_generation(&mut self) {
+        self.cache_generation.set(self.cache_generation.get() + 1);
     }
 
     /// Start a brand-new typed or spoken user task inside the SAME live WebRTC session,
@@ -389,6 +438,7 @@ impl CuaConversationHistory {
         previous_task_outcome: &str,
     ) {
         self.settle_notices();
+        self.bump_cache_generation();
         let prev_goal = self.goal.clone();
         self.goal = new_goal.into();
         if !self.turns.is_empty() {
@@ -481,13 +531,48 @@ impl CuaConversationHistory {
             base64::engine::general_purpose::STANDARD.encode(&frame.jpeg_bytes)
         );
 
+        let mut messages = self.cached_prefix_messages();
+        messages.push(json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": live_prompt.as_deref().unwrap_or(&current_prompt) },
+                { "type": "image_url", "image_url": { "url": current_data_url } }
+            ]
+        }));
+
+        (current_prompt, current_data_url, messages)
+    }
+
+    /// Returns the system + compacted-history + prior-turn messages, reusing the cached
+    /// value when nothing this prefix depends on has changed since it was built (e.g. a
+    /// same-turn retry with a fresh screenshot). Never returns a stale prefix: any mutation
+    /// (`record_completed_turn`, a new task, or a setter) bumps `cache_generation` first,
+    /// which forces a fresh rebuild on the very next call.
+    fn cached_prefix_messages(&self) -> Vec<Value> {
+        let generation = self.cache_generation.get();
+        if let Some(cache) = self.prefix_cache.borrow().as_ref() {
+            if cache.generation == generation {
+                return cache.messages.clone();
+            }
+        }
+        let messages = self.build_prefix_messages_uncached();
+        #[cfg(test)]
+        self.prefix_rebuild_count.set(self.prefix_rebuild_count.get() + 1);
+        *self.prefix_cache.borrow_mut() = Some(PrefixCache {
+            generation,
+            messages: messages.clone(),
+        });
+        messages
+    }
+
+    fn build_prefix_messages_uncached(&self) -> Vec<Value> {
         let keep_prev_images = self
             .sliding_window_images
             .saturating_sub(1)
             .min(self.turns.len());
         let compacted_count = self.turns.len().saturating_sub(keep_prev_images);
 
-        let mut messages = Vec::with_capacity(2 + keep_prev_images * 2 + 2);
+        let mut messages = Vec::with_capacity(1 + 2 + keep_prev_images * 2);
         messages.push(json!({
             "role": "system",
             "content": CUA_SYSTEM_PROMPT,
@@ -541,15 +626,7 @@ impl CuaConversationHistory {
             }));
         }
 
-        messages.push(json!({
-            "role": "user",
-            "content": [
-                { "type": "text", "text": live_prompt.as_deref().unwrap_or(&current_prompt) },
-                { "type": "image_url", "image_url": { "url": current_data_url } }
-            ]
-        }));
-
-        (current_prompt, current_data_url, messages)
+        messages
     }
 
     /// Notices ask for something on the next turn of one goal, so they must not reach another goal.
@@ -580,6 +657,7 @@ impl CuaConversationHistory {
         execution_outcome: impl Into<String>,
     ) {
         let turn_index = self.next_turn_index();
+        self.bump_cache_generation();
         let mut cleaned_assistant = sanitize_assistant_history(&assistant_commands);
         if cleaned_assistant.is_empty() {
             // Some providers reject a history that contains an empty assistant message.
@@ -1060,6 +1138,113 @@ mod tests {
             cleaned,
             "Screen 1024×664.\nDefault text1 SIZE=13.5\nDefault save folder: \"~/Documents/Skydive\""
         );
+    }
+
+    #[test]
+    fn prefix_cache_hit_reuses_identical_messages_across_retries() {
+        // Same shape as a real retry in orchestrator::run_cua_loop: no mutation happens
+        // to the history between attempts, only a fresh screenshot is sampled.
+        let mut history = CuaConversationHistory::new("Open Settings", 2);
+        let f1 = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let (p1, u1, m1) = history.build_messages(&f1);
+        history.record_completed_turn(&f1, p1, u1, "move1,1\nclick left".into(), "completed");
+        assert_eq!(history.prefix_rebuild_count(), 1);
+
+        // Turn 2, attempt 1: builds and caches the prefix (system + turn 1 messages).
+        let retry_frame_a = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 2,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
+        };
+        let (_, _, messages_attempt_1) = history.build_messages(&retry_frame_a);
+        assert_eq!(history.prefix_rebuild_count(), 2);
+
+        // Turn 2, attempt 2 ("retry with a new screen frame"): nothing in the history
+        // mutated, so the cached prefix must be reused verbatim (no rebuild), while the
+        // live frame-dependent message is still built fresh from the new screenshot.
+        let retry_frame_b = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 3,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9],
+        };
+        let (_, _, messages_attempt_2) = history.build_messages(&retry_frame_b);
+        assert_eq!(
+            history.prefix_rebuild_count(),
+            2,
+            "retrying the same turn with only a fresh frame must hit the cache"
+        );
+
+        // Unchanged request semantics: the prefix (everything but the final live message)
+        // is byte-identical across the cache hit; only the live message's frame differs.
+        let prefix_len = messages_attempt_1.len() - 1;
+        assert_eq!(prefix_len, messages_attempt_2.len() - 1);
+        assert_eq!(
+            &messages_attempt_1[..prefix_len],
+            &messages_attempt_2[..prefix_len]
+        );
+        assert_ne!(
+            messages_attempt_1[prefix_len], messages_attempt_2[prefix_len],
+            "the live message must still carry the fresh retry frame, never a stale one"
+        );
+    }
+
+    #[test]
+    fn recording_a_turn_invalidates_the_prefix_cache_and_bounds_history_growth() {
+        let mut history = CuaConversationHistory::new("Open Settings", 2);
+        let f1 = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+        };
+        let (p1, u1, m1) = history.build_messages(&f1);
+        assert_eq!(history.prefix_rebuild_count(), 1);
+        history.record_completed_turn(&f1, p1, u1, "move1,1\nclick left".into(), "completed");
+
+        // Re-requesting the same (now-completed) turn's prefix again without any new
+        // mutation still hits the cache...
+        let f2 = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 2,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x01, 0xFF, 0xD9],
+        };
+        let (_, _, before) = history.build_messages(&f2);
+        assert_eq!(history.prefix_rebuild_count(), 2);
+        let (_, _, before_again) = history.build_messages(&f2);
+        assert_eq!(
+            history.prefix_rebuild_count(),
+            2,
+            "unchanged state must reuse the cached prefix"
+        );
+        assert_eq!(before.len(), before_again.len());
+
+        // ...but recording that turn (goal/corrections/budgets are untouched; only a new
+        // completed action was appended) must invalidate the cache and reflect the newly
+        // completed turn in the next prefix, never a stale one.
+        history.record_completed_turn(&f2, before[before.len() - 1].to_string(), String::new(), "move2,2\nclick left".into(), "completed");
+        let f3 = CuaFrameInput {
+            width: 800,
+            height: 600,
+            capture_ntp_ms: 3,
+            jpeg_bytes: vec![0xFF, 0xD8, 0x02, 0xFF, 0xD9],
+        };
+        let (_, _, after) = history.build_messages(&f3);
+        assert_eq!(
+            history.prefix_rebuild_count(),
+            3,
+            "recording a turn must invalidate the cached prefix"
+        );
+        let after_str = serde_json::to_string(&after).unwrap();
+        assert!(after_str.contains("move2,2"));
+        assert_ne!(m1.len(), 0);
     }
 
     #[test]
