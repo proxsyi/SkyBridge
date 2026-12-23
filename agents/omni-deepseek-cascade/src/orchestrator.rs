@@ -207,6 +207,7 @@ pub struct SessionOrchestrator {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
+    guardian: Option<Arc<crate::guardian::Reviewer>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
     state: Mutex<OrchestratorState>,
@@ -265,6 +266,7 @@ impl SessionOrchestrator {
             ),
             VoiceProtocol::None => None,
         };
+        let guardian = crate::guardian::Reviewer::for_session(&config)?;
         let tracer = SessionModelTracer::spawn_if_enabled(&config, &session_id, &offer);
 
         Ok(Arc::new_cyclic(|target| Self {
@@ -278,6 +280,7 @@ impl SessionOrchestrator {
             config,
             cua,
             sampler,
+            guardian,
             tracer,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
@@ -734,9 +737,17 @@ impl SessionOrchestrator {
                 "starting visual CUA turn"
             );
 
-            let mut streamer = self
-                .handle
-                .new_og_turn_streamer(sampled.frame.capture_ntp_ms);
+            // Typed and spoken replacements start a new task. Only the active
+            // task goal carries authorization, never history or retry feedback.
+            let capture = sampled.frame.capture_ntp_ms;
+            let mut streamer = match &self.guardian {
+                Some(reviewer) => OgTurnStreamer::guarded(
+                    self.handle.clone(),
+                    capture,
+                    reviewer.bind(&current_subgoal, cancel.clone()),
+                ),
+                None => self.handle.new_og_turn_streamer(capture),
+            };
             if cancel.is_cancelled() {
                 return Ok(());
             }

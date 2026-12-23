@@ -111,6 +111,14 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_CUA_BASE_URL", hide_env_values = true)]
     pub cua_base_url: Option<String>,
 
+    /// Opt into Guardian at the exact resolved OpenAI-compatible chat completions URL.
+    #[arg(long, requires = "guardian_model", conflicts_with = "check_model")]
+    pub guardian_endpoint: Option<String>,
+
+    /// Exact reviewer model ID on that service (repeat the primary ID to reuse it).
+    #[arg(long, requires = "guardian_endpoint")]
+    pub guardian_model: Option<String>,
+
     /// DashScope OpenAI-compatible HTTP chat completions endpoint (legacy override).
     #[arg(long, env = "DASHSCOPE_HTTP_URL", hide_env_values = true)]
     pub dashscope_http_url: Option<String>,
@@ -237,6 +245,37 @@ impl fmt::Debug for CliArgs {
     }
 }
 
+/// Explicit, CLI-only consent. Never infer a recipient from a provider preset.
+#[derive(Clone)]
+pub struct GuardianConfig {
+    endpoint: String,
+    pub(crate) model: String,
+}
+
+impl fmt::Debug for GuardianConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuardianConfig([REDACTED])")
+    }
+}
+
+impl GuardianConfig {
+    pub(crate) fn validate(&self, config: &AgentServerConfig) -> Result<()> {
+        if config.provider != ProviderId::OpenAiCompatible
+            || self.endpoint != config.cua_http_url()
+            || self.endpoint.contains('#')
+        {
+            bail!("Guardian endpoint must match the exact openai-compatible chat completions URL");
+        }
+        if self.model.is_empty()
+            || self.model.trim() != self.model
+            || self.model.contains(char::is_control)
+        {
+            bail!("Guardian requires an exact nonempty model ID");
+        }
+        Ok(())
+    }
+}
+
 /// Validated runtime configuration shared across all sessions of the SkyBridge reference agent.
 #[derive(Clone, Debug)]
 pub struct AgentServerConfig {
@@ -254,6 +293,7 @@ pub struct AgentServerConfig {
     pub dashscope_http_url: String,
     /// Active CUA vision model identifier.
     pub cua_model: String,
+    pub guardian: Option<GuardianConfig>,
     pub frame_settle_threshold: f32,
     pub max_settle_ms: u64,
     pub fresh_frame_timeout_ms: u64,
@@ -407,6 +447,11 @@ impl AgentServerConfig {
             dashscope_api_key: SecretApiKey::new(raw_api_key),
             dashscope_http_url: cua_http_url,
             cua_model,
+            guardian: match (args.guardian_endpoint, args.guardian_model) {
+                (None, None) => None,
+                (Some(endpoint), Some(model)) => Some(GuardianConfig { endpoint, model }),
+                _ => bail!("Guardian requires both --guardian-endpoint and --guardian-model"),
+            },
             frame_settle_threshold: args.frame_settle_threshold,
             max_settle_ms: args.max_settle_ms,
             fresh_frame_timeout_ms: args.fresh_frame_timeout_ms,
@@ -442,6 +487,9 @@ impl AgentServerConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(guardian) = &self.guardian {
+            guardian.validate(self)?;
+        }
         if self.provider.key_required() && self.dashscope_api_key.is_empty() {
             bail!(
                 "{} is missing for provider '{}'; set it in the environment or pass --env-file <path>",
@@ -701,6 +749,7 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_dummy_key"),
             dashscope_http_url: DEFAULT_DASHSCOPE_HTTP_URL.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,

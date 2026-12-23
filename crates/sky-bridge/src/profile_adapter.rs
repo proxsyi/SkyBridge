@@ -176,6 +176,7 @@ impl<'a> Profile<'a> {
             dashscope_api_key: SecretApiKey::default(),
             dashscope_http_url: format!("{}/chat/completions", self.base),
             cua_model: self.model.to_owned(),
+            guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
