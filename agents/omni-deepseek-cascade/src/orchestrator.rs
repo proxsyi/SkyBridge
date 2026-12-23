@@ -5,9 +5,10 @@ use crate::cua_client::{
     REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
-use crate::local_speech::{is_stop_instruction, LocalSpeechClient, SpokenInstructionHandler};
+use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
+use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, StopPhraseClassifier};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -33,6 +34,7 @@ pub struct CascadeOrchestratorBackend {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
+    spoken_intent: Arc<dyn SpokenIntentClassifier>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -48,7 +50,18 @@ impl CascadeOrchestratorBackend {
             config: Arc::new(config),
             cua,
             sampler,
+            spoken_intent: Arc::new(StopPhraseClassifier),
         })
+    }
+
+    /// Override final transcript classification for sessions on this backend.
+    #[must_use]
+    pub fn with_spoken_intent_classifier(
+        mut self,
+        classifier: Arc<dyn SpokenIntentClassifier>,
+    ) -> Self {
+        self.spoken_intent = classifier;
+        self
     }
 
     pub fn config(&self) -> &AgentServerConfig {
@@ -67,13 +80,14 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
         let reasoning_effort = offer.reasoning_effort.clone();
         let static_thinking =
             DeepSeekCuaClient::reasoning_effort_enables_thinking(&reasoning_effort);
-        let orchestrator = SessionOrchestrator::new(
+        let orchestrator = SessionOrchestrator::new_with_classifier(
             session_id.clone(),
             offer,
             handle,
             self.config.clone(),
             self.cua.clone(),
             self.sampler.clone(),
+            self.spoken_intent.clone(),
         )?;
         info!(
             stage = "session_initialized",
@@ -210,6 +224,7 @@ pub struct SessionOrchestrator {
     guardian: Option<Arc<crate::guardian::Reviewer>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
+    spoken_intent: Arc<dyn SpokenIntentClassifier>,
     state: Mutex<OrchestratorState>,
 }
 
@@ -240,6 +255,26 @@ impl SessionOrchestrator {
         config: Arc<AgentServerConfig>,
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_classifier(
+            session_id,
+            offer,
+            handle,
+            config,
+            cua,
+            sampler,
+            Arc::new(StopPhraseClassifier),
+        )
+    }
+
+    fn new_with_classifier(
+        session_id: String,
+        offer: BootstrapSessionOffer,
+        handle: SessionHandle,
+        config: Arc<AgentServerConfig>,
+        cua: CuaClient,
+        sampler: AdaptiveFrameSampler,
+        spoken_intent: Arc<dyn SpokenIntentClassifier>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -282,6 +317,7 @@ impl SessionOrchestrator {
             sampler,
             guardian,
             tracer,
+            spoken_intent,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
@@ -1511,7 +1547,7 @@ impl SessionOrchestrator {
         text: String,
     ) -> Result<()> {
         let arrived = Instant::now();
-        if is_stop_instruction(&text) {
+        if self.spoken_intent.classify(&text) == SpokenIntent::Stop {
             self.cancel_current_task().await;
             return Ok(());
         }

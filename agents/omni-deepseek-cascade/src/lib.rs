@@ -9,6 +9,7 @@ pub mod model_trace;
 pub mod orchestrator;
 pub mod providers;
 mod resource_log;
+pub mod spoken_intent;
 
 use crate::config::AgentServerConfig;
 use crate::orchestrator::CascadeOrchestratorBackend;
@@ -2389,21 +2390,48 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
+        assert_spoken_stop("Stop.", |backend| backend).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn injected_spoken_intent_stops_instead_of_replacing_the_task() {
+        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier};
+
+        struct TestClassifier;
+        impl SpokenIntentClassifier for TestClassifier {
+            fn classify(&self, text: &str) -> SpokenIntent {
+                match text {
+                    "Click again" => SpokenIntent::Stop,
+                    _ => SpokenIntent::Instruction,
+                }
+            }
+        }
+
+        assert_spoken_stop("Click again", |backend| {
+            backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
+        })
+        .await;
+    }
+
+    async fn assert_spoken_stop(
+        second: &str,
+        configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
+    ) {
         capture_logs();
         use std::os::unix::fs::PermissionsExt;
-        // Stands in for the recognizer: the first speech is an instruction, the second is "Stop."
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
         std::fs::write(
             &helper,
             r#"#!/usr/bin/perl
 $| = 1;
-my @say = ("Click the center", "Stop.");
+my @say = ("Click the center", "SECOND_TRANSCRIPT");
 while (read(STDIN, my $head, 9) == 9) {
     my ($tag, $id, $len) = unpack("a V V", $head);
     read(STDIN, my $audio, $len) if $len;
     print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
 }
-"#,
+"#
+            .replace("SECOND_TRANSCRIPT", second),
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2457,7 +2485,14 @@ while (read(STDIN, my $head, 9) == 9) {
             trace_dir: None,
             trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
         };
-        let (server_addr, _backend, server_task) = spawn_ephemeral_server(cfg).await.unwrap();
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gateway = build_gateway_config(&cfg);
+        let backend = configure(CascadeOrchestratorBackend::new(cfg).unwrap());
+        let router = axum_router(Arc::new(backend), gateway);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let executor = Arc::new(RecordingActionExecutor::default());
         let sim = Arc::new(
             SkyBridgeSimClient::connect(
@@ -2501,7 +2536,7 @@ while (read(STDIN, my $head, 9) == 9) {
         let requests = bodies.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         assert_eq!(bodies.lock().unwrap().len(), requests, "stop ends the task");
-        assert!(!bodies.lock().unwrap().iter().any(|b| b.contains("Stop.")));
+        assert!(!bodies.lock().unwrap().iter().any(|b| b.contains(second)));
 
         let events = lifecycle_events(sim.session_id());
         let speech: Vec<_> = events
@@ -2525,7 +2560,7 @@ while (read(STDIN, my $head, 9) == 9) {
         assert_eq!(speech[2]["text_chars"], "Click the center".len());
         assert_eq!(speech[3]["task_id"], 1);
         assert_eq!(task_ends(&events, 1), ["cua_task_cancelled spoken_stop"]);
-        assert_no_private_text(&events, &["click the center", "stop."]);
+        assert_no_private_text(&events, &["click the center", &second.to_lowercase()]);
 
         video.abort();
         let _ = sim.close().await;
