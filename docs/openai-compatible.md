@@ -32,6 +32,12 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.
 
+## Consecutive actions
+
+When a model delta contains several complete lines, the Rust command streamer reads them in order without shifting the remaining text after each line. Each action still goes through its own applicable checks and ordered dispatch. An interruption while waiting for dispatch invalidates the remaining lines and unfinished tail. This does not undo commands already sent, merge batches, change scroll pacing or treat dispatch as a receipt.
+
+The `action_sequence_` protocol tests time a synthetic burst through in-memory wire capture and the return from an interrupted send. These exclude provider, network, desktop execution and result latency.
+
 ## Ordered dictation in an already focused Hermes editor
 
 Use one finalized instruction, for example `In Hermes, move down two lines then type "Ready,  José!" but do not send.` The bundled same-Mac route checks the foreground name and bundle before each command. It does not launch Hermes, select a conversation, identify an editable field or prove where the cursor landed. Put the cursor in the intended field first. A route without the local observer cannot execute this form.

@@ -260,16 +260,30 @@ impl OgTurnStreamer {
                 "guarded input too large"
             );
         }
-        self.line_buf.push_str(chunk);
-
-        while let Some(nl_pos) = self.line_buf.find('\n') {
-            let mut line = self.line_buf[..nl_pos].to_string();
-            self.line_buf.drain(..=nl_pos);
-            if line.ends_with('\r') {
-                line.pop();
+        // Borrow complete lines instead of shifting the remaining chunk after
+        // every command. Only a line split across deltas needs a buffer.
+        let mut rest = chunk;
+        while let Some((line, suffix)) = rest.split_once('\n') {
+            let joined;
+            let line = if self.line_buf.is_empty() {
+                line
+            } else {
+                self.line_buf.push_str(line);
+                joined = std::mem::take(&mut self.line_buf);
+                joined.as_str()
+            };
+            updates_sent += self
+                .flush_complete_line(line.strip_suffix('\r').unwrap_or(line))
+                .await?;
+            // An abort while awaiting admission invalidates even the partial
+            // tail. Don't parse it or reserve another task attempt.
+            if self.interrupted() {
+                self.sealed = false;
+                return Ok(updates_sent);
             }
-            updates_sent += self.flush_complete_line(&line).await?;
+            rest = suffix;
         }
+        self.line_buf.push_str(rest);
 
         if !self.requires_complete_lines() {
             updates_sent += self.pump_live_typing_partial().await?;
