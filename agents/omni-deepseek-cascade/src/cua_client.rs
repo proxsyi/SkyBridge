@@ -376,7 +376,24 @@ impl CuaConversationHistory {
 
     /// Assemble OpenAI-compatible multimodal `messages` with at most `K` JPEG images.
     pub fn build_messages(&self, frame: &CuaFrameInput) -> (String, String, Vec<Value>) {
+        self.build_messages_with_method(frame, None)
+    }
+
+    pub(crate) fn build_messages_with_method(
+        &self,
+        frame: &CuaFrameInput,
+        method: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
+        // Save the plain prompt in history. Only the current request gets the latest
+        // correction, so repeated steering cannot accumulate conflicting directives.
         let current_prompt = self.build_turn_prompt(frame.width, frame.height);
+        let live_prompt = method.map(|method| {
+            format!(
+                "{current_prompt}\nMethod only (keep all constraints): {method}\n\
+                 Continue from this fresh screen. Interrupted actions may already have taken effect. \
+                 Do not repeat completed or uncertain side effects; ask if unsure."
+            )
+        });
         let current_data_url = format!(
             "data:image/jpeg;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&frame.jpeg_bytes)
@@ -445,7 +462,7 @@ impl CuaConversationHistory {
         messages.push(json!({
             "role": "user",
             "content": [
-                { "type": "text", "text": current_prompt },
+                { "type": "text", "text": live_prompt.as_deref().unwrap_or(&current_prompt) },
                 { "type": "image_url", "image_url": { "url": current_data_url } }
             ]
         }));

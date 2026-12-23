@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Rust callers can replace the spoken intent classifier per backend. The default still recognizes the same stop phrases and routes other final transcripts as instructions.
+- Explicit spoken method corrections now keep the active goal and constraints, cancel the old run and wait for a fresh screen. Other instructions still replace the task. Rust callers matching the per-backend classifier's `SpokenIntent` exhaustively must handle the new `Steer` variant.
 
 - Saved loopback profiles now refuse to start if `SKY_BRIDGE_GUARDIAN_PROFILE_URL` is set but does not exactly match the saved base URL, including empty or invalid values. An exact match enables Guardian with the profile's verified primary endpoint and model. Unset the variable to run without review. Speech, standalone agent settings and native passthrough are unchanged.
 

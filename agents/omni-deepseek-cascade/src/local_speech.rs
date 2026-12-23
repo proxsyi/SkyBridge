@@ -42,8 +42,8 @@ const MAX_FAILURES: u32 = 3;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 enum Command {
-    /// Samples and when they arrived.
-    Audio(Vec<i16>, Instant),
+    /// Samples, arrival time and the run active at capture, not at decode.
+    Audio(Vec<i16>, Instant, u64),
     /// Drop speech that has not become an instruction yet.
     Discard,
     Gap(Instant),
@@ -56,7 +56,7 @@ const MAX_SAMPLES: usize = 32_000;
 
 #[derive(Default)]
 struct Backlog {
-    audio: VecDeque<(Box<[i16]>, Instant)>,
+    audio: VecDeque<(Box<[i16]>, Instant, u64)>,
     samples: usize,
     control: Option<Command>,
 }
@@ -75,15 +75,15 @@ impl SpeechInbox {
             return;
         }
         let control = match command {
-            Command::Audio(samples, at)
+            Command::Audio(samples, at, epoch)
                 if q.audio.len() < MAX_CHUNKS && samples.len() <= MAX_SAMPLES - q.samples =>
             {
                 q.samples += samples.len();
-                q.audio.push_back((samples.into_boxed_slice(), at));
+                q.audio.push_back((samples.into_boxed_slice(), at, epoch));
                 None
             }
             Command::Shutdown => Some(Command::Shutdown),
-            Command::Audio(_, at) => Some(Command::Gap(at)),
+            Command::Audio(_, at, _) => Some(Command::Gap(at)),
             // A cancellation that removes queued speech must also suppress its tail.
             Command::Discard
                 if !q.audio.is_empty() || matches!(q.control, Some(Command::Gap(_))) =>
@@ -111,9 +111,9 @@ impl SpeechInbox {
                     }
                     return control;
                 }
-                if let Some((samples, at)) = q.audio.pop_front() {
+                if let Some((samples, at, epoch)) = q.audio.pop_front() {
                     q.samples -= samples.len();
-                    return Command::Audio(samples.into_vec(), at);
+                    return Command::Audio(samples.into_vec(), at, epoch);
                 }
             }
             self.wake.notified().await;
@@ -125,7 +125,7 @@ impl SpeechInbox {
 #[async_trait]
 pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     /// `utterance` is the number of this piece of speech in the session.
-    async fn on_spoken_instruction(&self, utterance: u32, text: String);
+    async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String);
 }
 
 /// Handle to the speech task of one session.
@@ -149,9 +149,10 @@ impl LocalSpeechClient {
         Self { commands }
     }
 
-    pub(crate) fn push_audio_pcm16k_mono(&self, samples: Vec<i16>) {
+    pub(crate) fn push_audio_pcm16k_mono(&self, samples: Vec<i16>, epoch: u64) {
         if !samples.is_empty() {
-            self.commands.send(Command::Audio(samples, Instant::now()));
+            self.commands
+                .send(Command::Audio(samples, Instant::now(), epoch));
         }
     }
 
@@ -172,7 +173,7 @@ impl Drop for LocalSpeechClient {
 
 #[derive(Debug, PartialEq)]
 enum Segment {
-    Audio(Vec<i16>),
+    Audio(Vec<i16>, u64),
     End,
     TooLong,
 }
@@ -180,9 +181,11 @@ enum Segment {
 /// Finds speech by comparing loudness with the recent background level.
 struct Segmenter {
     pending: Vec<i16>,
+    pending_epoch: u64,
     preroll: VecDeque<i16>,
     floor: f32,
     loud_frames: usize,
+    onset_epoch: u64,
     quiet_frames: usize,
     speech_frames: usize,
     speaking: bool,
@@ -194,9 +197,11 @@ impl Segmenter {
     fn new() -> Self {
         Self {
             pending: Vec::new(),
+            pending_epoch: 0,
             preroll: VecDeque::new(),
             floor: MIN_SPEECH_RMS / NOISE_RATIO,
             loud_frames: 0,
+            onset_epoch: 0,
             quiet_frames: 0,
             speech_frames: 0,
             speaking: false,
@@ -218,17 +223,28 @@ impl Segmenter {
     }
 
     fn push(&mut self, samples: &[i16]) -> Vec<Segment> {
+        self.push_for_epoch(samples, 0)
+    }
+
+    fn push_for_epoch(&mut self, samples: &[i16], epoch: u64) -> Vec<Segment> {
+        // A VAD frame can straddle packets. Its first samples determine the run.
+        let first_epoch = if self.pending.is_empty() {
+            epoch
+        } else {
+            self.pending_epoch
+        };
         self.pending.extend_from_slice(samples);
         let whole = self.pending.len() / FRAME * FRAME;
         let ready: Vec<i16> = self.pending.drain(..whole).collect();
         let mut out = Vec::new();
-        for frame in ready.chunks_exact(FRAME) {
-            self.push_frame(frame, &mut out);
+        self.pending_epoch = if whole == 0 { first_epoch } else { epoch };
+        for (i, frame) in ready.chunks_exact(FRAME).enumerate() {
+            self.push_frame(frame, if i == 0 { first_epoch } else { epoch }, &mut out);
         }
         out
     }
 
-    fn push_frame(&mut self, frame: &[i16], out: &mut Vec<Segment>) {
+    fn push_frame(&mut self, frame: &[i16], epoch: u64, out: &mut Vec<Segment>) {
         let power = frame.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / FRAME as f32;
         let rms = power.sqrt();
         let loud = rms > (self.floor * NOISE_RATIO).max(MIN_SPEECH_RMS);
@@ -251,17 +267,23 @@ impl Segmenter {
             self.preroll.extend(frame);
             let extra = self.preroll.len().saturating_sub(PREROLL_SAMPLES);
             self.preroll.drain(..extra);
+            if loud && self.loud_frames == 0 {
+                self.onset_epoch = epoch;
+            }
             self.loud_frames = if loud { self.loud_frames + 1 } else { 0 };
             if self.loud_frames >= START_FRAMES {
                 self.speaking = true;
                 self.quiet_frames = 0;
                 self.speech_frames = 0;
-                out.push(Segment::Audio(self.preroll.drain(..).collect()));
+                out.push(Segment::Audio(
+                    self.preroll.drain(..).collect(),
+                    self.onset_epoch,
+                ));
             }
             return;
         }
 
-        out.push(Segment::Audio(frame.to_vec()));
+        out.push(Segment::Audio(frame.to_vec(), self.onset_epoch));
         self.speech_frames += 1;
         self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
         if self.quiet_frames >= END_FRAMES {
@@ -368,6 +390,7 @@ impl Helper {
 
 struct Waiting {
     id: u32,
+    epoch: u64,
     /// When the speech ended.
     ended: Instant,
     /// When the helper was asked for the text.
@@ -382,7 +405,7 @@ struct LocalSpeech {
     segmenter: Segmenter,
     id: u32,
     /// The newest speech that started, and when.
-    started: Option<(u32, Instant)>,
+    started: Option<(u32, Instant, u64)>,
     /// Finished speech still waiting for text, oldest first.
     waiting: VecDeque<Waiting>,
     restart_at: Option<Instant>,
@@ -450,7 +473,7 @@ impl LocalSpeech {
         }
     }
 
-    async fn audio(&mut self, samples: &[i16], queued: Instant) {
+    async fn audio(&mut self, samples: &[i16], queued: Instant, epoch: u64) {
         if queued.saturating_duration_since(self.last_audio) >= AUDIO_GAP {
             if self.segmenter.speaking {
                 self.end_speech().await;
@@ -477,11 +500,11 @@ impl LocalSpeech {
             self.ignore(samples);
             return;
         }
-        for segment in self.segmenter.push(samples) {
+        for segment in self.segmenter.push_for_epoch(samples, epoch) {
             match segment {
-                Segment::Audio(samples) => {
-                    if self.started.map(|(id, _)| id) != Some(self.id) {
-                        self.speech_started();
+                Segment::Audio(samples, onset) => {
+                    if self.started.map(|(id, ..)| id) != Some(self.id) {
+                        self.speech_started(onset);
                     }
                     self.send(b'a', &samples).await;
                 }
@@ -498,8 +521,8 @@ impl LocalSpeech {
         }
     }
 
-    fn speech_started(&mut self) {
-        self.started = Some((self.id, self.last_audio));
+    fn speech_started(&mut self, epoch: u64) {
+        self.started = Some((self.id, self.last_audio, epoch));
         info!(
             stage = "local_speech_started",
             unix_ms = unix_now_ms(),
@@ -511,16 +534,20 @@ impl LocalSpeech {
 
     async fn end_speech(&mut self) {
         self.segmenter.reset();
+        let Some((_, at, epoch)) = self.started.take() else {
+            return;
+        };
         info!(
             stage = "local_speech_ended",
             unix_ms = unix_now_ms(),
             session_id = %self.session_id,
             utterance = self.id,
-            speech_ms = self.started.map(|(_, at)| (self.last_audio - at).as_millis() as u64),
+            speech_ms = (self.last_audio - at).as_millis() as u64,
             "speech ended"
         );
         self.waiting.push_back(Waiting {
             id: self.id,
+            epoch,
             ended: self.last_audio,
             asked: Instant::now(),
         });
@@ -548,7 +575,7 @@ impl LocalSpeech {
     }
 
     /// Returns the text when it is still wanted and recent enough to act on.
-    fn accept(&mut self, reply: HelperReply) -> Option<(u32, String)> {
+    fn accept(&mut self, reply: HelperReply) -> Option<(u32, u64, String)> {
         let (id, text) = match reply {
             HelperReply::Error { error } => {
                 warn!(
@@ -570,7 +597,7 @@ impl LocalSpeech {
             HelperReply::Final { id, text } => (id, text),
         };
         let index = self.waiting.iter().position(|waiting| waiting.id == id)?;
-        let ended = self.waiting.remove(index)?.ended;
+        let Waiting { ended, epoch, .. } = self.waiting.remove(index)?;
         let text = text.trim().to_owned();
         self.failures = 0;
         let elapsed = ended.elapsed();
@@ -593,7 +620,7 @@ impl LocalSpeech {
             elapsed_ms = elapsed.as_millis() as u64,
             "speech recognized"
         );
-        Some((id, text))
+        Some((id, epoch, text))
     }
 }
 
@@ -614,15 +641,15 @@ async fn run_local_speech(
             // means the speaker has not gone quiet.
             biased;
             command = commands.recv() => match command {
-                Command::Audio(samples, queued) => speech.audio(&samples, queued).await,
+                Command::Audio(samples, queued, epoch) => speech.audio(&samples, queued, epoch).await,
                 Command::Discard => speech.discard().await,
                 Command::Gap(at) => speech.gap(at).await,
                 Command::Shutdown => break,
             },
             reply = next_reply(&mut speech.helper) => match reply {
                 Some(reply) => {
-                    if let Some((utterance, text)) = speech.accept(reply) {
-                        handler.on_spoken_instruction(utterance, text).await;
+                    if let Some((utterance, epoch, text)) = speech.accept(reply) {
+                        handler.on_spoken_instruction(utterance, epoch, text).await;
                     }
                 }
                 None => speech.helper_failed("the helper exited"),
@@ -663,6 +690,7 @@ mod tests {
             started: None,
             waiting: VecDeque::from([Waiting {
                 id: 7,
+                epoch: 1,
                 ended: now,
                 asked: now,
             }]),
@@ -674,7 +702,7 @@ mod tests {
             |line: &str| HelperReply::parse(line).and_then(|reply| speech.accept(reply));
         assert_eq!(receive(r#"{"id":7,"text":"send","final":false}"#), None);
         let correction = r#"{"id":7,"text":"send nothing"}"#;
-        assert_eq!(receive(correction), Some((7, "send nothing".into())));
+        assert_eq!(receive(correction), Some((7, 1, "send nothing".into())));
         assert_eq!(receive(correction), None);
     }
 
@@ -685,7 +713,7 @@ mod tests {
             commands: commands.clone(),
         };
         for _ in 0..=MAX_CHUNKS {
-            client.push_audio_pcm16k_mono(vec![900; FRAME]);
+            client.push_audio_pcm16k_mono(vec![900; FRAME], 0);
         }
         let Command::Gap(at) = commands.recv().await else {
             panic!("stale audio survived overflow")
@@ -707,9 +735,9 @@ mod tests {
     #[tokio::test]
     async fn sample_limit_applies_even_with_only_two_chunks() {
         let inbox = SpeechInbox::default();
-        inbox.send(Command::Audio(vec![0; MAX_SAMPLES], Instant::now()));
+        inbox.send(Command::Audio(vec![0; MAX_SAMPLES], Instant::now(), 0));
         assert_eq!(inbox.queue.lock().unwrap().samples, MAX_SAMPLES);
-        inbox.send(Command::Audio(vec![1], Instant::now()));
+        inbox.send(Command::Audio(vec![1], Instant::now(), 0));
         assert!(matches!(inbox.recv().await, Command::Gap(_)));
         assert_eq!(inbox.queue.lock().unwrap().samples, 0);
     }
@@ -720,10 +748,10 @@ mod tests {
         let client = LocalSpeechClient {
             commands: commands.clone(),
         };
-        client.push_audio_pcm16k_mono(vec![900; MAX_SAMPLES]);
+        client.push_audio_pcm16k_mono(vec![900; MAX_SAMPLES], 0);
         client.shutdown();
         client.discard();
-        client.push_audio_pcm16k_mono(vec![900; FRAME]);
+        client.push_audio_pcm16k_mono(vec![900; FRAME], 0);
         assert!(matches!(commands.recv().await, Command::Shutdown));
         assert!(commands.queue.lock().unwrap().audio.is_empty());
     }
@@ -739,7 +767,7 @@ mod tests {
         assert!(segmenter.push(&tone(60.0, 100)).is_empty(), "quiet room");
         // A 60 ms sound is long enough to start; the audio before it is kept.
         let started = segmenter.push(&tone(6_000.0, 30));
-        assert!(matches!(&started[0], Segment::Audio(a) if a.len() == PREROLL_SAMPLES));
+        assert!(matches!(&started[0], Segment::Audio(a, _) if a.len() == PREROLL_SAMPLES));
         let ended = segmenter.push(&tone(60.0, END_FRAMES));
         assert_eq!(ended.last(), Some(&Segment::End));
         assert_eq!(ended.iter().filter(|s| **s == Segment::End).count(), 1);

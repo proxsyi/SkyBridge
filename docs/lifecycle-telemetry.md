@@ -16,6 +16,7 @@ The agent server logs one event for each step of an instruction, from arrival to
 | Audio | `microphone_started` | First audio packet, which can be silence. |
 | Transcription | `local_speech_started`, `local_speech_ended`, `local_speech_final` | On-device speech only. `utterance` numbers each piece of speech. |
 | Instruction delivery | `instruction_received`, `cua_task_started` | `source` is `typed`, `spoken` or `initial` (sent with the connection). Spoken instructions keep their `utterance`. |
+| Method correction | `cua_task_steered` | Same `task_id`, new `utterance` and post-stop screen freshness threshold (`fence_ntp`). No new task starts. |
 | Visual context | `first_screen_frame`, `cua_turn_start` | A turn starts its model request once it has a screen frame. |
 | Model request | `cua_turn_start` | |
 | First response | `model_first_response` | First text from the model. |
