@@ -118,6 +118,10 @@ pub(crate) struct Profile<'a> {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "activation.rs"]
+mod activation;
+
+#[cfg(target_os = "macos")]
 fn frontmost() -> Option<(String, String)> {
     unsafe extern "C" {
         fn sky_frontmost(name: *mut u8, bundle: *mut u8, capacity: usize) -> bool;
@@ -239,7 +243,11 @@ impl<'a> Profile<'a> {
         Ok(config)
     }
 
-    pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
+    pub(crate) async fn router(
+        &self,
+        generation: Arc<Generation>,
+        _peer: Option<sky_bridge_protocol::proxy::SplitPeer>,
+    ) -> anyhow::Result<axum::Router> {
         let setting = std::env::var_os("SKY_BRIDGE_SPEECH_PROFILE_URL");
         let bundled = std::env::var_os("SKY_BRIDGE_BUNDLED_SPEECH").as_deref()
             == Some(std::ffi::OsStr::new("1"));
@@ -260,7 +268,16 @@ impl<'a> Profile<'a> {
         // boundary is independent of voice availability and Guardian opt-in.
         #[cfg(target_os = "macos")]
         let agent = if std::env::current_exe()?.ends_with("Contents/Helpers/sky-bridge") {
-            agent.with_frontmost(frontmost)
+            let agent = agent.with_frontmost(frontmost);
+            if let Some(peer) = _peer {
+                if activation::authorized(peer).await {
+                    agent.with_app_activation(Arc::new(activation::Desktop(generation.clone())))
+                } else {
+                    agent
+                }
+            } else {
+                agent
+            }
         } else {
             agent
         };
@@ -268,6 +285,9 @@ impl<'a> Profile<'a> {
         Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
     }
 }
+
+#[cfg(test)]
+mod activation_tests;
 
 #[cfg(test)]
 mod speech_tests {

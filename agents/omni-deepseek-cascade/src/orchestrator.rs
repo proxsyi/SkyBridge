@@ -27,12 +27,17 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
+#[path = "activation.rs"]
+mod activation;
+pub use activation::{AppActivation, AppTarget};
+
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
 
 #[derive(Clone)]
 struct LocalChecks {
     frontmost: Frontmost,
     classifier: Arc<dyn DraftClassifier>,
+    activation: Option<Arc<dyn AppActivation>>,
 }
 
 /// `SkyBridgeAgentBackend` with one main vision model, built on `sky-bridge-server-kit`
@@ -79,7 +84,17 @@ impl CascadeOrchestratorBackend {
         self.local_checks = Some(LocalChecks {
             frontmost,
             classifier,
+            activation: None,
         });
+        self
+    }
+
+    /// Attach only to a local profile whose signaling peer was authenticated.
+    #[must_use]
+    pub fn with_app_activation(mut self, desktop: Arc<dyn AppActivation>) -> Self {
+        if let Some(checks) = self.local_checks.as_mut() {
+            checks.activation = Some(desktop);
+        }
         self
     }
 
@@ -196,6 +211,7 @@ struct TrackedTask {
     method: Option<String>,
     input_policy: sky_bridge_protocol::guardian::TaskInputPolicy,
     local_task: Option<LocalTask>,
+    focus: Option<AppTarget>,
     turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
@@ -625,6 +641,7 @@ impl SessionOrchestrator {
                 input_policy: sky_bridge_protocol::guardian::TaskInputPolicy::for_goal(
                     &trimmed_goal,
                 ),
+                focus: self.local_checks.as_ref().and_then(|_| AppTarget::parse(&trimmed_goal)),
                 local_task: self.local_checks.as_ref().map(|checks| {
                     classify_task(
                         trimmed_goal.clone(),
@@ -655,7 +672,7 @@ impl SessionOrchestrator {
             session_id = %self.session_id,
             task_id,
             start_ms = round2(ms(arrived.elapsed())),
-            "instruction handed to the model loop"
+            "instruction handed to the task runner"
         );
 
         self.spawn_run(epoch, cancel);
@@ -670,6 +687,8 @@ impl SessionOrchestrator {
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
                     "no_screen_frame" => "Screen frame unavailable.",
+                    "focus_guardian" => "Guardian cannot authorize app activation.",
+                    "focus_failed" => "Could not verify app focus.",
                     "draft_intent_failed" => "Could not verify draft intent.",
                     "model_turn_failed" => "Model request failed.",
                     "command_send_failed" => "Command delivery failed.",
@@ -689,7 +708,7 @@ impl SessionOrchestrator {
     ) -> std::result::Result<(), RunFailure> {
         // Resolve before sampling, outside both the state lock and the retry loop.
         // A replacement run has its own epoch; steering shares the original future.
-        let local_task = {
+        let (local_task, focus, steered) = {
             let st = self.state.lock().await;
             if st.generation_epoch != epoch {
                 return Ok(());
@@ -697,8 +716,27 @@ impl SessionOrchestrator {
             let Some(task) = st.current_task.as_ref() else {
                 return Ok(());
             };
-            task.local_task.clone()
+            (task.local_task.clone(), task.focus, task.method.is_some())
         };
+        if let Some(target) = focus {
+            if self.config.guardian.is_some() {
+                return Err(("focus_guardian", anyhow::anyhow!("unsupported local review")));
+            }
+            // A method correction starts a new run, not a new authorization.
+            let desktop = self.local_checks.as_ref()
+                .and_then(|checks| checks.activation.as_deref())
+                .filter(|_| !steered)
+                .ok_or_else(|| ("focus_failed", anyhow::anyhow!("activation unavailable")))?;
+            let verified = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                verified = activation::verify(desktop, target, &self.handle, &cancel) => verified,
+            };
+            if !verified {
+                return Err(("focus_failed", anyhow::anyhow!("unverified application")));
+            }
+            return self.complete_task_if_current(epoch, "app_frontmost").await;
+        }
         let local = match local_task {
             Some(task) => tokio::select! {
                 biased;
@@ -1506,33 +1544,37 @@ impl SessionOrchestrator {
                 task.goal.clone(),
                 task.origin_event_id.clone(),
                 task.extracted_note_lines.clone(),
+                task.focus.is_none(),
             ))
         };
 
-        if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes)) =
+        if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes, save_note)) =
             completed_info
         {
-            // Saved before the app hears the task is done, so the note is complete by then.
-            let note_body = if !extracted_notes.is_empty() {
-                format!(
-                    "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
-                    extracted_notes
-                        .iter()
-                        .map(|l| format!("- {l}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
+            // Local navigation grants no authority to write a note to an offer-supplied path.
+            if save_note {
+                // Saved before the app hears the task is done, so the note is complete by then.
+                let note_body = if !extracted_notes.is_empty() {
+                    format!(
+                        "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
+                        extracted_notes
+                            .iter()
+                            .map(|l| format!("- {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                } else {
+                    format!("- **Task**: {goal}\n- **Status**: Completed")
+                };
+                self.persist_markdown_note(
+                    &format!("note-task-{task_id}"),
+                    Some(task_id),
+                    &task_title,
+                    &note_body,
+                    origin_event_id.clone(),
                 )
-            } else {
-                format!("- **Task**: {goal}\n- **Status**: Completed")
-            };
-            self.persist_markdown_note(
-                &format!("note-task-{task_id}"),
-                Some(task_id),
-                &task_title,
-                &note_body,
-                origin_event_id.clone(),
-            )
-            .await;
+                .await;
+            }
 
             if let Err(err) = self
                 .handle
