@@ -1937,6 +1937,66 @@ mod session_end_tests {
         inner
     }
 
+    #[tokio::test]
+    async fn single_tab_close_cannot_repeat_across_streams() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy =
+            crate::guardian::TaskInputPolicy::for_goal("Could you please close just one tab?");
+        let mut first = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None);
+        assert_eq!(first.push_delta("press cmd+w\n").await.unwrap(), 3);
+        let mut next = crate::OgTurnStreamer::for_task(handle, 20, policy, None);
+        let repeat = next.push_delta("press cmd+w\n").await;
+        let batches: Vec<_> = std::iter::from_fn(|| writes.try_recv().ok())
+            .map(|wire| serde_json::from_str::<serde_json::Value>(&wire).unwrap())
+            .filter(|event| event["type"] == "computer.commands")
+            .collect();
+        assert_eq!(batches.len(), 1);
+        let updates = batches[0]["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0]["command"]["key"], "command");
+        assert_eq!(updates[1]["command"]["character"], "w");
+        assert_eq!(updates[2]["command"]["type"], "computer.release");
+        assert!(repeat.is_err());
+        first.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn single_tab_close_rejects_normalized_key_alias() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal("close this tab");
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, policy, None);
+        assert!(turn.push_delta("key cmd+w\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn single_tab_close_never_streams_typing() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let policy = crate::guardian::TaskInputPolicy::for_goal("close the current tab");
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, policy, None);
+        assert_eq!(turn.push_delta("text ab").await.unwrap(), 0);
+        assert!(turn.push_delta("c\n").await.is_err());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
     struct TestGuardian(crate::guardian::Decision);
 
     #[async_trait::async_trait]

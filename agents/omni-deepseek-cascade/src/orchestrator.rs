@@ -164,6 +164,7 @@ struct TrackedTask {
     title: String,
     goal: String,
     method: Option<String>,
+    input_policy: sky_bridge_protocol::guardian::TaskInputPolicy,
     turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
@@ -583,6 +584,9 @@ impl SessionOrchestrator {
             st.current_task = Some(TrackedTask {
                 task_id,
                 title,
+                input_policy: sky_bridge_protocol::guardian::TaskInputPolicy::for_goal(
+                    &trimmed_goal,
+                ),
                 goal: trimmed_goal,
                 method: None,
                 turns_started: 0,
@@ -732,7 +736,7 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, policy) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -743,6 +747,7 @@ impl SessionOrchestrator {
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
+                let policy = task.input_policy.clone();
                 let subgoal = match &task.method {
                     Some(method) => format!(
                         "{}\nMethod only (keep all constraints): {method}",
@@ -766,7 +771,7 @@ impl SessionOrchestrator {
                     st.turn_peer_errors.clear();
                 }
 
-                (subgoal, enable_thinking, p, u, m)
+                (subgoal, enable_thinking, p, u, m, policy)
             };
 
             let turn_started_unix_ms = unix_now_ms();
@@ -799,14 +804,12 @@ impl SessionOrchestrator {
             // frame under analysis the moment this turn starts waiting on the
             // model, so a slow response reads as "working" rather than stalled.
             let _ = self.handle.send_inspect_started(capture).await;
-            let mut streamer = match &self.guardian {
-                Some(reviewer) => OgTurnStreamer::guarded(
-                    self.handle.clone(),
-                    capture,
-                    reviewer.bind(&current_subgoal, cancel.clone()),
-                ),
-                None => self.handle.new_og_turn_streamer(capture),
-            };
+            let reviewer = self
+                .guardian
+                .as_ref()
+                .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
+            let mut streamer =
+                OgTurnStreamer::for_task(self.handle.clone(), capture, policy, reviewer);
             if cancel.is_cancelled() {
                 return Ok(());
             }

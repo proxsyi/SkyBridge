@@ -1,6 +1,8 @@
 //! Optional pre-dispatch review of compiled actions. No model is selected here.
 use crate::{CommandPayload, SessionHandle};
 use anyhow::{ensure, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -10,6 +12,87 @@ pub enum Decision {
     Block,
     /// Not authorization. The caller must obtain consent before a fresh proposal.
     Confirm,
+}
+
+/// A local constraint on model input, independent of optional model review.
+/// Construct once from the original instruction; clones share the same attempt.
+#[derive(Clone, Default)]
+pub struct TaskInputPolicy {
+    close_attempted: Option<Arc<AtomicBool>>,
+}
+
+impl TaskInputPolicy {
+    pub fn for_goal(goal: &str) -> Self {
+        // Match the whole request, never a substring of a negation or a larger task.
+        let normalized = goal.to_ascii_lowercase();
+        let words = normalized
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?'))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        let mut request = words.as_slice();
+        if let ["please", rest @ ..] = request {
+            request = rest;
+        }
+        if let ["can" | "could" | "would" | "will", "you", rest @ ..] = request {
+            request = rest;
+        }
+        if let ["please" | "kindly", rest @ ..] = request {
+            request = rest;
+        }
+        if let [rest @ .., "please" | "thanks"] | [rest @ .., "thank", "you"] = request {
+            request = rest;
+        }
+        if let [rest @ .., "for", "me"] = request {
+            request = rest;
+        }
+        let single = matches!(
+            request,
+            [
+                "close",
+                "one" | "this" | "current" | "the" | "a" | "1",
+                "tab"
+            ] | ["close", "the", "current" | "active", "tab"]
+                | ["close", "a", "single", "tab"]
+                | [
+                    "close",
+                    "just" | "only" | "exactly",
+                    "one" | "this" | "1",
+                    "tab"
+                ]
+        );
+        Self {
+            close_attempted: single.then(|| Arc::new(AtomicBool::new(false))),
+        }
+    }
+
+    pub(crate) fn restricted(&self) -> bool {
+        self.close_attempted.is_some()
+    }
+
+    pub(crate) fn check_line(&self, line: &str, commands: &[CommandPayload]) -> Result<()> {
+        let Some(attempted) = &self.close_attempted else {
+            return Ok(());
+        };
+        // The compiler normalizes aliases and empty '+' segments. Require both
+        // canonical source and one self-contained chord, never a held prefix.
+        use CommandPayload::{Hold, Press, Release};
+        let chord = matches!(commands, [
+            Hold { key: Some(key), character: None },
+            Press { key: None, character: Some(ch) },
+            Release {},
+        ] if key == "command" && ch == "w");
+        ensure!(
+            line.trim() == "press cmd+w" && chord,
+            "single-tab input blocked"
+        );
+        // Reserve before any await. Never refund an uncertain dispatch or a
+        // cancelled review; a later turn cannot know what reached the client.
+        ensure!(
+            !attempted.swap(true, Ordering::Relaxed),
+            "single-tab attempt already used"
+        );
+        Ok(())
+    }
 }
 
 /// Bind the authorized request and relevant evidence when creating a reviewer.

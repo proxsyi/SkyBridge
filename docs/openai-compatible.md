@@ -32,6 +32,12 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.
 
+## Closing one tab
+
+For standalone English requests such as “close this tab”, “close the current tab” or “please close just one tab”, the agent permits only one `press cmd+w` attempt. The limit follows the original task through retries, new turns and method corrections. Other input, including clicks, partial typing and shortcut aliases, is blocked. This local limit applies even with Guardian off; when enabled, Guardian must still approve the chord. A blocked or interrupted attempt is not retried.
+
+The model must check focus and visible tabs first. The bridge limits input, not application behavior: it cannot verify focus, count tabs or guarantee what Command-W will close. Compound tasks, named targets and other phrasings may fall outside this narrow rule.
+
 ## Optional Guardian
 
 Guardian is **off by default**. To enable it for every session of the standalone `openai-compatible` agent, add both CLI flags to the example above:
@@ -47,7 +53,7 @@ For a saved single-model profile, set `SKY_BRIDGE_GUARDIAN_PROFILE_URL` to the e
 
 Only an **unset** variable leaves Guardian off. An empty, non-UTF-8, malformed or byte-for-byte different value (including a Unicode look-alike or another profile's URL) blocks session startup with HTTP 503. SkyBridge does not retry without review or forward the offer to a native server. When switching profiles, update the variable and relaunch, or unset it and relaunch to disable review. [Local speech](local-speech.md#saved-loopback-profiles), standalone agent flags and native passthrough are independent.
 
-Each compiled command line adds a separate, potentially billable request using the same API key. It contains the current task request and the exact compiled actions, including literal text, which may be sensitive. Accepted typed or spoken replacements start a fresh task; there is no separate steering stream. No screenshots, conversation history, retry feedback, previous actions or tools are supplied. Use a trusted, tool-free inference service: the bridge cannot verify its internal routing or prevent server-side behavior. Review requests do not follow redirects or use a proxy.
+Each locally permitted command line adds a separate, potentially billable request using the same API key. It contains the current task request and the exact compiled actions, including literal text, which may be sensitive. Accepted typed or spoken replacements start a fresh task; method corrections retain the original goal and its limits. No screenshots, conversation history, retry feedback, previous actions or tools are supplied. Use a trusted, tool-free inference service: the bridge cannot verify its internal routing or prevent server-side behavior. Review requests do not follow redirects or use a proxy.
 
 The service must support nonstreaming strict JSON schema output and return the exact requested model ID, a single stopped assistant choice at index zero and only a decision object in its content. The review has a 10-second deadline and a 16 KiB reply limit. Only `{"decision":"allow"}` permits that line. `block`, `confirm`, invalid or unsupported replies, errors and timeouts stop the task without retry or an interactive consent prompt. Cancellation still interrupts review. Partial typing waits for approval. Earlier actions are not undone; safety cleanup can still release held input.
 
