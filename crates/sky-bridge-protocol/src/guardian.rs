@@ -1,7 +1,7 @@
 //! Optional pre-dispatch review of compiled actions. No model is selected here.
 use crate::{CommandPayload, SessionHandle};
 use anyhow::{ensure, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -14,16 +14,53 @@ pub enum Decision {
     Confirm,
 }
 
-/// A local constraint on model input, independent of optional model review.
-/// Construct once from the original instruction; clones share the same attempt.
-#[derive(Clone, Default)]
-pub struct TaskInputPolicy {
-    close_attempted: Option<Arc<AtomicBool>>,
-    pub(crate) local_input: Arc<crate::named_app::LocalInput>,
+/// Interpretation is limited to whole, standalone requests. It cannot grant
+/// permission to submit, bypass review or establish an execution result.
+#[derive(Clone, Copy)]
+enum Action {
+    CloseTab,
+    Arrow(&'static str),
+    LeftClick,
 }
 
-impl TaskInputPolicy {
-    pub fn for_goal(goal: &str) -> Self {
+struct RequestedActions {
+    action: Action,
+    count: usize,
+}
+
+fn number(word: &str) -> Option<usize> {
+    Some(match word {
+        "zero" => 0,
+        "one" => 1,
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        // Overflow must not turn an explicit count into unlimited input.
+        digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            digits.parse().unwrap_or(0)
+        }
+        _ => return None,
+    })
+}
+
+fn repetitions(words: &[&str]) -> Option<usize> {
+    match words {
+        ["once"] => Some(1),
+        ["twice"] => Some(2),
+        ["thrice"] => Some(3),
+        [count, "time" | "times"] => number(count),
+        _ => None,
+    }
+}
+
+impl RequestedActions {
+    fn interpret(goal: &str) -> Option<Self> {
         // Match the whole request, never a substring of a negation or a larger task.
         let normalized = goal.to_ascii_lowercase();
         let words = normalized
@@ -61,8 +98,124 @@ impl TaskInputPolicy {
                     "tab"
                 ]
         );
+        if single {
+            return Some(Self {
+                action: Action::CloseTab,
+                count: 1,
+            });
+        }
+        // Do not turn fractional quantities into whole counts by splitting punctuation.
+        if normalized
+            .as_bytes()
+            .windows(2)
+            .any(|pair| matches!(pair[0], b'.' | b',') && pair[1].is_ascii_digit())
+        {
+            return None;
+        }
+        let (action, count) = match request {
+            ["close", count, "tab" | "tabs"]
+            | ["close", "just" | "only" | "exactly", count, "tab" | "tabs"] => {
+                (Action::CloseTab, number(count)?)
+            }
+            ["move", "down", count, "line" | "lines"] => (Action::Arrow("down"), number(count)?),
+            ["move", "up", count, "line" | "lines"] => (Action::Arrow("up"), number(count)?),
+            ["press", tail @ ..] => {
+                let tail = tail.strip_prefix(&["the"]).unwrap_or(tail);
+                let [direction, rest @ ..] = tail else {
+                    return None;
+                };
+                let key = match *direction {
+                    "up" => "up",
+                    "down" => "down",
+                    "left" => "left",
+                    "right" => "right",
+                    _ => return None,
+                };
+                let rest = rest.strip_prefix(&["arrow"]).unwrap_or(rest);
+                let rest = rest.strip_prefix(&["key"]).unwrap_or(rest);
+                (Action::Arrow(key), repetitions(rest)?)
+            }
+            ["click", rest @ ..] | ["left", "click", rest @ ..] => {
+                let rest = rest.strip_prefix(&["here"]).unwrap_or(rest);
+                (Action::LeftClick, repetitions(rest)?)
+            }
+            ["double", "click"] => (Action::LeftClick, 2),
+            _ => return None,
+        };
+        Some(Self { action, count })
+    }
+}
+
+struct AttemptBudget {
+    action: Action,
+    remaining: AtomicUsize,
+}
+
+impl AttemptBudget {
+    fn reserve(&self, line: &str, commands: &[CommandPayload]) -> Result<()> {
+        use CommandPayload::{Click, Hold, Press, Release};
+        // Verify both source and expansion. In particular, never trust the
+        // compiler's default button for an unrecognized click argument.
+        let cost = match (self.action, line.trim(), commands) {
+            (
+                Action::CloseTab,
+                "press cmd+w",
+                [Hold {
+                    key: Some(key),
+                    character: None,
+                }, Press {
+                    key: None,
+                    character: Some(ch),
+                }, Release {}],
+            ) if key == "command" && ch == "w" => 1,
+            (
+                Action::Arrow(expected),
+                source,
+                [Press {
+                    key: Some(key),
+                    character: None,
+                }],
+            ) if source.strip_prefix("press ") == Some(expected) && key == expected => 1,
+            (Action::LeftClick, "click" | "click left", [Click { button }]) if button == "left" => {
+                1
+            }
+            (
+                Action::LeftClick,
+                "double_click" | "double_click left",
+                [Click { button: a }, Click { button: b }],
+            ) if a == "left" && b == "left" => 2,
+            _ => anyhow::bail!("input outside requested action"),
+        };
+        // Reserve the entire line before any await. Never refund a cancelled
+        // review or uncertain write, even if another stream has already begun.
+        ensure!(
+            self.remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(cost)
+                })
+                .is_ok(),
+            "requested action count exceeded"
+        );
+        Ok(())
+    }
+}
+
+/// Construct once from the original instruction; all turns share the budget.
+#[derive(Clone, Default)]
+pub struct TaskInputPolicy {
+    budget: Option<Arc<AttemptBudget>>,
+    pub(crate) local_input: Arc<crate::named_app::LocalInput>,
+}
+
+impl TaskInputPolicy {
+    pub fn for_goal(goal: &str) -> Self {
         Self {
-            close_attempted: single.then(|| Arc::new(AtomicBool::new(false))),
+            budget: RequestedActions::interpret(goal).map(|request| {
+                Arc::new(AttemptBudget {
+                    action: request.action,
+                    remaining: AtomicUsize::new(request.count),
+                })
+            }),
             ..Self::default()
         }
     }
@@ -83,31 +236,13 @@ impl TaskInputPolicy {
     }
 
     pub(crate) fn restricted(&self) -> bool {
-        self.close_attempted.is_some()
+        self.budget.is_some()
     }
 
     pub(crate) fn check_line(&self, line: &str, commands: &[CommandPayload]) -> Result<()> {
-        let Some(attempted) = &self.close_attempted else {
-            return Ok(());
-        };
-        // The compiler normalizes aliases and empty '+' segments. Require both
-        // canonical source and one self-contained chord, never a held prefix.
-        use CommandPayload::{Hold, Press, Release};
-        let chord = matches!(commands, [
-            Hold { key: Some(key), character: None },
-            Press { key: None, character: Some(ch) },
-            Release {},
-        ] if key == "command" && ch == "w");
-        ensure!(
-            line.trim() == "press cmd+w" && chord,
-            "single-tab input blocked"
-        );
-        // Reserve before any await. Never refund an uncertain dispatch or a
-        // cancelled review; a later turn cannot know what reached the client.
-        ensure!(
-            !attempted.swap(true, Ordering::Relaxed),
-            "single-tab attempt already used"
-        );
+        if let Some(budget) = &self.budget {
+            budget.reserve(line, commands)?;
+        }
         Ok(())
     }
 }

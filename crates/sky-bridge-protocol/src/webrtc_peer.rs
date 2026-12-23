@@ -1963,6 +1963,77 @@ mod session_end_tests {
         inner
     }
 
+    async fn counted_turns(goal: &str, first: &str, retry: &str, excess: &str, expected: &[usize]) {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
+        let turn = |capture| {
+            crate::OgTurnStreamer::for_task(
+                SessionHandle {
+                    inner: inner.clone(),
+                },
+                capture,
+                policy.clone(),
+                None,
+            )
+            .with_local_target(goal, || None)
+        };
+        let mut initial = turn(10);
+        initial.push_delta(first).await.unwrap();
+        // No receipt. A method correction revokes submission but keeps the task.
+        policy.revoke_submission();
+        let mut next = turn(20);
+        next.push_delta(retry).await.unwrap();
+        let result = next.push_delta(excess).await;
+        let sizes: Vec<_> = std::iter::from_fn(|| writes.try_recv().ok())
+            .map(|wire| serde_json::from_str::<serde_json::Value>(&wire).unwrap())
+            .filter(|event| event["type"] == "computer.commands")
+            .map(|event| event["updates"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(sizes, expected);
+        assert!(result.is_err());
+        initial.abort().await.unwrap();
+        next.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn counted_tab_chords_share_attempts() {
+        counted_turns(
+            "Close two tabs",
+            "press cmd+w\n",
+            "press cmd+w\n",
+            "press cmd+w\n",
+            &[3, 3],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn counted_line_movement_stops_after_two_arrows() {
+        counted_turns(
+            "Move down two lines",
+            "press down\n",
+            "press down\n",
+            "press down\npress return\n",
+            &[1, 1],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn counted_clicks_charge_both_halves_of_double_click() {
+        counted_turns(
+            "Click three times",
+            "double_click left\n",
+            "click left\n",
+            "click left\n",
+            &[2, 1],
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn single_tab_close_cannot_repeat_across_streams() {
         let mut inner = open_test_session().await;

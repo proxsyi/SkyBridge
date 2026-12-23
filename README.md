@@ -76,6 +76,14 @@ For recognized English drafting requests, quoted or negated submit keys, and aft
 
 The bundled backend uses local `DraftRules` once per original task. Rust integrations can replace those rules with `CascadeOrchestratorBackend::with_local_classifier(observer, classifier)` to interpret ambiguous wording such as “Chat” as navigation. The classifier receives only the goal and its local safety flags. Uncertainty must return an error; errors, a two-second timeout or disagreement with explicit submission authority stop the task. Retries and method changes reuse the result. The classifier cannot remove explicit draft or no-send guards, supply a message body, approve Guardian checks or replace execution evidence. This is a Rust interface, not a Settings switch or an additional model call.
 
+The custom agent limits attempts for these standalone English requests, even with Guardian off:
+
+- “Close this tab” and other recognized single-tab requests still allow only one `press cmd+w`. “Close N tabs” (optionally “just”, “only” or “exactly” before N) allows at most N such chords, not N wire updates. The bridge cannot verify the tab count or prevent a last-tab close from closing a window.
+- “Press the down arrow key twice” allows only `press down`. Use up, down, left or right; “the”, “arrow” and “key” are optional. “Move down N lines” and “move up N lines” allow only the corresponding arrow, never Return, typing or clicks.
+- “Click three times”, “left click here twice” and “double click” allow only `click` or `double_click` at the current pointer, optionally with `left`. A double costs two and is rejected in full if only one remains. The bridge cannot tell what is under the pointer or whether it changes.
+
+Use whole decimal digits or zero through ten in words for N; repetitions take “N times”, “once”, “twice” or “thrice”. Common courtesy words are accepted. Named click targets, compound tasks and unfamiliar phrasing have no count guarantee. For recognized requests other input forms are blocked. Retries, new turns and method corrections share the original allowance. A matching attempt counts before review and dispatch, even on refusal, cancellation or missing results. Existing focus, draft and review checks still apply. The cap neither requests extra actions nor proves completion. It does not cover native passthrough.
+
 ### Recording and diagnostics
 
 The standalone agent records only when configured with `--trace-dir` or `SKY_BRIDGE_TRACE_DIR`. `--no-model-trace` overrides both. Saved traces may include unredacted screens and model traffic. New recordings exclude audio; older traces may contain microphone audio or spoken replies. Review files before sharing them.
