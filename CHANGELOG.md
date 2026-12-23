@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rust callers can replace the spoken intent classifier per backend. The default still recognizes the same stop phrases and routes other final transcripts as instructions.
+
 - Saved loopback profiles now refuse to start if `SKY_BRIDGE_GUARDIAN_PROFILE_URL` is set but does not exactly match the saved base URL, including empty or invalid values. An exact match enables Guardian with the profile's verified primary endpoint and model. Unset the variable to run without review. Speech, standalone agent settings and native passthrough are unchanged.
 
 - The standalone `openai-compatible` agent can now ask an explicitly selected model on the same endpoint to review each compiled command line. Guardian is off by default. Only `allow` permits dispatch; confirmation stops the task without a consent prompt. Rust callers constructing `AgentServerConfig` or `CliArgs` literals must supply the new optional Guardian fields.

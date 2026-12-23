@@ -641,29 +641,6 @@ async fn next_reply(helper: &mut Option<Helper>) -> Option<HelperReply> {
     }
 }
 
-/// True when the whole instruction only asks to stop.
-pub(crate) fn is_stop_instruction(text: &str) -> bool {
-    let words: String = text
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
-    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    matches!(
-        words.as_str(),
-        "stop"
-            | "stop it"
-            | "stop that"
-            | "please stop"
-            | "stop please"
-            | "cancel"
-            | "cancel it"
-            | "cancel that"
-            | "never mind"
-            | "nevermind"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

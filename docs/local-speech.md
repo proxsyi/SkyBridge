@@ -23,6 +23,8 @@ Set the language as an environment variable; it is not read from a `.env` file. 
 
 Each stdout line must contain one JSON object: `{"ready":true}`, `{"error":"message"}`, or `{"id":7,"text":"final transcript"}`. Only the last form can trigger a command, once, for a recent pending utterance. Custom helpers must reserve this exact shape for final text. Extra fields are rejected, even `"final":true`. Preview output is not supported yet.
 
+Rust callers can use `CascadeOrchestratorBackend::with_spoken_intent_classifier` to supply an `Arc<dyn SpokenIntentClassifier>` for that backend's sessions. Only accepted final transcripts reach the classifier. The default `StopPhraseClassifier` recognizes whole stop requests such as “please stop” locally. `SpokenIntent::Stop` cancels the current task without sending the phrase to the model. `SpokenIntent::Instruction` starts or replaces a task with the original text. Typed input bypasses classification.
+
 ## Saved loopback profiles
 
 Speech is off by default. To opt in for one saved profile, quit the menu app and its bridge, then launch the menu executable with the exact saved base URL (no trailing slash):
