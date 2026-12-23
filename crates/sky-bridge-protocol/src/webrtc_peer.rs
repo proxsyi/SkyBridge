@@ -2736,6 +2736,69 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn action_sequence_stops_at_preempted_write() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        // A parse error at the end makes traversing the stale suffix observable.
+        let chunk = "move 1,2\n".repeat(1024) + "{invalid}\n";
+        let mut samples = Vec::new();
+        let mut outcomes = Vec::new();
+        for _ in 0..6 {
+            let mut turn = handle.new_og_turn_streamer(10);
+            let guard = inner.dc_send_lock.lock().await;
+            let mut send = Box::pin(turn.push_delta(&chunk));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            handle.abort_in_flight().await.unwrap();
+            let start = Instant::now();
+            drop(guard);
+            outcomes.push(send.await);
+            samples.push(start.elapsed());
+            assert!(writes.try_recv().is_err());
+            let summary = turn.finish_with_timeout(Duration::ZERO).await.unwrap();
+            assert!(summary.was_interrupted);
+            assert_eq!(summary.emitted_commands, 0);
+        }
+        inner.close_connection().await;
+        eprintln!("preempted write to return: {samples:?}");
+        for result in outcomes {
+            assert_eq!(result.unwrap(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn action_sequence_keeps_each_batch_in_order() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let chunk = "move 1,2\r\n".repeat(1024);
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            let mut turn = handle.new_og_turn_streamer(10);
+            let first = inner.next_batch_seq.load(Ordering::SeqCst);
+            let start = Instant::now();
+            assert_eq!(turn.push_delta(&chunk).await.unwrap(), 1024);
+            samples.push(start.elapsed());
+            for seq in first..first + 1024 {
+                let wire = writes.try_recv().unwrap();
+                let event: serde_json::Value = serde_json::from_str(&wire).unwrap();
+                assert_eq!(event["batch_seq"], seq);
+                assert_eq!(event["updates"].as_array().unwrap().len(), 1);
+            }
+            assert!(writes.try_recv().is_err());
+            turn.abort().await.unwrap();
+        }
+        inner.close_connection().await;
+        eprintln!("1024 moves to capture: {samples:?}");
+    }
+
+    #[tokio::test]
     async fn interrupted_stream_does_not_count_a_rejected_ready() {
         let inner = open_test_session().await;
         let handle = SessionHandle {
