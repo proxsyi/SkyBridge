@@ -7,7 +7,7 @@
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
     CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    RetryableRequestError,
+    InferenceTimeout, InferenceWindow, RetryableRequestError,
 };
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -260,6 +260,7 @@ impl DeepSeekCuaClient {
 
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
         let mut openrouter_reasoning_fallback_used = body["reasoning"]["effort"].is_string();
+        let mut window = InferenceWindow::new();
         let response = loop {
             let send_fut = self
                 .http
@@ -277,9 +278,12 @@ impl DeepSeekCuaClient {
                         telemetry,
                     });
                 }
-                res = send_fut => res,
+                res = window.wait(send_fut) => res?,
             };
 
+            if send_res.as_ref().is_err_and(reqwest::Error::is_timeout) {
+                return Err(InferenceTimeout::First.into());
+            }
             let resp = send_res.map_err(|err| {
                 let scrubbed = self.redact(&err.without_url().to_string());
                 RetryableRequestError(format!(
@@ -296,7 +300,7 @@ impl DeepSeekCuaClient {
             if status.is_success() {
                 break resp;
             }
-            let Some(err_body) = crate::cua_client::read_error_body(resp, &cancel).await else {
+            let Some(err_body) = crate::cua_client::read_error_body(resp, &cancel, &window).await? else {
                 telemetry.total_ms = elapsed_ms(started_at);
                 return Ok(CuaStreamOutcome::Cancelled {
                     partial_content: String::new(),
@@ -352,7 +356,7 @@ impl DeepSeekCuaClient {
                         telemetry,
                     });
                 }
-                item = byte_stream.next() => item,
+                item = window.wait(byte_stream.next()) => item?,
             };
 
             let chunk = next_chunk.transpose().map_err(|err| {
@@ -407,12 +411,14 @@ impl DeepSeekCuaClient {
                         telemetry,
                     });
                 }
+                window.check()?;
                 let data_str = event_data.trim();
                 if data_str == "[DONE]" {
                     saw_done = true;
                     break;
                 }
                 if !data_str.is_empty() {
+                    let before = accumulated.len();
                     saw_finish_reason |= process_sse_json_payload(
                         data_str, started_at, &mut telemetry, &mut accumulated, sink,
                     )
@@ -420,6 +426,7 @@ impl DeepSeekCuaClient {
                     .map_err(|err| {
                         anyhow::anyhow!("CUA SSE stream read error: {}", self.redact(&err.to_string()))
                     })?;
+                    window.delivered(&accumulated[before..]);
                 }
                 event_data.clear();
             }

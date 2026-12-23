@@ -8,7 +8,7 @@
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
     CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    RetryableRequestError,
+    InferenceTimeout, InferenceWindow, RetryableRequestError,
 };
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -157,6 +157,7 @@ impl AnthropicCuaClient {
         }
 
         let body = self.build_request_body(messages);
+        let mut window = InferenceWindow::new();
         let send_fut = self
             .http
             .post(&self.endpoint_url)
@@ -172,8 +173,11 @@ impl AnthropicCuaClient {
                     telemetry,
                 });
             }
-            res = send_fut => res,
+            res = window.wait(send_fut) => res?,
         };
+        if send_res.as_ref().is_err_and(reqwest::Error::is_timeout) {
+            return Err(InferenceTimeout::First.into());
+        }
         let response = send_res.map_err(|err| {
             let scrubbed = self.redact(&err.without_url().to_string());
             RetryableRequestError(format!(
@@ -183,7 +187,7 @@ impl AnthropicCuaClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let Some(err_body) = crate::cua_client::read_error_body(response, &cancel).await else {
+            let Some(err_body) = crate::cua_client::read_error_body(response, &cancel, &window).await? else {
                 telemetry.total_ms = elapsed_ms(started_at);
                 return Ok(CuaStreamOutcome::Cancelled {
                     partial_content: String::new(),
@@ -218,7 +222,7 @@ impl AnthropicCuaClient {
                         telemetry,
                     });
                 }
-                item = byte_stream.next() => item,
+                item = window.wait(byte_stream.next()) => item?,
             };
             let Some(chunk_res) = next_chunk else {
                 break;
@@ -253,6 +257,8 @@ impl AnthropicCuaClient {
                         telemetry,
                     });
                 }
+                window.check()?;
+                let before = accumulated.len();
                 match process_anthropic_sse_payload(
                     data_str,
                     started_at,
@@ -263,7 +269,7 @@ impl AnthropicCuaClient {
                 .await
                 .map_err(|err| self.redact_error(err))?
                 {
-                    SseProgress::Continue => {}
+                    SseProgress::Continue => window.delivered(&accumulated[before..]),
                     SseProgress::StopReason => saw_stop_reason = true,
                     SseProgress::Stopped => {
                         saw_done = true;

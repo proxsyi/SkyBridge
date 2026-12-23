@@ -2058,6 +2058,15 @@ mod tests {
     /// A stream cut mid-turn must not leave a key held or partial text typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_truncated_stream_releases_hold_and_cancels_typing() {
+        check_interrupted_stream(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inference_stall_releases_hold_and_cancels_typing_without_replay() {
+        check_interrupted_stream(true).await;
+    }
+
+    async fn check_interrupted_stream(stall: bool) {
         use sky_bridge_protocol::sim_client::ActionExecutor;
         use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
         /// Reports the hold late, so cleanup starts before the client confirms it.
@@ -2081,14 +2090,22 @@ mod tests {
         }
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mock_addr = mock.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(|_body: axum::body::Bytes| async {
-                let items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"hold command\\ntext unfinished words\"}}]}\n\n")];
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(async_stream_chunks(items)))
-                    .unwrap()
+            post(move |_body: axum::body::Bytes| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let mut items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"hold command\\ntext unfinished words\"}}]}\n\n")];
+                    if stall {
+                        items.extend([(2_000, ": keepalive\n\ndata: {\"choices\":[]}\n\n"); 12]);
+                    }
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
             }),
         );
         tokio::spawn(async move {
@@ -2134,7 +2151,10 @@ mod tests {
         sim.send_text_prompt("Hold then type").await.unwrap();
 
         let (mut held, mut released, mut cancelled) = (false, false, false);
-        for i in 0..80 {
+        let mut errors = Vec::new();
+        let mut done = false;
+        let polls = if stall { 600 } else { 80 };
+        for i in 0..polls {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
             let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
@@ -2146,15 +2166,28 @@ mod tests {
             }
             let mut rx = sim.server_events_rx.lock().await;
             while let Ok(ev) = rx.try_recv() {
-                if let ServerWireEvent::ComputerCommands { updates, .. } = ev {
-                    cancelled |= updates
-                        .iter()
-                        .any(|u| matches!(u, CommandUpdate::Cancelled { .. }));
+                match ev {
+                    ServerWireEvent::Error { error } => errors.push(error.message),
+                    ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                        done |= update.upsert_tasks.iter().any(|t| t.state == TaskState::Done);
+                        if stall && done {
+                            assert_eq!(errors, ["Model output stalled."]);
+                        }
+                    }
+                    ServerWireEvent::ComputerCommands { updates, .. } => {
+                        cancelled |= updates.iter().any(|u| matches!(u, CommandUpdate::Cancelled { .. }));
+                    }
+                    _ => {}
                 }
             }
-            if held && released && cancelled {
+            if held && released && cancelled && (!stall || done) {
                 break;
             }
+        }
+        if stall {
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(errors, ["Model output stalled."]);
+            assert!(done);
         }
         assert_eq!((held, released, cancelled), (true, true, true));
         assert!(executor.typed_text.lock().unwrap().is_empty());
