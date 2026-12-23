@@ -28,6 +28,8 @@ The agent server logs one event for each step of an instruction, from arrival to
 
 The [optional Guardian](openai-compatible.md#optional-guardian) uses `computer.safety.started` and `computer.safety.finished` wire events. There is no separate Guardian latency log; review time can delay command dispatch.
 
+Each `cua_turn_start` also sends a `computer.inspect.started` wire event carrying that turn's `input_video_capture_ntp_ms`, the same value logged in the `capture_ntp_ms` field. This is a liveness signal only: it tells the native app a frame is being analyzed so a slow model response (model latency, not connection loss) does not read as a stalled connection. It carries no new state and does not affect dispatch, retries or `cua_turn_done` outcomes.
+
 ## Durations
 
 All durations are in milliseconds and come from a clock that never jumps. `unix_ms` is only for lining events up with other logs. A duration is left out when its step did not happen. `0.0` means it happened in less than 0.005 ms.
