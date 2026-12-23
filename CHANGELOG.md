@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Extend the single-tab limit to standalone counted tab closes, arrow presses, up/down line movements and left clicks at the current pointer. Command-W counts once and a double click counts twice. Attempts remain spent across retries and steering, even without a result. This does not verify effects or cover compound instructions, named click targets or native passthrough.
+
 - After a direct app switch, the bundled Mac helper checks focus for 1.5 seconds. If it detects a switch away or cannot verify focus, it reports failure without taking focus back. Already-focused apps and Command-Tab requests skip this check.
 
 - On authenticated same-Mac custom sessions, standalone focus requests for Hermes, ChatGPT, Messages/iMessage and TextEdit now use one verified bundle-ID switch instead of cycling apps. Unverified sessions and Guardian-enabled profiles stop rather than falling back to input.
