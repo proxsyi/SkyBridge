@@ -114,7 +114,9 @@ Pointer (move before clicking; release held inputs in the same turn):
 moveX,Y | move +dX,-dY
 click left|right|middle | double_click
 drag left|right|middle | drag X1,Y1 X2,Y2
-scroll dx,dy (negative dy down) | angle degrees
+scroll dx,dy (positive dy down) | angle degrees
+Scale dy magnitude to the user's wording: a small nudge is dy ~120; "a lot"/"way more"/"significantly more" is dy ~1200 or more, repeated if still insufficient.
+Verify scroll direction from the next screenshot before deciding to reverse it: a single scroll step followed by a screenshot showing it was wrong is the only reliable way to confirm which way the view actually moved. Do not flip direction again after only one step; reversing repeatedly without checking the result wastes turns and can undo correct progress.
 Keyboard:
 hold command|shift|option|control | press KEY | release
 text LITERAL (focused app; no wrapping quotes, JSON strings are decoded)

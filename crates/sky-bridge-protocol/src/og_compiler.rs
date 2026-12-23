@@ -1390,9 +1390,17 @@ fn parse_compact_scroll_dy_dx(after: &str) -> Result<(i32, i32)> {
 }
 
 fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
+    // Evidence-backed direction fix (Cash confirmed the real native Skydive
+    // executor): saying "down" previously emitted negative dy, which
+    // revealed content further UP the page -- the opposite of the intended
+    // effect. The down/up keyword-to-sign mapping below is inverted so
+    // "down" now emits the sign that actually reveals content below, and
+    // "up" the sign that reveals content above. The raw numeric and
+    // `dy=`/`dx=` wire forms below are untouched; this does not change
+    // wire-schema meaning, only which sign the "down"/"up" words produce.
     let r = rest.trim();
     if r.is_empty() {
-        return Ok((-300, 0));
+        return Ok((300, 0));
     }
     if r.contains("dy=") || r.contains("dx=") {
         let mut dy = 0i32;
@@ -1414,8 +1422,8 @@ fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
     let parts: Vec<&str> = r.split_whitespace().collect();
     if parts.len() == 2 {
         match parts[0].to_ascii_lowercase().as_str() {
-            "down" => return Ok((-parts[1].parse::<i32>()?.abs(), 0)),
-            "up" => return Ok((parts[1].parse::<i32>()?.abs(), 0)),
+            "down" => return Ok((parts[1].parse::<i32>()?.abs(), 0)),
+            "up" => return Ok((-parts[1].parse::<i32>()?.abs(), 0)),
             "left" => return Ok((0, -parts[1].parse::<i32>()?.abs())),
             "right" => return Ok((0, parts[1].parse::<i32>()?.abs())),
             _ => {
@@ -1426,8 +1434,8 @@ fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
         }
     }
     match r.to_ascii_lowercase().as_str() {
-        "down" => Ok((-360, 0)),
-        "up" => Ok((360, 0)),
+        "down" => Ok((360, 0)),
+        "up" => Ok((-360, 0)),
         "left" => Ok((0, -360)),
         "right" => Ok((0, 360)),
         _ => Ok((r.parse()?, 0)),

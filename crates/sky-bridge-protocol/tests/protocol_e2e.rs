@@ -470,6 +470,25 @@ fn test_all_33_command_kinds_wire_json_and_og_compiler() -> Result<()> {
     Ok(())
 }
 
+// Evidence-backed direction fix: Cash confirmed saying "scroll down" revealed
+// content further UP the page on the real native executor. The compact
+// numeric wire form (`scroll-360` above) and its sign meaning are untouched;
+// only the down/up keyword-to-sign mapping that feeds the model-facing word
+// is corrected so "down" now compiles to the sign that actually reveals
+// content below, and "up" to the sign that reveals content above.
+#[test]
+fn test_scroll_down_up_keywords_compile_to_corrected_sign() -> Result<()> {
+    assert_eq!(
+        compile_og_line("scroll down 300")?,
+        Some(OgCompiledLine::Commands(vec![CommandPayload::Scroll { dy: 300, dx: 0 }]))
+    );
+    assert_eq!(
+        compile_og_line("scroll up 300")?,
+        Some(OgCompiledLine::Commands(vec![CommandPayload::Scroll { dy: -300, dx: 0 }]))
+    );
+    Ok(())
+}
+
 #[test]
 fn test_task_state_store_monotonic_revision_512b_cap_and_64kib_chunking() -> Result<()> {
     let mut store = TaskStateStore::new(None);

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The model-facing command reference for `scroll` now tells the model to scale the `dy` magnitude to the user's wording, with example small-nudge and large-jump values, so phrases like "way more" or "significantly more" scrolling produce a visibly larger delta.
+
+- Fixed `scroll` direction: Cash confirmed on the real native Skydive executor that saying "scroll down" revealed content further UP the page, the opposite of the intended effect, and the model sometimes reversed direction repeatedly instead of checking the result. The `down`/`up` keyword-to-sign mapping in the og command parser is now inverted so "down" emits the sign that actually reveals content below, and the model prompt's documented convention (`scroll dx,dy`) and magnitude-scaling guidance from the change above are updated to match. The prompt now also tells the model to confirm the real outcome from the next screenshot before reversing direction again. The raw numeric and `dy=`/`dx=` wire forms are unchanged; no other scroll or command behavior was touched.
+
 - Explicit spoken method corrections now keep the active goal and constraints, cancel the old run and wait for a fresh screen. Other instructions still replace the task. Rust callers matching the per-backend classifier's `SpokenIntent` exhaustively must handle the new `Steer` variant.
 
 - Saved loopback profiles now refuse to start if `SKY_BRIDGE_GUARDIAN_PROFILE_URL` is set but does not exactly match the saved base URL, including empty or invalid values. An exact match enables Guardian with the profile's verified primary endpoint and model. Unset the variable to run without review. Speech, standalone agent settings and native passthrough are unchanged.
