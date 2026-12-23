@@ -15,6 +15,7 @@ pub struct InputBlocked;
 
 #[derive(Default)]
 pub(crate) struct LocalInput {
+    pub(crate) dictation: Option<Dictation>,
     drafted: AtomicBool,
     submitted: AtomicBool,
     revoked: AtomicBool,
@@ -24,7 +25,138 @@ pub(crate) struct LocalInput {
     confirmed: std::sync::Mutex<Option<(u64, String)>>,
 }
 
+// A reservation is never refunded, even if the stream disappears before a
+// receipt. Only the owner of the exact wire command can advance the cursor.
+struct Progress {
+    remaining: usize,
+    reserved: bool,
+    edited: bool,
+}
+
+pub(crate) struct Dictation {
+    key: &'static str,
+    body: String,
+    progress: std::sync::Mutex<Progress>,
+}
+
+impl Dictation {
+    // Permission ceiling from a single original instruction. Never parse a
+    // planner prompt, a correction, or more than one speech result here.
+    fn parse(goal: &str) -> Option<Self> {
+        let lower = goal.trim().to_ascii_lowercase();
+        let (prefix, _) = lower.split_once(" type ")?;
+        let words: Vec<_> = prefix
+            .split_whitespace()
+            .map(|s| s.trim_end_matches(','))
+            .collect();
+        let words = words.strip_prefix(&["please"]).unwrap_or(words.as_slice());
+        let ["in", "hermes", "move" | "go", direction, count, "line" | "lines", join @ ..] = words
+        else {
+            return None;
+        };
+        let key = match *direction {
+            "down" => "down",
+            "up" => "up",
+            _ => return None,
+        };
+        let remaining = crate::guardian::number(count).unwrap_or(0);
+        let tail = &goal.trim()[prefix.len() + " type ".len()..];
+        let folded = tail.to_ascii_lowercase();
+        let sentence = folded.trim_end_matches(['.', '!']);
+        let end = [
+            " but do not send",
+            " and do not send",
+            " do not send",
+            " but don't send",
+            " and don't send",
+            " don't send",
+        ]
+        .iter()
+        .find_map(|&suffix| sentence.strip_suffix(suffix).map(str::len));
+        let raw = end
+            .map_or(tail, |end| {
+                tail[..end].strip_suffix(',').unwrap_or(&tail[..end])
+            })
+            .trim();
+        let body = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('“').and_then(|s| s.strip_suffix('”')))
+            .or_else(|| end.map(|_| raw));
+        // Ambiguous variants stay restricted rather than falling through to
+        // ordinary free-form typing. Quoting preserves literal punctuation.
+        let body = body.filter(|s| {
+            !s.trim().is_empty() && !s.contains(['"', '“', '”']) && !s.chars().any(is_control)
+        });
+        let valid = !goal.chars().any(is_control)
+            && matches!(join, ["then"] | ["and"] | ["and", "then"])
+            && (1..=10).contains(&remaining)
+            && body.is_some();
+        Some(Self {
+            key,
+            body: body.unwrap_or_default().to_owned(),
+            progress: std::sync::Mutex::new(Progress {
+                remaining,
+                reserved: !valid,
+                edited: false,
+            }),
+        })
+    }
+
+    pub(crate) fn hint(&self) -> &'static str {
+        let state = self.progress.lock().unwrap();
+        if state.reserved {
+            "Stop: dictation is ambiguous or unconfirmed."
+        } else if state.edited {
+            "Verify the unsent draft. Only finish is allowed."
+        } else if state.remaining == 0 {
+            "Navigation confirmed. Only type the exact requested body once using text. Never submit."
+        } else if self.key == "down" {
+            "Only emit one press down this turn. Wait for confirmation before continuing."
+        } else {
+            "Only emit one press up this turn. Wait for confirmation before continuing."
+        }
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.progress.lock().unwrap().edited
+    }
+
+    fn reserve(&self, payloads: &[CommandPayload], fresh: bool) -> bool {
+        let mut state = self.progress.lock().unwrap();
+        if state.reserved || state.edited {
+            return false;
+        }
+        state.reserved = match payloads {
+            [CommandPayload::Press {
+                key: Some(key),
+                character: None,
+            }] => state.remaining > 0 && key == self.key,
+            [CommandPayload::Text { text }] => fresh && state.remaining == 0 && text == &self.body,
+            _ => false,
+        };
+        state.reserved
+    }
+
+    pub(crate) fn confirm(&self) {
+        let mut state = self.progress.lock().unwrap();
+        if state.remaining == 0 {
+            state.edited = true;
+        } else {
+            state.remaining -= 1;
+        }
+        state.reserved = false;
+    }
+}
+
 impl LocalInput {
+    pub(crate) fn for_goal(goal: &str) -> Self {
+        Self {
+            dictation: Dictation::parse(goal),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn physical_input(&self, handle: &crate::SessionHandle) -> i64 {
         let observed = self.observed.lock().unwrap();
         let fence = handle.mark_nack_fence();
@@ -133,6 +265,7 @@ pub fn classify_task(
         {
             return Err(InputBlocked);
         }
+        request.classified_draft = intent == DraftIntent::Draft;
         request.draft_request |= intent != DraftIntent::NonDraft;
         Ok(request)
     }
@@ -146,12 +279,14 @@ pub struct LocalRequest {
     app: Option<AppDestination>,
     submission: Submission,
     draft_request: bool,
+    classified_draft: bool,
 }
 
 impl LocalRequest {
     pub(crate) fn from_rules(goal: &str, frontmost: Frontmost) -> Self {
         let mut request = Self::new(goal, frontmost);
         let intent = DraftRules::interpret(request.input(goal));
+        request.classified_draft = intent == DraftIntent::Draft;
         request.draft_request |= intent != DraftIntent::NonDraft;
         request
     }
@@ -162,6 +297,7 @@ impl LocalRequest {
             app: parse_app_destination(&normalize_words(goal)),
             submission: submission(goal),
             draft_request: requires_draft_guard(goal),
+            classified_draft: false,
         }
     }
 
@@ -179,6 +315,7 @@ pub(crate) struct Target {
     request: LocalRequest,
     confirmed: bool,
     needs_observation: bool,
+    fresh_after_execution: bool,
 }
 
 impl Target {
@@ -197,7 +334,13 @@ impl Target {
             request: request.clone(),
             confirmed,
             needs_observation: false,
+            fresh_after_execution,
         }
+    }
+
+    pub(crate) fn dictation_focus(&self) -> bool {
+        matches!((self.request.frontmost)(), Some((name, bundle))
+            if name.eq_ignore_ascii_case("hermes") && bundle_is_plausible("hermes", &bundle))
     }
 
     pub(crate) fn submitting(&self) -> bool {
@@ -217,6 +360,15 @@ impl Target {
     /// Run before wire registration, once per compiled line. Unlike the
     /// observation fence, draft state survives every turn of this task.
     pub(crate) fn admit(&mut self, payloads: &[CommandPayload], input: &LocalInput) -> bool {
+        if let Some(plan) = &input.dictation {
+            return self.request.classified_draft
+                && !self.request.app.as_ref().is_some_and(|app| app.focus_only || app.name != "hermes")
+                && !self.submitting()
+                && !input.revoked()
+                && !input.submitted.load(Ordering::Acquire)
+                && self.dictation_focus()
+                && plan.reserve(payloads, self.fresh_after_execution);
+        }
         if !is_sensitive(payloads) {
             return true;
         }

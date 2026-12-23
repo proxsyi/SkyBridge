@@ -28,7 +28,7 @@ struct RequestedActions {
     count: usize,
 }
 
-fn number(word: &str) -> Option<usize> {
+pub(crate) fn number(word: &str) -> Option<usize> {
     Some(match word {
         "zero" => 0,
         "one" => 1,
@@ -216,7 +216,7 @@ impl TaskInputPolicy {
                     remaining: AtomicUsize::new(request.count),
                 })
             }),
-            ..Self::default()
+            local_input: Arc::new(crate::named_app::LocalInput::for_goal(goal)),
         }
     }
 
@@ -235,8 +235,20 @@ impl TaskInputPolicy {
         self.local_input.revoke();
     }
 
+    /// A planner hint, never an authorization or an execution receipt.
+    pub fn dictation_hint(&self) -> Option<&'static str> {
+        self.local_input.dictation.as_ref().map(|plan| plan.hint())
+    }
+
+    pub fn dictation_pending(&self) -> bool {
+        self.local_input
+            .dictation
+            .as_ref()
+            .is_some_and(|plan| self.local_input.revoked() || !plan.complete())
+    }
+
     pub(crate) fn restricted(&self) -> bool {
-        self.budget.is_some()
+        self.budget.is_some() || self.local_input.dictation.is_some()
     }
 
     pub(crate) fn check_line(&self, line: &str, commands: &[CommandPayload]) -> Result<()> {

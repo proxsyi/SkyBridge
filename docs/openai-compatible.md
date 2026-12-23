@@ -32,6 +32,14 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.
 
+## Ordered dictation in an already focused Hermes editor
+
+Use one finalized instruction, for example `In Hermes, move down two lines then type "Ready,  José!" but do not send.` The bundled same-Mac route checks the foreground name and bundle before each command. It does not launch Hermes, select a conversation, identify an editable field or prove where the cursor landed. Put the cursor in the intended field first. A route without the local observer cannot execute this form.
+
+The scoped form is `In Hermes, move up/down N lines then type BODY but do not send` (1–10, digits or English words). Use straight or curly double quotes to preserve punctuation and spaces. For unquoted speech the final no-send clause delimits the body; a comma immediately before it is a separator. The finalized transcript is authoritative, not the audio. No preview or separate utterance is joined to the task. Other wording may use ordinary planning and does not have this ordered guarantee.
+
+The planner proposes one arrow per turn, then one exact single-line text command on a fresh post-navigation frame. Each step needs its own successful client receipt. Return, clicks, app switching, extra steps and altered text are not allowed. A missing receipt, lost focus at dispatch, steering or cancellation can leave a partial result; check the editor before starting another task. No automatic replay or rollback. Receipts do not verify visible content. The configured turn limit still applies. Native passthrough is unchanged.
+
 ## Closing one tab
 
 For standalone English requests such as “close this tab”, “close the current tab” or “please close just one tab”, the agent permits only one `press cmd+w` attempt. The limit follows the original task through retries, new turns and method corrections. Other input, including clicks, partial typing and shortcut aliases, is blocked. This local limit applies even with Guardian off; when enabled, Guardian must still approve the chord. A blocked or interrupted attempt is not retried.

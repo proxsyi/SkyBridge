@@ -690,6 +690,7 @@ impl SessionOrchestrator {
                     "focus_guardian" => "Guardian cannot authorize app activation.",
                     "focus_failed" => "Could not verify app focus.",
                     "draft_intent_failed" => "Could not verify draft intent.",
+                    "draft_incomplete" => "Could not verify the unsent draft.",
                     "model_turn_failed" => match err.downcast_ref::<InferenceTimeout>() {
                         Some(timeout) => timeout.message(),
                         None => "Model request failed.",
@@ -891,8 +892,8 @@ impl SessionOrchestrator {
                     .cua_history
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
-                let (p, u, m) =
-                    history.build_messages_with_method(&cua_frame, task.method.as_deref());
+                let method = policy.dictation_hint().or(task.method.as_deref());
+                let (p, u, m) = history.build_messages_with_method(&cua_frame, method);
                 if failed_requests == 0 {
                     st.turn_peer_errors.clear();
                 }
@@ -1123,6 +1124,10 @@ impl SessionOrchestrator {
                     return Err(("command_send_failed", err));
                 }
             };
+            if policy.dictation_pending() && summary.emitted_commands != 0 && !summary.ran_action {
+                self.clean_up_failed_turn(cleanup).await;
+                return Err(("draft_incomplete", anyhow::anyhow!("unconfirmed dictation step")));
+            }
             if telemetry.reply_cut_off
                 && !summary.model_signaled_finish
                 && og_parse_errors.is_empty()
@@ -1402,7 +1407,14 @@ impl SessionOrchestrator {
                     });
                 }
                 consecutive_empty_turns += 1;
-                // Silence before any command has run is not success.
+                // Silence after navigation is not evidence of an edit.
+                if policy.dictation_pending() {
+                    // Keep the post-action frame fence on a premature finish.
+                    if consecutive_empty_turns >= 2 {
+                        return Err(("draft_incomplete", anyhow::anyhow!("missing dictation step")));
+                    }
+                    continue;
+                }
                 if !commands_ran {
                     if consecutive_empty_turns >= 3 {
                         // A command without a result may still hold a key or button.
@@ -1543,6 +1555,9 @@ impl SessionOrchestrator {
             let Some(task) = st.current_task.as_mut() else {
                 return Ok(());
             };
+            if task.input_policy.dictation_pending() {
+                return Err(("draft_incomplete", anyhow::anyhow!("missing dictation receipt")));
+            }
             task.lifecycle = TrackedTaskLifecycle::Completed;
             Some((
                 task.claim_end(),
