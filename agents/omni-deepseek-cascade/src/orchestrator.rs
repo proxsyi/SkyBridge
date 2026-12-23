@@ -163,6 +163,8 @@ struct TrackedTask {
     task_id: u64,
     title: String,
     goal: String,
+    method: Option<String>,
+    turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
     /// The client ran an action for this task. Kept across interrupted turns.
@@ -225,6 +227,8 @@ pub struct SessionOrchestrator {
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
+    // A replacement must not start dispatching while steering stops the prior run.
+    run_start: Mutex<()>,
     state: Mutex<OrchestratorState>,
 }
 
@@ -234,10 +238,10 @@ struct WeakSpeechHandler {
 
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
-    async fn on_spoken_instruction(&self, utterance: u32, text: String) {
+    async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String) {
         if let Some(orch) = self.target.upgrade() {
             if orch
-                .handle_spoken_instruction(utterance, text)
+                .handle_spoken_instruction(utterance, epoch, text)
                 .await
                 .is_err()
             {
@@ -322,6 +326,7 @@ impl SessionOrchestrator {
                 let target = target.clone();
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
             }),
+            run_start: Mutex::new(()),
             state: Mutex::new(OrchestratorState {
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
@@ -502,6 +507,7 @@ impl SessionOrchestrator {
         utterance: Option<u32>,
         arrived: Instant,
     ) -> Result<()> {
+        let _start = self.run_start.lock().await;
         let trimmed_goal = goal.trim().to_owned();
         if trimmed_goal.is_empty() {
             self.end_stopped_task("cua_task_cancelled", "empty_instruction")
@@ -578,6 +584,8 @@ impl SessionOrchestrator {
                 task_id,
                 title,
                 goal: trimmed_goal,
+                method: None,
+                turns_started: 0,
                 origin_event_id,
                 last_turn_ntp_ms: None,
                 commands_ran: false,
@@ -601,6 +609,11 @@ impl SessionOrchestrator {
             "instruction handed to the model loop"
         );
 
+        self.spawn_run(epoch, cancel);
+        Ok(())
+    }
+
+    fn spawn_run(self: &Arc<Self>, epoch: u64, cancel: CancellationToken) {
         let orch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err((code, err)) = orch.run_cua_loop(epoch, cancel).await {
@@ -617,8 +630,6 @@ impl SessionOrchestrator {
                 orch.fail_task_if_current(epoch, code, message).await;
             }
         });
-
-        Ok(())
     }
 
     async fn run_cua_loop(
@@ -633,16 +644,12 @@ impl SessionOrchestrator {
         let mut is_verification = false;
         let mut asked_to_confirm_finish = false;
 
-        let mut turns = 0usize;
         // Failed requests in a row. Trying one again is still the same turn.
         let mut failed_requests = 0usize;
         // A retry needs a frame newer than this one.
         let mut retry_after_ntp_ms: Option<i64> = None;
 
-        while failed_requests > 0 || turns < max_turns {
-            if failed_requests == 0 {
-                turns += 1;
-            }
+        loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -662,6 +669,12 @@ impl SessionOrchestrator {
                 };
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
+                }
+                if failed_requests == 0 {
+                    if task.turns_started >= max_turns {
+                        break;
+                    }
+                    task.turns_started += 1;
                 }
                 task.last_turn = Some(turn_index);
                 (task.task_id, task.last_turn_ntp_ms, turn_index)
@@ -724,14 +737,18 @@ impl SessionOrchestrator {
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let subgoal = {
-                    let Some(task) = st.current_task.as_ref() else {
-                        return Ok(());
-                    };
-                    if task.lifecycle != TrackedTaskLifecycle::Executing {
-                        return Ok(());
-                    }
-                    task.goal.clone()
+                let Some(task) = st.current_task.as_ref() else {
+                    return Ok(());
+                };
+                if task.lifecycle != TrackedTaskLifecycle::Executing {
+                    return Ok(());
+                }
+                let subgoal = match &task.method {
+                    Some(method) => format!(
+                        "{}\nMethod only (keep all constraints): {method}",
+                        task.goal
+                    ),
+                    None => task.goal.clone(),
                 };
 
                 let enable_thinking = DeepSeekCuaClient::select_adaptive_thinking(
@@ -743,7 +760,8 @@ impl SessionOrchestrator {
                     .cua_history
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
-                let (p, u, m) = history.build_messages(&cua_frame);
+                let (p, u, m) =
+                    history.build_messages_with_method(&cua_frame, task.method.as_deref());
                 if failed_requests == 0 {
                     st.turn_peer_errors.clear();
                 }
@@ -773,8 +791,8 @@ impl SessionOrchestrator {
                 "starting visual CUA turn"
             );
 
-            // Typed and spoken replacements start a new task. Only the active
-            // task goal carries authorization, never history or retry feedback.
+            // Only the original user goal and accepted method carry authorization.
+            // Never bind history, planner guidance or retry feedback.
             let capture = sampled.frame.capture_ntp_ms;
             let mut streamer = match &self.guardian {
                 Some(reviewer) => OgTurnStreamer::guarded(
@@ -1544,17 +1562,88 @@ impl SessionOrchestrator {
     async fn handle_spoken_instruction(
         self: &Arc<Self>,
         utterance: u32,
+        epoch: u64,
         text: String,
     ) -> Result<()> {
         let arrived = Instant::now();
-        if self.spoken_intent.classify(&text) == SpokenIntent::Stop {
-            self.cancel_current_task().await;
-            return Ok(());
+        match self.spoken_intent.classify(&text) {
+            SpokenIntent::Stop => {
+                self.cancel_current_task().await;
+                return Ok(());
+            }
+            SpokenIntent::Steer => {
+                if self.steer_active_run(epoch, utterance, &text).await {
+                    return Ok(());
+                }
+            }
+            SpokenIntent::Instruction => {}
         }
         self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
             .await;
         self.start_or_replace_cua_task(text, None, None, "spoken", Some(utterance), arrived)
             .await
+    }
+
+    /// Consume stale or idle corrections without starting anything. Only a different
+    /// named target falls through to ordinary instruction replacement.
+    async fn steer_active_run(self: &Arc<Self>, heard: u64, utterance: u32, method: &str) -> bool {
+        let _start = self.run_start.lock().await;
+        let cancel = CancellationToken::new();
+        let (epoch, task_id) = {
+            let mut st = self.state.lock().await;
+            if st.generation_epoch != heard || st.active_run.is_none() {
+                return true;
+            }
+            let Some(task) = st.current_task.as_mut() else {
+                return true;
+            };
+            if task.lifecycle != TrackedTaskLifecycle::Executing || task.end_claimed {
+                return true;
+            }
+            if !crate::spoken_intent::same_target(method, &task.goal) {
+                return false;
+            }
+            // Keep just the latest correction. Never truncate a user constraint.
+            if method.len() > 256 || method.contains(char::is_control) {
+                return true;
+            }
+            task.method = Some(method.to_owned());
+            let task_id = task.task_id;
+            let active = st.active_run.as_mut().expect("checked active run");
+            active.cancel.cancel();
+            active.cancel = cancel.clone();
+            st.generation_epoch += 1;
+            st.turn_peer_errors.clear();
+            (st.generation_epoch, task_id)
+        };
+
+        // Invalidate buffered wire updates and unfinished typing before sampling.
+        // A cancelled stream cannot undo a command already accepted by the client.
+        let aborted = self.handle.abort_in_flight().await;
+        let stopped = self.handle.send_stop().await;
+        if aborted.is_err() || stopped.is_err() {
+            self.fail_task_if_current(
+                epoch,
+                "steering_stop_failed",
+                "Could not stop previous actions.",
+            )
+            .await;
+            return true;
+        }
+        let fence_ntp = self.handle.mark_nack_fence();
+        let st = self.state.lock().await;
+        if st.generation_epoch != epoch || cancel.is_cancelled() {
+            return true;
+        }
+        info!(
+            stage = "cua_task_steered",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            task_id, utterance, fence_ntp,
+            "continuing task with a corrected method"
+        );
+        self.spawn_run(epoch, cancel);
+        true
     }
 
     async fn cancel_current_task(&self) {
@@ -1626,7 +1715,8 @@ impl SessionOrchestrator {
             }
             ClientEvent::AudioPcm16kMono { samples } => {
                 if let Some(speech) = self.speech.as_ref() {
-                    speech.push_audio_pcm16k_mono(samples);
+                    let epoch = self.state.lock().await.generation_epoch;
+                    speech.push_audio_pcm16k_mono(samples, epoch);
                 }
             }
             ClientEvent::VideoFrame(frame) => {

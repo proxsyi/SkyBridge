@@ -25,6 +25,10 @@ Each stdout line must contain one JSON object: `{"ready":true}`, `{"error":"mess
 
 Rust callers can use `CascadeOrchestratorBackend::with_spoken_intent_classifier` to supply an `Arc<dyn SpokenIntentClassifier>` for that backend's sessions. Only accepted final transcripts reach the classifier. The default `StopPhraseClassifier` recognizes whole stop requests such as “please stop” locally. `SpokenIntent::Stop` cancels the current task without sending the phrase to the model. `SpokenIntent::Instruction` starts or replaces a task with the original text. Typed input bypasses classification.
 
+`SpokenIntent::Steer` changes only the method. The default recognizes whole English phrases “try a different way”, “try another way” and “search for TextEdit a different way” (replace TextEdit with one alphanumeric word in the current goal). A different target starts a new task. There is no general intent inference. For example, if you asked to open TextEdit, create a document and type without saving, changing how to find TextEdit does not remove the typing goal or authorize saving.
+
+The bridge ignores corrections without an executing task or from an older run, including delayed speech results after a replacement. It keeps the same task, turn budget and completed history, stops the old stream and pending actions, then requests a fresh screen before continuing. Only the latest single-line correction (at most 256 bytes, no control characters) is kept alongside the original goal. The optional Guardian receives those user instructions, not planner history or feedback. The bridge does not replay earlier commands. Already delivered actions cannot be undone, and a fresh frame does not guarantee the intended field has focus.
+
 ## Saved loopback profiles
 
 Speech is off by default. To opt in for one saved profile, quit the menu app and its bridge, then launch the menu executable with the exact saved base URL (no trailing slash):
@@ -51,11 +55,11 @@ The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are
 **How it behaves**
 
 - An instruction ends after 0.8 seconds of silence. Speech longer than 60 seconds without a pause is ignored.
-- A new instruction replaces the current task, like a new typed prompt. If you pause for longer than 0.8 seconds in the middle of a sentence, the second half replaces the first.
+- Except for the explicit method corrections and stop phrases above, a new instruction replaces the current task, like a new typed prompt. If you pause for longer than 0.8 seconds in the middle of a sentence, the second half replaces the first.
 - Typing a prompt while you speak drops that sentence. The rest of it is ignored until you pause for 0.8 seconds. The same happens if the helper stops partway through a sentence, the app clears its audio, or repeated mouse or keyboard use stops the current task.
 - The current task keeps running until your new instruction has been recognized. For an immediate stop, use the app's own controls.
 - Saying only "stop", "cancel", "never mind" or a close variant ends the current task. These phrases are English only.
 - Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.
 - If the helper fails three times in a row, speech turns off for that session. Typed prompts keep working.
 
-**Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. The recognized text goes to your model, and appears in logs and model traces like a typed prompt.
+**Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. Accepted instructions and corrections go to the configured model and, if enabled, Guardian. Routine lifecycle logs omit the text; model traces can contain it.

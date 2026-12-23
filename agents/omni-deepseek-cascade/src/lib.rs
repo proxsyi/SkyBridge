@@ -2413,6 +2413,207 @@ mod tests {
         .await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_method_keeps_the_active_goal_until_replacement() {
+        use clap::Parser;
+        use serde_json::{json, Value};
+        use std::os::unix::fs::PermissionsExt;
+        use tokio_util::sync::CancellationToken;
+
+        capture_logs();
+        const GOAL: &str =
+            "Open TextEdit, create a new document and type SkyBridge voice test. Do not save it.";
+        const METHOD: &str = "search for TextEdit a different way";
+        const NEXT: &str = "Open Calendar";
+        // Return the second utterance late, after the third has replaced the task.
+        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &helper,
+            r#"#!/usr/bin/perl
+$| = 1;
+while (read(STDIN, my $head, 9) == 9) {
+    my ($tag, $id, $len) = unpack("a V V", $head);
+    read(STDIN, my $audio, $len) if $len;
+    next unless $tag eq "e";
+    print qq({"id":1,"text":"METHOD"}\n) if $id == 1;
+    print qq({"id":3,"text":"NEXT"}\n{"id":2,"text":"try a different way"}\n) if $id == 3;
+}
+"#
+            .replace("METHOD", METHOD)
+            .replace("NEXT", NEXT),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancelled = CancellationToken::new();
+        let old = cancelled.clone();
+        let turns = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let review = body["model"] == "reviewer";
+                let turn = (!review).then(|| turns.fetch_add(1, Ordering::SeqCst));
+                let old = old.clone();
+                let _ = tx.send(body);
+                async move {
+                    if review {
+                        let reply = json!({
+                            "model": "reviewer",
+                            "choices": [{"index": 0, "finish_reason": "stop",
+                                "message": {"role": "assistant", "content": r#"{"decision":"allow"}"#}}]
+                        });
+                        return Response::new(Body::from(reply.to_string()));
+                    }
+                    // Park each follow-up until the peer cancels the HTTP request.
+                    if matches!(turn, Some(1 | 3 | 5)) {
+                        let _guard = (turn == Some(1)).then(|| old.drop_guard());
+                        std::future::pending::<()>().await;
+                    }
+                    let action = if turn == Some(0) {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"click left\\n\"}}]}\n\n"
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\n\"}}]}\n\n"
+                    };
+                    let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(vec![(0, action), (0, end)])))
+                        .unwrap()
+                }
+            }),
+        );
+        let service = tokio::spawn(async move { axum::serve(mock, app).await.unwrap() });
+        let args = crate::config::CliArgs::try_parse_from([
+            "agent",
+            "--provider",
+            "openai-compatible",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--cua-base-url",
+            &endpoint,
+            "--cua-model",
+            "planner",
+            "--api-key",
+            "fixture",
+            "--voice-model",
+            "local",
+            "--speech-helper",
+            helper.to_str().unwrap(),
+            "--no-model-trace",
+            "--env-file",
+            "/dev/null",
+            "--guardian-endpoint",
+            &endpoint,
+            "--guardian-model",
+            "reviewer",
+        ])
+        .unwrap();
+        let cfg = AgentServerConfig::from_cli(args).unwrap();
+        let (addr, _, server) = spawn_ephemeral_server(cfg).await.unwrap();
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{addr}"),
+                    ..Default::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let camera = sim.clone();
+        let video = tokio::spawn(async move {
+            loop {
+                let _ = camera
+                    .send_video_frame_rgb24(640, 360, &vec![80; 640 * 360 * 3], None)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+        let speech = speech_sample();
+        let prompt = |body: Value| {
+            body["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let authorization = |body: Value| {
+            assert_eq!(body["model"], "reviewer");
+            let evidence: Value =
+                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+            evidence["request"].as_str().unwrap().to_owned()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            sim.send_text_prompt(GOAL).await.unwrap();
+            assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
+            assert_eq!(authorization(rx.recv().await.unwrap()), GOAL);
+            assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
+            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            let corrected = prompt(rx.recv().await.unwrap());
+            let request = authorization(rx.recv().await.unwrap());
+            cancelled.cancelled().await;
+            let following = prompt(rx.recv().await.unwrap());
+            let clicks = executor.clicks.lock().unwrap().len();
+            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            let replacement = prompt(rx.recv().await.unwrap());
+            let next_request = authorization(rx.recv().await.unwrap());
+            (
+                corrected,
+                request,
+                following,
+                clicks,
+                replacement,
+                next_request,
+            )
+        })
+        .await;
+        let events = lifecycle_events(sim.session_id());
+        video.abort();
+        let _ = sim.close().await;
+        server.abort();
+        service.abort();
+        let _ = std::fs::remove_file(helper);
+        let (corrected, request, following, clicks, replacement, next_request) = result.unwrap();
+        assert!(corrected.contains(&format!("Task Goal: {GOAL}")));
+        assert!(corrected.contains(METHOD) && corrected.contains("Turn 1:"));
+        assert!(following.contains(GOAL) && following.contains(METHOD));
+        assert_eq!(
+            request,
+            format!("{GOAL}\nMethod only (keep all constraints): {METHOD}")
+        );
+        assert_eq!(clicks, 1, "the old click was not replayed");
+        let mut resumed = events.iter().skip_while(|e| e["stage"] != "cua_task_steered");
+        let steering = resumed.next().unwrap();
+        assert_eq!(steering["task_id"], 1);
+        let fence = steering["fence_ntp"].as_i64().unwrap();
+        let fresh = resumed.find(|e| e["stage"] == "cua_turn_start").unwrap();
+        assert!(fence > 0 && fresh["capture_ntp_ms"].as_i64().unwrap() >= fence);
+        assert!(replacement.contains(&format!("Task Goal: {NEXT}")));
+        assert_eq!(next_request, NEXT);
+        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
+        assert!(task_ends(&events, 2).is_empty());
+        assert!(events
+            .iter()
+            .any(|e| e["stage"] == "local_speech_final" && e["utterance"] == 2));
+        assert_no_private_text(&events, &[GOAL, METHOD, NEXT]);
+    }
+
+    fn speech_sample() -> Vec<i16> {
+        // 0.5 s of sound, then enough silence to end the speech.
+        (0..24_000)
+            .map(|i| {
+                let level = if i < 8_000 { 8_000.0 } else { 0.0 };
+                ((i as f32 * 0.3).sin() * level) as i16
+            })
+            .collect()
+    }
+
     async fn assert_spoken_stop(
         second: &str,
         configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
@@ -2513,13 +2714,7 @@ while (read(STDIN, my $head, 9) == 9) {
                 tokio::time::sleep(Duration::from_millis(33)).await;
             }
         });
-        // 0.5 s of sound, then enough silence to end the speech.
-        let speech: Vec<i16> = (0..24_000)
-            .map(|i| {
-                let level = if i < 8_000 { 8_000.0 } else { 0.0 };
-                ((i as f32 * 0.3).sin() * level) as i16
-            })
-            .collect();
+        let speech = speech_sample();
 
         sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
         for _ in 0..200 {
