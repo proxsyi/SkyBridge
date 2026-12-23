@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Saved loopback profiles can opt into Guardian review for one exact URL with `SKY_BRIDGE_GUARDIAN_PROFILE_URL`, reusing that profile's own verified primary endpoint and model. Guardian stays off by default; a mismatched, missing or Unicode-altered value fails closed instead of enabling review, and opting in for one saved profile never carries over to another. This is independent of the standalone agent's `--guardian-endpoint`/`--guardian-model` flags and of native passthrough.
+
 - The standalone `openai-compatible` agent can now ask an explicitly selected model on the same endpoint to review each compiled command line. Guardian is off by default. Only `allow` permits dispatch; confirmation stops the task without a consent prompt. Rust callers constructing `AgentServerConfig` or `CliArgs` literals must supply the new optional Guardian fields.
 
 - The Rust protocol SDK now offers optional pre-dispatch review for streamed command turns. Guarded typing waits for a complete line. Only explicit approval permits dispatch; this does not enable a reviewer in the app.
