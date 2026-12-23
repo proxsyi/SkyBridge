@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Saved loopback profiles can opt into Guardian review for one exact URL with `SKY_BRIDGE_GUARDIAN_PROFILE_URL`, reusing that profile's own verified primary endpoint and model. Guardian stays off by default; a mismatched, missing or Unicode-altered value fails closed instead of enabling review, and opting in for one saved profile never carries over to another. This is independent of the standalone agent's `--guardian-endpoint`/`--guardian-model` flags and of native passthrough.
+- Saved loopback profiles now refuse to start if `SKY_BRIDGE_GUARDIAN_PROFILE_URL` is set but does not exactly match the saved base URL, including empty or invalid values. An exact match enables Guardian with the profile's verified primary endpoint and model. Unset the variable to run without review. Speech, standalone agent settings and native passthrough are unchanged.
 
 - The standalone `openai-compatible` agent can now ask an explicitly selected model on the same endpoint to review each compiled command line. Guardian is off by default. Only `allow` permits dispatch; confirmation stops the task without a consent prompt. Rust callers constructing `AgentServerConfig` or `CliArgs` literals must supply the new optional Guardian fields.
 

@@ -168,15 +168,14 @@ impl<'a> Profile<'a> {
             (VoiceProtocol::None, None)
         };
         let chat_url = format!("{}/chat/completions", self.base);
-        // Guardian opt-in is scoped to this exact saved base, the same way speech
-        // consent is. A mismatched, missing or Unicode-altered value fails closed:
-        // it simply leaves review off for this session rather than approximating a
-        // match. Reusing `chat_url` and `self.model` verbatim for both the primary
-        // and Guardian fields means a matched opt-in is always internally
-        // consistent, so there is no path where it "matches" but still ends up
-        // running the session unguarded.
-        let guardian = (guardian_url == Some(self.base))
-            .then(|| GuardianConfig::new(chat_url.clone(), self.model.to_owned()));
+        // Only an absent setting permits an unguarded session.
+        let guardian = match guardian_url {
+            None => None,
+            Some(url) if url == self.base => {
+                Some(GuardianConfig::new(chat_url.clone(), self.model.to_owned()))
+            }
+            Some(_) => anyhow::bail!("Guardian URL must exactly match the saved profile"),
+        };
         // Never inherit unrelated provider credentials or CLI dotenv settings.
         let config = AgentServerConfig {
             host: std::net::Ipv4Addr::LOCALHOST.into(),
@@ -206,7 +205,11 @@ impl<'a> Profile<'a> {
 
     pub(crate) fn router(&self, generation: Arc<Generation>) -> anyhow::Result<axum::Router> {
         let speech_url = std::env::var("SKY_BRIDGE_SPEECH_PROFILE_URL").ok();
-        let guardian_url = std::env::var("SKY_BRIDGE_GUARDIAN_PROFILE_URL").ok();
+        let guardian_url = match std::env::var("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
+            Ok(url) => Some(url),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("Guardian URL must be UTF-8"),
+        };
         let config = self.agent_config(speech_url.as_deref(), guardian_url.as_deref())?;
         config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
@@ -248,9 +251,10 @@ mod speech_tests {
     }
 
     #[test]
-    fn speech_is_off_by_default() {
+    fn speech_and_guardian_are_off_by_default() {
         let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
         let config = profile.agent_config(None, None).unwrap();
+        assert!(config.guardian.is_none());
         assert_eq!(config.voice_protocol, VoiceProtocol::None);
         assert!(config.speech_helper.is_none());
     }
@@ -261,7 +265,7 @@ mod guardian_tests {
     use super::*;
 
     #[test]
-    fn exact_profile_guardian_url_enables_review_with_verified_model() {
+    fn exact_profile_guardian_url_enables_review() {
         let url = "http://127.0.0.1:8181/p/local/v1";
         let profile = Profile::parse(url).unwrap();
         let config = profile.agent_config(None, Some(url)).unwrap();
@@ -269,38 +273,29 @@ mod guardian_tests {
             config.guardian.is_some(),
             "exact saved-profile opt-in must enable Guardian"
         );
-        // GuardianConfig's fields stay private to the agent-server crate; proving
-        // AgentServerConfig::validate (which runs GuardianConfig::validate) still
-        // succeeds is the only cross-crate evidence that the review endpoint and
-        // model agree with this profile's own verified primary model.
+        // Validation checks that the reviewer uses the primary chat endpoint.
         assert!(config.validate().is_ok());
     }
 
     #[test]
-    fn mismatched_profile_port_does_not_grant_guardian_consent() {
+    fn mismatched_profile_port_rejects_session() {
         let profile = Profile::parse("http://127.0.0.1:8182/p/local/v1").unwrap();
-        let config = profile
+        assert!(profile
             .agent_config(None, Some("http://127.0.0.1:8181/p/local/v1"))
-            .unwrap();
-        assert!(
-            config.guardian.is_none(),
-            "opt-in for a different saved profile must not cross over"
-        );
-        assert!(config.validate().is_ok());
+            .is_err());
     }
 
     #[test]
-    fn unicode_lookalike_opt_in_fails_closed_without_guardian() {
+    fn unicode_lookalike_rejects_session() {
         let url = "http://127.0.0.1:8181/p/local/v1";
         let profile = Profile::parse(url).unwrap();
-        // A trailing zero-width space is invisible but makes this value
-        // byte-for-byte different from the saved base.
         let lookalike = format!("{url}\u{200B}");
-        let config = profile.agent_config(None, Some(&lookalike)).unwrap();
-        assert!(
-            config.guardian.is_none(),
-            "a non-exact opt-in must fail closed rather than guess a match"
-        );
-        assert!(config.validate().is_ok());
+        assert!(profile.agent_config(None, Some(&lookalike)).is_err());
+    }
+
+    #[test]
+    fn empty_guardian_url_rejects_session() {
+        let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
+        assert!(profile.agent_config(None, Some("")).is_err());
     }
 }

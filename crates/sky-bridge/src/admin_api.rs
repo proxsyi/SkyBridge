@@ -790,15 +790,42 @@ mod tests {
         format!("http://{addr}")
     }
 
-    #[tokio::test]
-    async fn local_profile_handles_signaling_inside_the_bridge() {
+    async fn profile_signaling_response() -> reqwest::Response {
         let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
             Json(json!({"data":[{"id":"demo"}]}))
         }))).await;
         let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, format!("{relay}/p/demo/v1"))));
         let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target)).await;
-        let response = reqwest::Client::new().post(format!("{gateway}/realtime/sd?dcid=1"))
-            .send().await.unwrap();
+        reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("{gateway}/realtime/sd?dcid=1"))
+            .send().await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_guardian_url_blocks_profile_signaling() {
+        use std::os::unix::ffi::OsStrExt;
+
+        // Isolate the real environment lookup from parallel tests.
+        let key = "SKY_BRIDGE_GUARDIAN_PROFILE_URL";
+        let invalid = std::ffi::OsStr::from_bytes(b"\xff");
+        if std::env::var_os(key).as_deref() != Some(invalid) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("non_utf8_guardian_url_blocks_profile_signaling")
+                .env(key, invalid)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let response = profile_signaling_response().await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.text().await.unwrap(), "Profile adapter unavailable");
+    }
+
+    #[tokio::test]
+    async fn local_profile_handles_signaling_inside_the_bridge() {
+        let response = profile_signaling_response().await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.text().await.unwrap().contains("invalid_dcid"));
     }

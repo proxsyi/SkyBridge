@@ -33,7 +33,7 @@ SKY_BRIDGE_SPEECH_PROFILE_URL=http://127.0.0.1:8181/p/local/v1 /Applications/Sky
 
 Use a trusted endpoint: the selected model receives transcripts, and a service behind that URL may forward them remotely. Consent follows the URL, not the identity of the service listening there. Other URLs remain typed-only in the embedded adapter. Restart without the variable to turn speech off. This setting does not change official forwarding or the standalone agent.
 
-A saved profile's optional [Guardian opt-in](openai-compatible.md#optional-guardian) (`SKY_BRIDGE_GUARDIAN_PROFILE_URL`) follows the same exact-URL, no-cross-profile-consent rule and is independent of this speech setting; enabling one does not enable the other.
+[Guardian](openai-compatible.md#optional-guardian) is independent of speech. A speech URL mismatch leaves speech off, but a set `SKY_BRIDGE_GUARDIAN_PROFILE_URL` that does not exactly match the saved profile blocks session startup.
 
 Use macOS 26 or newer and build with SDK 26 or newer. The bridge only looks beside its own executable for `sky-bridge-speech`. With speech selected, a missing or non-executable helper prevents that profile from connecting. Older SDKs build a typed-only app. Model discovery does not test speech recognition.
 
