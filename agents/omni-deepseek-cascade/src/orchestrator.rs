@@ -901,6 +901,10 @@ impl SessionOrchestrator {
                 self.clean_up_failed_turn(cleanup).await;
                 return Err(("command_send_failed", err));
             }
+            // Do not record skipped actions or extract notes from the rejected suffix.
+            if delta_sink.filter.rejected {
+                raw_content = std::mem::take(&mut delta_sink.filter.model_prefix);
+            }
             let mut og_parse_errors = delta_sink.take_parse_errors();
             let summary = match streamer.finish_with_timeout(Duration::from_secs(10)).await {
                 Ok(summary) => summary,
@@ -1979,6 +1983,9 @@ pub(crate) struct ResilientOgDeltaFilter {
     current_line: String,
     live_typing_active: bool,
     held_modifier_open: bool,
+    press_open: bool,
+    rejected: bool,
+    model_prefix: String,
     parse_errors: Vec<String>,
 }
 
@@ -1996,11 +2003,17 @@ impl ResilientOgDeltaFilter {
             current_line: String::new(),
             live_typing_active: false,
             held_modifier_open: false,
+            press_open: false,
+            rejected: false,
+            model_prefix: String::new(),
             parse_errors: Vec::new(),
         }
     }
 
     pub(crate) fn push(&mut self, delta: &str) -> String {
+        if self.rejected {
+            return String::new();
+        }
         let cleaned = self.sanitizer.push(delta);
         if cleaned.is_empty() {
             return String::new();
@@ -2011,6 +2024,9 @@ impl ResilientOgDeltaFilter {
     }
 
     pub(crate) fn finish(&mut self) -> String {
+        if self.rejected {
+            return String::new();
+        }
         let tail = self.sanitizer.finish();
         let mut out = String::with_capacity(tail.len() + 10);
         if !tail.is_empty() {
@@ -2028,6 +2044,9 @@ impl ResilientOgDeltaFilter {
 
     /// Forget the unfinished last line and tell the model about it on the next turn.
     pub(crate) fn discard_partial_line(&mut self) {
+        if self.rejected {
+            return;
+        }
         let pending = self.sanitizer.finish();
         if self.live_typing_active
             || !self.current_line.trim().is_empty()
@@ -2044,6 +2063,8 @@ impl ResilientOgDeltaFilter {
     }
 
     fn push_cleaned(&mut self, cleaned: &str, out: &mut String) {
+        // Keep the model's coordinate space and omit synthetic releases from history.
+        self.model_prefix.push_str(cleaned);
         let mut remaining = cleaned;
         while !remaining.is_empty() {
             if let Some(nl_pos) = remaining.find('\n') {
@@ -2068,17 +2089,28 @@ impl ResilientOgDeltaFilter {
                         );
                     }
                     match sky_bridge_protocol::compile_og_line(&raw_line) {
-                        Ok(_) => {
-                            let first_kw = raw_line
-                                .trim()
-                                .split_whitespace()
-                                .next()
-                                .unwrap_or("")
-                                .to_ascii_lowercase();
-                            if first_kw == "hold" {
-                                self.held_modifier_open = true;
-                            } else if first_kw == "release" {
-                                self.held_modifier_open = false;
+                        Ok(compiled) => {
+                            use sky_bridge_protocol::{CommandPayload, OgCompiledLine};
+                            // Preserve normal EOF cleanup: `hold left` and `drag left`
+                            // compile alike, but only the latter can span replies.
+                            if let Some(keyword) = raw_line.split_whitespace().next() {
+                                if keyword.eq_ignore_ascii_case("hold") {
+                                    self.held_modifier_open = true;
+                                } else if keyword.eq_ignore_ascii_case("release") {
+                                    self.held_modifier_open = false;
+                                }
+                            }
+                            // On rejection, release any outstanding wire press.
+                            if let Some(OgCompiledLine::Commands(batch)) = compiled {
+                                for action in batch {
+                                    match action {
+                                        CommandPayload::Hold { .. } | CommandPayload::Drag { .. } => {
+                                            self.press_open = true;
+                                        }
+                                        CommandPayload::Release {} => self.press_open = false,
+                                        _ => {}
+                                    }
+                                }
                             }
                             out.push_str(&raw_line);
                             out.push('\n');
@@ -2089,11 +2121,19 @@ impl ResilientOgDeltaFilter {
                                 line_bytes = trimmed.len(),
                                 "dropping malformed og line in agent server and recording feedback for next turn"
                             );
-                            if self.parse_errors.len() < 6 {
-                                self.parse_errors.push(format!(
-                                    "ignored malformed og line {trimmed:?} ({err})"
-                                ));
+                            // A later click may depend on a move that never ran.
+                            self.rejected = true;
+                            let end = self.model_prefix.len() - remaining.len() - 1;
+                            let start = self.model_prefix[..end].rfind('\n').map_or(0, |i| i + 1);
+                            self.model_prefix.truncate(start);
+                            self.parse_errors.push(format!(
+                                "ignored malformed og line {trimmed:?} ({err}) and all following actions"
+                            ));
+                            self.held_modifier_open = false;
+                            if std::mem::take(&mut self.press_open) {
+                                out.push_str("release\n");
                             }
+                            return;
                         }
                     }
                 }
@@ -2225,11 +2265,14 @@ impl<'a> LiveOgStreamerSink<'a> {
         frame_width: u32,
         frame_height: u32,
     ) -> Self {
+        let mut filter = ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height);
+        // A valid drag can span replies. Only a rejected reply needs forced cleanup.
+        filter.press_open = streamer.has_open_press();
         Self {
             streamer,
             turn_log,
             command_logged: false,
-            filter: ResilientOgDeltaFilter::new(coord_space, frame_width, frame_height),
+            filter,
         }
     }
 
@@ -2453,6 +2496,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_move_stops_dependent_actions_until_next_turn() {
+        let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800);
+        assert_eq!(
+            f.push("move500,250\nhold command\nmove500,oops\nclick left\n"),
+            "move600,200\nhold command\nrelease\n"
+        );
+        assert_eq!(f.model_prefix, "move500,250\nhold command\n");
+        assert_eq!(f.push("text unintended"), "");
+        assert_eq!(f.push("\nfinish\n"), "");
+        assert_eq!(f.finish(), "");
+        assert_eq!(f.take_parse_errors().len(), 1);
+    }
+
+    #[test]
+    fn rejected_reply_releases_namespaced_hold() {
+        let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600);
+        assert_eq!(f.push("computer.hold command\n"), "computer.hold command\n");
+        assert_eq!(f.push("move500,oops\nrelease\n"), "release\n");
+        assert_eq!(f.finish(), "");
+    }
+
+    #[test]
     fn resilient_og_delta_filter_streams_live_typing_rescales_norm1000_and_releases_modifiers() {
         let mut f = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Pixels, 1000, 600);
 
@@ -2463,7 +2528,7 @@ mod tests {
         assert_eq!(f.push("东站\n"), "东站\n");
 
         assert_eq!(
-            f.push("press Return\nbogus_action 123\ntext\nhold command\nclick left\n"),
+            f.push("press Return\ntext\nhold command\nclick left\n"),
             "press Return\nhold command\nclick left\n"
         );
         assert_eq!(f.push("I finished typing the route."), "");
@@ -2471,9 +2536,8 @@ mod tests {
         assert_eq!(f.finish(), "release\n");
 
         let errs = f.take_parse_errors();
-        assert_eq!(errs.len(), 2);
-        assert!(errs[0].contains("bogus_action 123"));
-        assert!(errs[1].contains("I finished typing the route."));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("I finished typing the route."));
 
         // Norm1000 coordinate rescaling inside filter
         let mut nf = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800);
