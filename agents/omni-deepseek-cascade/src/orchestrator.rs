@@ -863,7 +863,7 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, request_build_elapsed) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -893,13 +893,18 @@ impl SessionOrchestrator {
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
                 let method = policy.dictation_hint().or(task.method.as_deref());
+                // Measured narrowly around just assembling this turn's messages, not
+                // the state-lock wait: the "request build" telemetry stage.
+                let build_started = Instant::now();
                 let (p, u, m) = history.build_messages_with_method(&cua_frame, method);
+                let request_build_elapsed = build_started.elapsed();
                 if failed_requests == 0 {
                     st.turn_peer_errors.clear();
                 }
 
-                (subgoal, enable_thinking, p, u, m)
+                (subgoal, enable_thinking, p, u, m, request_build_elapsed)
             };
+            turn_log.request_build = Some(request_build_elapsed);
 
             let turn_started_unix_ms = unix_now_ms();
             let trace_req_body = self.tracer.as_ref().map(|_| {
@@ -926,11 +931,6 @@ impl SessionOrchestrator {
             // Only the original user goal and accepted method carry authorization.
             // Never bind history, planner guidance or retry feedback.
             let capture = sampled.frame.capture_ntp_ms;
-            // Native Skydive otherwise sees nothing while the model is slow to
-            // respond (observed ttft up to ~39s locally). Signal liveness for the
-            // frame under analysis the moment this turn starts waiting on the
-            // model, so a slow response reads as "working" rather than stalled.
-            let _ = self.handle.send_inspect_started(capture).await;
             let reviewer = self
                 .guardian
                 .as_ref()
@@ -954,17 +954,26 @@ impl SessionOrchestrator {
                 cua_frame.height,
             );
 
-            let stream_outcome = self
-                .cua
-                .stream_turn_with_thinking(
+            // Native Skydive otherwise sees nothing while the model is slow to
+            // respond (observed ttft up to ~39s locally). Signal liveness for the
+            // frame under analysis concurrently with firing the model request,
+            // instead of blocking the request behind a sequential await first: the
+            // DataChannel write and the provider request are independent, so running
+            // them concurrently removes the liveness ping's own latency (network
+            // RTT, not provider inference) from the model-request critical path
+            // without changing what either one does. See `fire_concurrently`.
+            let stream_outcome = fire_concurrently(
+                self.handle.send_inspect_started(capture),
+                self.cua.stream_turn_with_thinking(
                     turn_index,
                     &cua_frame,
                     messages,
                     turn_enable_thinking,
                     cancel.clone(),
                     &mut delta_sink,
-                )
-                .await;
+                ),
+            )
+            .await;
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
@@ -2484,6 +2493,11 @@ struct TurnLog<'a> {
     outcome: &'static str,
     started: Instant,
     frame_wait: Option<Duration>,
+    /// Time spent assembling this turn's provider messages (history + method hint),
+    /// measured before any network I/O for the turn starts. Distinct from
+    /// `frame_wait` (frame capture) and `ttft_ms` (network + provider inference,
+    /// derived below from `requested` and `first_response`).
+    request_build: Option<Duration>,
     requested: Option<Instant>,
     first_response: OnceLock<Instant>,
     commands: Option<Arc<TurnCommandTimes>>,
@@ -2500,6 +2514,7 @@ impl<'a> TurnLog<'a> {
             outcome: "cancelled",
             started: Instant::now(),
             frame_wait: None,
+            request_build: None,
             requested: None,
             first_response: OnceLock::new(),
             commands: None,
@@ -2540,6 +2555,7 @@ impl Drop for TurnLog<'_> {
             enable_thinking = reply.map(|reply| reply.enable_thinking),
             is_verification = reply.map(|reply| reply.is_verification),
             frame_wait_ms = self.frame_wait.map(|wait| round2(ms(wait))),
+            request_build_ms = self.request_build.map(|wait| round2(ms(wait))),
             ttft_ms = between(self.requested, first_response),
             first_command_ms = between(first_response, first_sent),
             first_result_ms = between(first_sent, first_result),
@@ -2658,6 +2674,20 @@ fn ms(duration: Duration) -> f64 {
 
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
+}
+
+/// Runs two independent futures concurrently and returns the second's output,
+/// discarding the first's. Used to fire a side-channel notification (e.g. the
+/// native liveness ping) alongside the actual provider request instead of
+/// sequentially: the two depend on nothing from each other, so sequencing them
+/// only adds the first future's own latency to the critical path for no reason.
+async fn fire_concurrently<A, R1, B, R2>(first: A, second: B) -> R2
+where
+    A: std::future::Future<Output = R1>,
+    B: std::future::Future<Output = R2>,
+{
+    let (_, result) = tokio::join!(first, second);
+    result
 }
 
 fn extract_og_note_lines(raw_content: &str) -> Vec<String> {
@@ -2854,5 +2884,60 @@ mod tests {
         assert_eq!(nf.push("move500,250\nclick left\n"), "move600,200\nclick left\n");
         assert_eq!(nf.finish(), "");
         assert!(nf.take_parse_errors().is_empty());
+    }
+
+    /// `cua_turn_done` must report the request-build stage (assembling this turn's
+    /// messages) as its own duration, distinct from frame capture and from the
+    /// network+inference wait (`ttft_ms`), so TTFA can be broken into discrete stages.
+    #[test]
+    fn cua_turn_done_includes_request_build_stage_duration() {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let for_writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || for_writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut log = TurnLog::start("sess-request-build", 1, 0);
+            log.request_build = Some(Duration::from_millis(7));
+            drop(log);
+        });
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let line = text.lines().next().expect("one log line");
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["fields"]["request_build_ms"], 7.0);
+    }
+
+    /// Firing the native liveness ping and the model request concurrently must take
+    /// the longer of the two waits, not their sum, proving the sequential await this
+    /// replaces was genuine overhead on the critical path (not an unverified claim).
+    #[tokio::test(start_paused = true)]
+    async fn fire_concurrently_runs_both_futures_in_parallel_not_sequence() {
+        let started = tokio::time::Instant::now();
+        let liveness_ping = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let model_call = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            "done"
+        };
+        let result = fire_concurrently(liveness_ping, model_call).await;
+        assert_eq!(result, "done");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(60),
+            "concurrent dispatch should take ~max(20,50)=50ms, not ~70ms sequential; elapsed={elapsed:?}"
+        );
     }
 }
