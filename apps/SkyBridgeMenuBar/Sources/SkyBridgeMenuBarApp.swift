@@ -168,10 +168,7 @@ final class BridgeViewModel: ObservableObject {
             loginItemEnabled = (SMAppService.mainApp.status == .enabled)
             bannerMessage = nil
         } catch {
-            bannerMessage = L(
-                "Failed to update Launch at Login (move SkyBridge.app to /Applications and retry): \(error.localizedDescription)",
-                "开机自启设置失败（请将 App 拖入 /Applications 后重试）：\(error.localizedDescription)"
-            )
+            bannerMessage = "Failed to update Launch at Login (move SkyBridge.app to /Applications and retry): \(error.localizedDescription)"
             loginItemEnabled = (SMAppService.mainApp.status == .enabled)
         }
     }
@@ -378,7 +375,7 @@ final class BridgeViewModel: ObservableObject {
             return "SkyBridge · Official Direct"
         }
         if !st.customRouteReady {
-            return L("SkyBridge · Routing inactive", "SkyBridge · 分流未生效")
+            return "SkyBridge · Routing inactive"
         }
         let clean = st.upstream_url
             .replacingOccurrences(of: "http://", with: "")
@@ -494,22 +491,13 @@ final class BridgeViewModel: ObservableObject {
                 if mode == "custom",
                    let st = self.status,
                    (st.route_watchdog_ready == false) && !st.system_route_installed && st.watchdog_update_required != true {
-                    bannerMessage = L(
-                        "Click \"Authorize\" above to install the on-demand route watchdog and local root CA.",
-                        "请先点击上方「一键修复」安装按需路由守护与本地根证书，自定义分流将自动生效。"
-                    )
+                    bannerMessage = "Click \"Authorize\" above to install the on-demand route watchdog and local root CA."
                 }
             } else {
-                bannerMessage = L(
-                    "Switch failed. Ensure the server URL starts with http:// or https://.",
-                    "切换失败，请确认地址以 http:// 或 https:// 开头。"
-                )
+                bannerMessage = "Switch failed. Ensure the server URL starts with http:// or https://."
             }
         } catch {
-            bannerMessage = L(
-                "Cannot reach Bridge admin API: \(error.localizedDescription)",
-                "无法连接 Bridge 控制面: \(error.localizedDescription)"
-            )
+            bannerMessage = "Cannot reach Bridge admin API: \(error.localizedDescription)"
         }
     }
 
@@ -533,10 +521,7 @@ final class BridgeViewModel: ObservableObject {
         }
         guard let binPath = resolveBundledBridgeBinary() else {
             if !silentIfMissing {
-                bannerMessage = L(
-                    "Bundled sky-bridge binary not found.",
-                    "未找到内置 sky-bridge 可执行文件。"
-                )
+                bannerMessage = "Bundled sky-bridge binary not found."
             }
             return false
         }
@@ -583,10 +568,7 @@ final class BridgeViewModel: ObservableObject {
             self.ownedBridgeProcess = proc
             self.bannerMessage = nil
         } catch {
-            self.bannerMessage = L(
-                "Failed to start bundled Bridge daemon: \(error.localizedDescription)",
-                "启动内置 Bridge 失败: \(error.localizedDescription)"
-            )
+            self.bannerMessage = "Failed to start bundled Bridge daemon: \(error.localizedDescription)"
             return false
         }
 
@@ -692,10 +674,7 @@ final class BridgeViewModel: ObservableObject {
 
     func runPrivilegedRouteScript(action: String) {
         guard let scriptPath = resolveRouteScriptPath() else {
-            bannerMessage = L(
-                "Bundled route helper script sky_bridge_route.sh not found.",
-                "未找到内置路由引导脚本 sky_bridge_route.sh。"
-            )
+            bannerMessage = "Bundled route helper script sky_bridge_route.sh not found."
             return
         }
         if shouldDisplayOnboarding
@@ -841,10 +820,7 @@ final class BridgeViewModel: ObservableObject {
         if let path = candidates.first(where: { FileManager.default.fileExists(atPath: $0) }) {
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         } else {
-            bannerMessage = L(
-                "Skydive.app not found (install Skydive via ChatGPT / Codex first).",
-                "未找到 Skydive.app（请先通过 ChatGPT / Codex 安装 Skydive）。"
-            )
+            bannerMessage = "Skydive.app not found (install Skydive via ChatGPT / Codex first)."
         }
     }
 
@@ -896,7 +872,7 @@ final class BridgeViewModel: ObservableObject {
         trajectoryStore.reloadSessions()
         NSApplication.shared.activate(ignoringOtherApps: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-            for window in NSApplication.shared.windows where window.title.contains("轨迹") || window.title.contains("Trajector") || window.identifier?.rawValue.contains("trajectories") == true || window.styleMask.contains(.titled) {
+            for window in NSApplication.shared.windows where window.title.contains("Trajector") || window.identifier?.rawValue.contains("trajectories") == true || window.styleMask.contains(.titled) {
                 window.makeKeyAndOrderFront(nil)
             }
         }
@@ -926,7 +902,6 @@ struct BridgeRootView: View {
 
 struct BridgePopoverView: View {
     @ObservedObject var vm: BridgeViewModel
-    @ObservedObject private var l10n = AppLocalization.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -984,7 +959,7 @@ struct BridgePopoverView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text("SkyBridge")
                     .font(.headline)
-                Text(l10n.text("Bundled daemon not running", "内置守护进程未启动"))
+                Text("Bundled daemon not running")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -995,7 +970,7 @@ struct BridgePopoverView: View {
                 Circle()
                     .fill(Color.secondary)
                     .frame(width: 6.5, height: 6.5)
-                Text(l10n.text("Offline", "离线"))
+                Text("Offline")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
             }
@@ -1010,22 +985,22 @@ struct BridgePopoverView: View {
     private func vpnHeroSwitchCard(st: BridgeStatusResponse) -> some View {
         let isCustomOn = (st.mode == "custom")
         let title: String = {
-            if !isCustomOn { return l10n.text("Official OpenAI Direct", "官方 OpenAI 直连") }
-            if !st.customRouteReady { return l10n.text("Routing inactive", "自定义分流未生效") }
-            return l10n.text("Custom Server Active", "自定义 Server 已开启")
+            if !isCustomOn { return "Official OpenAI Direct" }
+            if !st.customRouteReady { return "Routing inactive" }
+            return "Custom Server Active"
         }()
         let pillText: String = {
             if !isCustomOn { return "OFF" }
-            if vm.needsFirstTimeBootstrap(st) { return l10n.text("Setup", "待初始化") }
+            if vm.needsFirstTimeBootstrap(st) { return "Setup" }
             if !st.customRouteReady {
                 return st.route_error == nil
-                    ? l10n.text("Pending", "等待路由")
-                    : l10n.text("Failed", "路由失败")
+                    ? "Pending"
+                    : "Failed"
             }
             if st.upstream_healthy {
                 return st.upstream_rtt_ms.map { String(format: "%.1f ms", $0) } ?? "ON"
             }
-            return l10n.text("Waiting", "等待服务")
+            return "Waiting"
         }()
         let pillColor: Color = {
             if !isCustomOn { return .secondary }
@@ -1079,8 +1054,8 @@ struct BridgePopoverView: View {
                 .buttonStyle(.plain)
                 .disabled(vm.isSwitching)
                 .help(isCustomOn
-                      ? l10n.text("Turn off custom routing and return to official OpenAI", "点击关闭自定义代理，切回官方 OpenAI 直连")
-                      : l10n.text("Turn on routing to your custom Agent Server", "点击开启自定义 Agent Server 代理"))
+                      ? "Turn off custom routing and return to official OpenAI"
+                      : "Turn on routing to your custom Agent Server")
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .center, spacing: 6) {
@@ -1101,16 +1076,16 @@ struct BridgePopoverView: View {
                     Text(isCustomOn
                          ? st.upstream_url
                          : (st.system_route_installed
-                            ? l10n.text("chatgpt.com:443 (L4 Passthrough)", "chatgpt.com:443 (L4 原生直通)")
-                            : l10n.text("chatgpt.com:443 (Direct · No hosts)", "chatgpt.com:443 (系统直连 · 零 hosts 残留)")))
+                            ? "chatgpt.com:443 (L4 Passthrough)"
+                            : "chatgpt.com:443 (Direct · No hosts)"))
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
                     Text(isCustomOn
-                         ? l10n.text("Click to return to Official OpenAI", "点击大开关关闭并切回官方 OpenAI")
-                         : l10n.text("Click to route to Custom Server", "点击大开关切入自定义 Agent Server"))
+                         ? "Click to return to Official OpenAI"
+                         : "Click to route to Custom Server")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -1126,16 +1101,16 @@ struct BridgePopoverView: View {
         let upgrade = st.watchdog_update_required == true
         let message: String = {
             if upgrade {
-                return l10n.text("Route Watchdog update required", "路由守护进程需要更新")
+                return "Route Watchdog update required"
             }
             let missingCert = (st.cert_trusted == false)
             let missingWatchdog = !(st.route_watchdog_ready ?? st.system_route_installed)
             if missingCert && missingWatchdog {
-                return l10n.text("Local CA & Route authorization missing", "本地根证书与路由授权未生效")
+                return "Local CA & Route authorization missing"
             } else if missingCert {
-                return l10n.text("Local TLS Root CA is not trusted", "本地 TLS 根证书信任已失效")
+                return "Local TLS Root CA is not trusted"
             } else {
-                return l10n.text("On-demand Route Watchdog not installed", "按需路由守护进程未安装")
+                return "On-demand Route Watchdog not installed"
             }
         }()
 
@@ -1158,7 +1133,7 @@ struct BridgePopoverView: View {
                 if vm.isRunningBootstrap {
                     ProgressView().controlSize(.mini)
                 } else {
-                    Text(upgrade ? l10n.text("Update", "更新") : l10n.text("Authorize", "一键修复"))
+                    Text(upgrade ? "Update" : "Authorize")
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1175,7 +1150,7 @@ struct BridgePopoverView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help(l10n.text("Open Setup Checklist / Onboarding…", "打开初始化配置向导…"))
+            .help("Open Setup Checklist / Onboarding…")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -1191,15 +1166,15 @@ struct BridgePopoverView: View {
     private var offlineCard: some View {
         MenuControlCard {
             VStack(alignment: .leading, spacing: 9) {
-                Label(l10n.text("Local Bridge API (127.0.0.1:8766) Offline", "本地 Bridge 控制面 (127.0.0.1:8766) 未运行"), systemImage: "bolt.slash")
+                Label("Local Bridge API (127.0.0.1:8766) Offline", systemImage: "bolt.slash")
                     .font(.subheadline.weight(.medium))
-                Text(l10n.text("You can still inspect archived trajectories locally, or launch the bundled Bridge daemon now.", "您仍可直接查看本地归档的历史轨迹，或一键拉起内置守护进程。"))
+                Text("You can still inspect archived trajectories locally, or launch the bundled Bridge daemon now.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Button {
                     vm.launchLocalBridgeDaemon()
                 } label: {
-                    Text(l10n.text("Start Bundled Bridge Daemon", "启动内置 Bridge 守护进程"))
+                    Text("Start Bundled Bridge Daemon")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -1215,7 +1190,7 @@ struct BridgePopoverView: View {
         return MenuControlCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(l10n.text("Custom Connection (Auto-Detected)", "自定义连接（自动检测）"))
+                    Text("Custom Connection (Auto-Detected)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1225,27 +1200,27 @@ struct BridgePopoverView: View {
                                 .fill(st.upstream_healthy ? Color.green : Color.orange)
                                 .frame(width: 6, height: 6)
                             Text(st.upstream_healthy
-                                 ? l10n.text("Server reachable", "服务可达")
-                                 : l10n.text("Waiting", "等待启动"))
+                                 ? "Server reachable"
+                                 : "Waiting")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(st.upstream_healthy ? .green : .orange)
                         }
                     } else {
-                        Text(l10n.text("Standby", "待开启"))
+                        Text("Standby")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 }
 
                 HStack(spacing: 6) {
-                    TextField(l10n.text("http://127.0.0.1:8765 or https://agent.example.com", "http://127.0.0.1:8765 或 https://agent.example.com"), text: $vm.urlInput)
+                    TextField("http://127.0.0.1:8765 or https://agent.example.com", text: $vm.urlInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
                         .onSubmit {
                             Task { await vm.switchMode(to: "custom", customURL: vm.urlInput, presetName: vm.presetNameInput) }
                         }
 
-                    Button(l10n.text("Apply", "应用")) {
+                    Button("Apply") {
                         Task { await vm.switchMode(to: "custom", customURL: vm.urlInput, presetName: vm.presetNameInput) }
                     }
                     .buttonStyle(.borderedProminent)
@@ -1305,7 +1280,7 @@ struct BridgePopoverView: View {
                                             .foregroundStyle(.tertiary)
                                     }
                                     .buttonStyle(.plain)
-                                    .help(l10n.text("Remove this preset", "移除此预设"))
+                                    .help("Remove this preset")
                                 }
                             }
                             .padding(.vertical, 1)
@@ -1330,13 +1305,10 @@ struct BridgePopoverView: View {
                     ControlIconWell(symbol: "clock.arrow.circlepath", tint: .teal)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(l10n.text("Trajectory Inspector", "历史轨迹检视器"))
+                        Text("Trajectory Inspector")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
-                        Text(l10n.text(
-                            "\(vm.displayedTrajectoryCount) archived sessions · Frame & request replay",
-                            "已归档 \(vm.displayedTrajectoryCount) 条会话 · 屏幕抽帧与模型请求回放"
-                        ))
+                        Text(verbatim: "\(vm.displayedTrajectoryCount) archived sessions · Frame & request replay")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -1372,16 +1344,16 @@ struct BridgePopoverView: View {
                         .foregroundStyle(.tertiary)
                     let watchdogReady = st.route_watchdog_ready ?? st.system_route_installed
                     let routeBadge: (String, Color) = {
-                        if !watchdogReady { return (l10n.text("Setup needed", "未初始化"), .orange) }
-                        if st.cert_trusted == false { return (l10n.text("CA untrusted", "证书未信"), .orange) }
+                        if !watchdogReady { return ("Setup needed", .orange) }
+                        if st.cert_trusted == false { return ("CA untrusted", .orange) }
                         if st.mode == "custom" {
                             return st.system_route_installed
-                                ? (l10n.text("Routing active", "分流生效中"), .secondary)
-                                : (l10n.text("Waiting route", "等待路由"), .orange)
+                                ? ("Routing active", .secondary)
+                                : ("Waiting route", .orange)
                         }
                         return st.system_route_installed
-                            ? (l10n.text("Route ready", "分流就绪"), .secondary)
-                            : (l10n.text("Watchdog ready", "守护就绪"), .secondary)
+                            ? ("Route ready", .secondary)
+                            : ("Watchdog ready", .secondary)
                     }()
                     Text(routeBadge.0)
                         .font(.caption2)
@@ -1399,64 +1371,48 @@ struct BridgePopoverView: View {
             Button {
                 Task { await vm.openSkydiveApp() }
             } label: {
-                Label(l10n.text("Open Skydive", "打开 Skydive"), systemImage: "arrow.up.forward.app")
+                Label("Open Skydive", systemImage: "arrow.up.forward.app")
                     .font(.caption2.weight(.medium))
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
-            .help(l10n.text("Launch or focus Skydive.app", "直接打开并唤起 Skydive.app"))
+            .help("Launch or focus Skydive.app")
 
             Menu {
                 Button {
                     Task { await vm.openSkydiveApp() }
                 } label: {
-                    Label(l10n.text("Open Skydive.app", "打开 Skydive.app"), systemImage: "arrow.up.forward.app")
+                    Label("Open Skydive.app", systemImage: "arrow.up.forward.app")
                 }
 
                 Button {
                     openWindow(id: "trajectories")
                     vm.focusTrajectoryWindow()
                 } label: {
-                    Label(l10n.text("Open Trajectory Inspector…", "打开历史轨迹检视器…"), systemImage: "clock.arrow.circlepath")
+                    Label("Open Trajectory Inspector…", systemImage: "clock.arrow.circlepath")
                 }
 
                 Button {
                     vm.openTraceFolder()
                 } label: {
-                    Label(l10n.text("Reveal Trajectories in Finder", "在 Finder 中显示轨迹目录"), systemImage: "folder")
+                    Label("Reveal Trajectories in Finder", systemImage: "folder")
                 }
 
                 Button {
                     vm.openBridgeLog()
                 } label: {
-                    Label(l10n.text("View Bridge Logs", "查看 Bridge 运行日志"), systemImage: "doc.text")
+                    Label("View Bridge Logs", systemImage: "doc.text")
                 }
 
                 Divider()
-
-                Menu {
-                    ForEach(AppLanguage.allCases) { lang in
-                        Button {
-                            l10n.language = lang
-                        } label: {
-                            if l10n.language == lang {
-                                Label(lang.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(lang.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    Label(l10n.text("Language (语言)", "语言 (Language)"), systemImage: "globe")
-                }
 
                 Button {
                     vm.toggleLoginItem()
                 } label: {
                     Label(
                         vm.loginItemEnabled
-                            ? l10n.text("Disable Launch at Login", "取消登录时自动启动")
-                            : l10n.text("Enable Launch at Login", "开启登录时自动启动"),
+                            ? "Disable Launch at Login"
+                            : "Enable Launch at Login",
                         systemImage: vm.loginItemEnabled ? "checkmark.circle.fill" : "sunrise"
                     )
                 }
@@ -1466,27 +1422,27 @@ struct BridgePopoverView: View {
                         vm.reopenOnboarding()
                     }
                 } label: {
-                    Label(l10n.text("Setup Checklist / Onboarding…", "初始化配置向导…"), systemImage: "checklist")
+                    Label("Setup Checklist / Onboarding…", systemImage: "checklist")
                 }
 
                 Button {
                     vm.runPrivilegedRouteScript(action: "bootstrap")
                 } label: {
-                    Label(l10n.text("One-Click Setup (CA & Route)…", "一键初始化证书与系统分流…"), systemImage: "wand.and.stars")
+                    Label("One-Click Setup (CA & Route)…", systemImage: "wand.and.stars")
                 }
 
                 if (vm.status?.boot_route_daemon_installed == true) || (vm.status?.system_route_installed == true) || (vm.status?.route_watchdog_ready == true) {
                     Button {
                         vm.runPrivilegedRouteScript(action: "off")
                     } label: {
-                        Label(l10n.text("Disable Route & Watchdog…", "卸载系统路由与按需守护…"), systemImage: "network.slash")
+                        Label("Disable Route & Watchdog…", systemImage: "network.slash")
                     }
                 }
 
                 Button(role: .destructive) {
                     vm.runPrivilegedRouteScript(action: "uninstall")
                 } label: {
-                    Label(l10n.text("Full Uninstall (Remove Local CA)…", "彻底卸载（含移除本地根证书）…"), systemImage: "trash")
+                    Label("Full Uninstall (Remove Local CA)…", systemImage: "trash")
                 }
 
                 Divider()
@@ -1495,7 +1451,7 @@ struct BridgePopoverView: View {
                     vm.stopOwnedBridgeDaemon()
                     NSApplication.shared.terminate(nil)
                 } label: {
-                    Label(l10n.text("Quit SkyBridge", "退出 SkyBridge"), systemImage: "power")
+                    Label("Quit SkyBridge", systemImage: "power")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
