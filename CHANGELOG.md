@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Limit standalone requests to close one tab to one Command-W attempt per task, even across retries and method corrections. Block other input rather than risking additional closes.
+
 - Open Settings with Command-comma or from the SkyBridge menu to manage launch at login and on-device voice input. Restart SkyBridge to apply voice changes.
 
 - The Mac app now uses English throughout. Removed the language switch from onboarding and the menu bar.

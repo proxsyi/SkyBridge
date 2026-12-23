@@ -66,6 +66,7 @@ pub struct OgTurnStreamer {
     command_times: Arc<TurnCommandTimes>,
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
+    policy: crate::guardian::TaskInputPolicy,
     sealed: bool,
 }
 
@@ -75,6 +76,7 @@ impl OgTurnStreamer {
         Self {
             abort_epoch: handle.inner.abort_epoch(),
             guardian: None,
+            policy: Default::default(),
             sealed: false,
             handle,
             capture_ntp_ms,
@@ -98,9 +100,25 @@ impl OgTurnStreamer {
         capture_ntp_ms: i64,
         guardian: Arc<dyn crate::guardian::Guardian>,
     ) -> Self {
-        let mut turn = Self::new(handle, capture_ntp_ms);
-        turn.guardian = Some(guardian);
-        turn
+        Self::for_task(handle, capture_ntp_ms, Default::default(), Some(guardian))
+    }
+
+    /// Apply the task's local limits before optional per-turn Guardian review.
+    pub fn for_task(
+        handle: SessionHandle,
+        capture_ntp_ms: i64,
+        policy: crate::guardian::TaskInputPolicy,
+        guardian: Option<Arc<dyn crate::guardian::Guardian>>,
+    ) -> Self {
+        Self {
+            policy,
+            guardian,
+            ..Self::new(handle, capture_ntp_ms)
+        }
+    }
+
+    fn requires_complete_lines(&self) -> bool {
+        self.policy.restricted() || self.guardian.is_some()
     }
 
     pub fn capture_ntp_ms(&self) -> i64 {
@@ -166,7 +184,7 @@ impl OgTurnStreamer {
             return Ok(0);
         }
         let mut updates_sent = 0usize;
-        if self.guardian.is_some() {
+        if self.requires_complete_lines() {
             // A dropped review future or failed write must not reopen the suffix.
             self.sealed = true;
             anyhow::ensure!(
@@ -185,7 +203,7 @@ impl OgTurnStreamer {
             updates_sent += self.flush_complete_line(&line).await?;
         }
 
-        if self.guardian.is_none() {
+        if !self.requires_complete_lines() {
             updates_sent += self.pump_live_typing_partial().await?;
         }
         self.sealed = false;
@@ -294,6 +312,7 @@ impl OgTurnStreamer {
                 if payloads.is_empty() {
                     return Ok(0);
                 }
+                self.policy.check_line(raw_line, &payloads)?;
                 if let Some(guardian) = &self.guardian {
                     crate::guardian::check(
                         &self.handle,
@@ -302,6 +321,12 @@ impl OgTurnStreamer {
                         &payloads,
                     )
                     .await?;
+                }
+                if self.policy.restricted() {
+                    // Review can take seconds. Check known held input afterwards:
+                    // an inherited Shift could turn Command-W into a window close.
+                    let held = self.handle.inner.last_held_modifiers.lock().await;
+                    anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
                 }
                 let mut updates = Vec::with_capacity(payloads.len());
                 for payload in payloads {
@@ -357,7 +382,7 @@ impl OgTurnStreamer {
             && (!self.line_buf.trim().is_empty() || self.active_typing_id.is_some())
         {
             let trailing = std::mem::take(&mut self.line_buf);
-            if self.guardian.is_none()
+            if !self.requires_complete_lines()
                 && self.active_typing_id.is_none()
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
             {

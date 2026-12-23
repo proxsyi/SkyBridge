@@ -119,6 +119,7 @@ Scale dy magnitude to the user's wording: a small nudge is dy ~120; "a lot"/"way
 Verify scroll direction from the next screenshot before deciding to reverse it: a single scroll step followed by a screenshot showing it was wrong is the only reliable way to confirm which way the view actually moved. Do not flip direction again after only one step; reversing repeatedly without checking the result wastes turns and can undo correct progress.
 Keyboard:
 hold command|shift|option|control | press KEY | release
+Close one tab: only if the intended app is focused with multiple visible tabs, use press cmd+w once. Never retry, click or guess. Stop if unsure. Verify before finish.
 text LITERAL (focused app; no wrapping quotes, JSON strings are decoded)
 hotkey NAME (enabled symbolic hotkeys only)
 Timing and control:
