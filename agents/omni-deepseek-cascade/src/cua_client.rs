@@ -215,17 +215,94 @@ tokio::task_local! {
     static READING_ERROR_BODY: std::sync::Arc<tokio::sync::Notify>;
 }
 
+/// Never retry a timeout: the provider may still be working and a stream may
+/// already have dispatched actions. Only these fixed messages reach the peer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InferenceTimeout {
+    First,
+    Idle,
+    Total,
+}
+
+impl InferenceTimeout {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::First => "Model timed out before first output.",
+            Self::Idle => "Model output stalled.",
+            Self::Total => "Model request timed out.",
+        }
+    }
+}
+
+impl std::fmt::Display for InferenceTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for InferenceTimeout {}
+
+pub(crate) struct InferenceWindow {
+    deadline: tokio::time::Instant,
+    limit: tokio::time::Instant,
+    reason: InferenceTimeout,
+}
+
+impl InferenceWindow {
+    pub(crate) fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            deadline: now + Duration::from_secs(50),
+            limit: now + Duration::from_secs(60),
+            reason: InferenceTimeout::First,
+        }
+    }
+
+    // Arm the next idle wait after delivery. Never drop an in-flight Guardian
+    // review or command send to enforce an upstream read deadline.
+    pub(crate) fn delivered(&mut self, delta: &str) {
+        if !delta.trim().is_empty() {
+            let idle = tokio::time::Instant::now() + Duration::from_secs(12);
+            (self.deadline, self.reason) = if idle < self.limit {
+                (idle, InferenceTimeout::Idle)
+            } else {
+                (self.limit, InferenceTimeout::Total)
+            };
+        }
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(self.reason.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn wait<F: std::future::Future>(&self, io: F) -> Result<F::Output> {
+        self.check()?;
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(self.deadline) => Err(self.reason.into()),
+            result = io => {
+                self.check()?;
+                Ok(result)
+            }
+        }
+    }
+}
+
 /// Only cancellation returns None; unreadable error bodies still use the HTTP status.
 pub(crate) async fn read_error_body(
     response: reqwest::Response,
     cancel: &CancellationToken,
-) -> Option<String> {
+    window: &InferenceWindow,
+) -> Result<Option<String>> {
     #[cfg(test)]
     let _ = READING_ERROR_BODY.try_with(|signal| signal.notify_one());
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        body = response.text() => Some(body.unwrap_or_default()),
+        _ = cancel.cancelled() => Ok(None),
+        body = window.wait(response.text()) => Ok(Some(body?.unwrap_or_default())),
     }
 }
 
@@ -741,6 +818,70 @@ pub fn sanitize_host_session_context(ctx: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inference_stall_before_headers_is_not_retryable() {
+        let err = delayed_provider(None, 51).await.unwrap_err();
+        assert!(!err.is::<RetryableRequestError>());
+        assert_eq!(err.to_string(), "Model timed out before first output.");
+    }
+
+    #[tokio::test]
+    async fn inference_stall_allows_slow_first_output() {
+        let body = concat!(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"finish\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        );
+        let reply = delayed_provider(Some(body), 39).await.unwrap();
+        assert!(matches!(reply, CuaStreamOutcome::Completed { raw_content, .. } if raw_content == "finish"));
+    }
+
+    async fn delayed_provider(body: Option<&str>, delay: u64) -> Result<CuaStreamOutcome> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let client = match body {
+            Some(_) => CuaClient::Anthropic(AnthropicCuaClient::with_params(
+                url, Default::default(), "fixture".into(),
+            )?),
+            None => CuaClient::OpenAiCompat(DeepSeekCuaClient::with_params(
+                url, Default::default(), "fixture".into(),
+            )?),
+        };
+        let frame = CuaFrameInput {
+            width: 640,
+            height: 360,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![],
+        };
+        let mut sink = FnDeltaSink(|_: &str| Ok(()));
+        let turn = client.stream_turn_with_thinking(
+            1, &frame, vec![json!({"role":"user", "content":"test"})], false,
+            CancellationToken::new(), &mut sink,
+        );
+        tokio::pin!(turn);
+        let request = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 1]).await.unwrap();
+            socket
+        };
+        let mut socket = tokio::select! {
+            result = &mut turn => panic!("unexpected early result: {result:?}"),
+            socket = timeout(Duration::from_secs(5), request) => socket.unwrap(),
+        };
+        // Advance only after the request arrives; don't auto-advance through socket I/O.
+        pause();
+        advance(Duration::from_secs(delay)).await;
+        resume();
+        if let Some(body) = body {
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            socket.write_all(reply.as_bytes()).await?;
+        }
+        timeout(Duration::from_secs(2), turn).await.expect("provider wait exceeded deadline")
+    }
 
     #[tokio::test]
     async fn openrouter_cancels_stalled_error_body() {

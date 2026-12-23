@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop custom model tasks on first-output or mid-stream timeouts instead of retrying a stalled request or waiting through keepalives. Report the failure, discard unfinished commands and request input cleanup without replaying actions.
+
 - Extend the single-tab limit to standalone counted tab closes, arrow presses, up/down line movements and left clicks at the current pointer. Command-W counts once and a double click counts twice. Attempts remain spent across retries and steering, even without a result. This does not verify effects or cover compound instructions, named click targets or native passthrough.
 
 - After a direct app switch, the bundled Mac helper checks focus for 1.5 seconds. If it detects a switch away or cannot verify focus, it reports failure without taking focus back. Already-focused apps and Command-Tab requests skip this check.

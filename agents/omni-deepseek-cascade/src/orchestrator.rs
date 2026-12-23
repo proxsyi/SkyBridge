@@ -1,7 +1,7 @@
 use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
-    CuaStreamOutcome, DeepSeekTurnTelemetry, RetryableRequestError, EMPTY_REPLY_NOTICE,
+    CuaStreamOutcome, DeepSeekTurnTelemetry, InferenceTimeout, RetryableRequestError, EMPTY_REPLY_NOTICE,
     REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
@@ -690,7 +690,10 @@ impl SessionOrchestrator {
                     "focus_guardian" => "Guardian cannot authorize app activation.",
                     "focus_failed" => "Could not verify app focus.",
                     "draft_intent_failed" => "Could not verify draft intent.",
-                    "model_turn_failed" => "Model request failed.",
+                    "model_turn_failed" => match err.downcast_ref::<InferenceTimeout>() {
+                        Some(timeout) => timeout.message(),
+                        None => "Model request failed.",
+                    },
                     "command_send_failed" => "Command delivery failed.",
                     "task_update_failed" => "Task update failed.",
                     _ => "Task failed.",
@@ -1024,6 +1027,10 @@ impl SessionOrchestrator {
                     }
                     turn_log.outcome = "failed";
                     self.clean_up_failed_turn(cleanup).await;
+                    if let Some(timeout) = err.downcast_ref::<InferenceTimeout>() {
+                        warn!(session_id = %self.session_id, task_id, turn = turn_index,
+                            phase = ?timeout, "model inference timed out");
+                    }
                     return Err(("model_turn_failed", err));
                 }
             };
