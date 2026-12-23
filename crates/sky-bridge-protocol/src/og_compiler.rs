@@ -65,6 +65,8 @@ pub struct OgTurnStreamer {
     turn_prefix: String,
     command_times: Arc<TurnCommandTimes>,
     abort_epoch: u64,
+    guardian: Option<Arc<dyn crate::guardian::Guardian>>,
+    sealed: bool,
 }
 
 impl OgTurnStreamer {
@@ -72,6 +74,8 @@ impl OgTurnStreamer {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         Self {
             abort_epoch: handle.inner.abort_epoch(),
+            guardian: None,
+            sealed: false,
             handle,
             capture_ntp_ms,
             line_buf: String::new(),
@@ -85,6 +89,18 @@ impl OgTurnStreamer {
             turn_prefix: format!("cmd_{short}"),
             command_times: Arc::default(),
         }
+    }
+
+    /// Review each compiled line before dispatch. Guarded text is never streamed
+    /// as partial keystrokes. On error, abort the turn using `abort_on_failure`.
+    pub fn guarded(
+        handle: SessionHandle,
+        capture_ntp_ms: i64,
+        guardian: Arc<dyn crate::guardian::Guardian>,
+    ) -> Self {
+        let mut turn = Self::new(handle, capture_ntp_ms);
+        turn.guardian = Some(guardian);
+        turn
     }
 
     pub fn capture_ntp_ms(&self) -> i64 {
@@ -145,10 +161,19 @@ impl OgTurnStreamer {
 
     /// Feed an incremental SSE `delta.content` string chunk and immediately stream any `begin`/`delta`/`ready` updates.
     pub async fn push_delta(&mut self, chunk: &str) -> Result<usize> {
+        anyhow::ensure!(!self.sealed, "guarded turn stopped");
         if chunk.is_empty() || self.interrupted() {
             return Ok(0);
         }
         let mut updates_sent = 0usize;
+        if self.guardian.is_some() {
+            // A dropped review future or failed write must not reopen the suffix.
+            self.sealed = true;
+            anyhow::ensure!(
+                self.line_buf.len().saturating_add(chunk.len()) <= 65536,
+                "guarded input too large"
+            );
+        }
         self.line_buf.push_str(chunk);
 
         while let Some(nl_pos) = self.line_buf.find('\n') {
@@ -160,7 +185,10 @@ impl OgTurnStreamer {
             updates_sent += self.flush_complete_line(&line).await?;
         }
 
-        updates_sent += self.pump_live_typing_partial().await?;
+        if self.guardian.is_none() {
+            updates_sent += self.pump_live_typing_partial().await?;
+        }
+        self.sealed = false;
         Ok(updates_sent)
     }
 
@@ -266,6 +294,15 @@ impl OgTurnStreamer {
                 if payloads.is_empty() {
                     return Ok(0);
                 }
+                if let Some(guardian) = &self.guardian {
+                    crate::guardian::check(
+                        &self.handle,
+                        self.abort_epoch,
+                        guardian.as_ref(),
+                        &payloads,
+                    )
+                    .await?;
+                }
                 let mut updates = Vec::with_capacity(payloads.len());
                 for payload in payloads {
                     let command_id = self.alloc_command_id();
@@ -315,11 +352,13 @@ impl OgTurnStreamer {
     }
 
     pub async fn finish_with_timeout(mut self, timeout: Duration) -> Result<OgTurnSummary> {
+        anyhow::ensure!(!self.sealed, "guarded turn stopped");
         if !self.interrupted()
             && (!self.line_buf.trim().is_empty() || self.active_typing_id.is_some())
         {
             let trailing = std::mem::take(&mut self.line_buf);
-            if self.active_typing_id.is_none()
+            if self.guardian.is_none()
+                && self.active_typing_id.is_none()
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
             {
                 if self.flush_complete_line(&trailing).await.is_err() {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Rust protocol SDK now offers optional pre-dispatch review for streamed command turns. Guarded typing waits for a complete line. Only explicit approval permits dispatch; this does not enable a reviewer in the app.
+
 - The agent now stops processing a model reply at the first command that fails to parse. For example, a malformed move no longer lets a later click run at the old pointer location. Earlier actions are not undone.
 
 - Local speech now queues at most 100 audio chunks or two seconds of PCM. If recognition falls behind, the bridge drops buffered speech and waits for a pause rather than acting on a sentence fragment.

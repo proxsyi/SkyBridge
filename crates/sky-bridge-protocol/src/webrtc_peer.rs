@@ -73,6 +73,7 @@ pub(crate) struct SessionInner {
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
     abort_epoch: AtomicU64,
+    abort_notice: Notify,
     pub(crate) last_held_modifiers: Mutex<Vec<String>>,
     /// Latest `hold` or `drag` command sent without a later `release`. Kept after the client
     /// confirms it, because `held_modifiers` may not list mouse buttons or ordinary keys.
@@ -259,6 +260,13 @@ impl SessionInner {
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         self.send_for_turn(updates, wait_for_results, times, None)
             .await
+    }
+
+    pub(crate) async fn wait_for_turn_end(&self, epoch: u64) {
+        let aborted = self.abort_notice.notified();
+        if self.abort_epoch() == epoch {
+            let _ = self.until_stopped(aborted).await;
+        }
     }
 
     pub(crate) fn abort_epoch(&self) -> u64 {
@@ -486,6 +494,7 @@ impl SessionInner {
             let mut pending = self.pending_batches.lock().await;
             // Claim pending terminals before queuing their cancellations.
             self.abort_epoch.fetch_add(1, Ordering::AcqRel);
+            self.abort_notice.notify_waiters();
             let list: Vec<String> = begins.iter().cloned().collect();
             begins.clear();
             pending.clear();
@@ -1052,6 +1061,7 @@ pub async fn accept_webrtc_session(
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
         abort_epoch: AtomicU64::new(0),
+        abort_notice: Notify::new(),
         last_held_modifiers: Mutex::new(Vec::new()),
         open_press: StdMutex::new(None),
         tasks: Mutex::new(task_store),
@@ -1915,6 +1925,7 @@ mod session_end_tests {
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
             abort_epoch: AtomicU64::new(0),
+            abort_notice: Notify::new(),
             last_held_modifiers: Mutex::new(Vec::new()),
             open_press: StdMutex::new(None),
             tasks: Mutex::new(TaskStateStore::new_with_checkpoint(None, None)),
@@ -1924,6 +1935,118 @@ mod session_end_tests {
             closed: AtomicBool::new(false),
         });
         inner
+    }
+
+    struct TestGuardian(crate::guardian::Decision);
+
+    #[async_trait::async_trait]
+    impl crate::guardian::Guardian for TestGuardian {
+        async fn review(&self, commands: &[crate::CommandPayload]) -> crate::guardian::Decision {
+            assert_eq!(
+                commands,
+                &[crate::CommandPayload::Text { text: "abc".into() }]
+            );
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn guardian_blocks_partial_typing_and_dependent_commands() {
+        use crate::guardian::Decision;
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn =
+            crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Block)));
+        assert_eq!(turn.push_delta("text ab").await.unwrap(), 0);
+        assert!(writes.try_recv().is_err());
+        assert!(turn.push_delta("c\nclick left\n").await.is_err());
+        assert!(turn.push_delta("click left\n").await.is_err());
+        assert!(turn.finish().await.is_err());
+        let start: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let end: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(start["type"], "computer.safety.started");
+        assert!(start["check_id"].is_string());
+        assert_eq!(end["type"], "computer.safety.finished");
+        assert_eq!(end["check_id"], start["check_id"]);
+        assert_eq!(end["outcome"], "block");
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn guardian_allows_only_complete_text_after_review() {
+        use crate::guardian::Decision;
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn =
+            crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Allow)));
+        turn.push_delta("text a").await.unwrap();
+        assert!(writes.try_recv().is_err());
+        assert_eq!(turn.push_delta("bc\n").await.unwrap(), 1);
+        let mut next =
+            || serde_json::from_str::<serde_json::Value>(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(next()["type"], "computer.safety.started");
+        assert_eq!(next()["outcome"], "allow");
+        let batch = next();
+        assert_eq!(batch["type"], "computer.commands");
+        assert_eq!(batch["updates"][0]["op"], "ready");
+        assert_eq!(batch["updates"][0]["command"]["text"], "abc");
+        assert!(writes.try_recv().is_err());
+        turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn guardian_pending_review_stops_on_abort() {
+        struct Pending(Notify);
+        #[async_trait::async_trait]
+        impl crate::guardian::Guardian for Pending {
+            async fn review(&self, _: &[crate::CommandPayload]) -> crate::guardian::Decision {
+                self.0.notify_one();
+                std::future::pending().await
+            }
+        }
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let reviewer = Arc::new(Pending(Notify::new()));
+        let mut turn = crate::OgTurnStreamer::guarded(handle.clone(), 10, reviewer.clone());
+        let mut send = Box::pin(turn.push_delta("click left\n"));
+        let started = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = &mut send => panic!("review ended before cancellation"),
+                _ = reviewer.0.notified() => writes.try_recv().unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        let start: serde_json::Value = serde_json::from_str(&started).unwrap();
+        assert_eq!(start["type"], "computer.safety.started");
+        handle.abort_in_flight().await.unwrap();
+        // Cancellation may discard the caller before it polls the abort notice.
+        drop(send);
+        assert!(turn.finish().await.is_err());
+        let finished = tokio::time::timeout(Duration::from_secs(1), writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let end: serde_json::Value = serde_json::from_str(&finished).unwrap();
+        assert_eq!(end["type"], "computer.safety.finished");
+        assert_eq!(end["check_id"], start["check_id"]);
+        assert_eq!(end["outcome"], "cancelled");
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
     }
 
     #[tokio::test]
