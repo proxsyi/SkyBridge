@@ -195,7 +195,10 @@ impl<'a> Profile<'a> {
         }
     }
 
-    fn agent_config(
+    /// Build the same `AgentServerConfig` a session on this profile would use. Exposed
+    /// crate-wide so the admin API's capability check reuses this exact construction
+    /// (and `model_check::check_model`) instead of duplicating it.
+    pub(crate) fn agent_config(
         &self,
         speech_url: Option<&str>,
         guardian_url: Option<&str>,

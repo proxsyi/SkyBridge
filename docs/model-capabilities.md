@@ -52,3 +52,15 @@ The exit code is 0 only for a complete reply that passes Model answers, Vision a
 | Actions | Text commands, one per line, checked by SkyBridge. The provider's own tool calls are not used. | Same |
 
 Token counts are requested from `dashscope`, `openai`, `gemini`, `deepseek` and `openrouter`. They are not requested from `local` or `openai-compatible` servers, because some reject settings they do not know, but they are used if sent. Anthropic always sends them.
+
+## Through the bundled bridge's admin status
+
+The bundled `sky-bridge` daemon exposes this same check over its local admin API (`127.0.0.1:8766` by default, already used by the SwiftUI menu bar app — no new unauthenticated network surface, no new listener, and existing admin access boundaries are unchanged). It reuses `check_model` exactly as above; nothing here reimplements the check.
+
+- `GET /admin/v1/capabilities` — **always automatic, never makes a network request.** Reports whether a check could be run right now (`available`), the configured model name if so, a plain `reason` if not, and the `last_check` result if one has ever been run (`null` otherwise). Polling this endpoint, including repeatedly, never contacts the model.
+- `POST /admin/v1/capabilities/check` — **the only way a check actually runs, and only when explicitly called.** It is never triggered by a status poll, a mode switch, startup, or any other automatic path. On success it caches the result (visible on the next `GET`) and returns it immediately; the cache only changes when this endpoint is called again.
+
+This only has something to check when SkyBridge itself is routing to a known custom model profile — the bridge's own loopback adapter at `http://127.0.0.1:<port>/p/<model>/v1`, which is the one case where SkyBridge holds a model name it can build a request for. It fails closed with a clear `reason` (and `POST` responds `409 Conflict`, never silently as if checked) for:
+
+- **Official passthrough** — there is no custom model configured at all.
+- **A generic custom upstream** — a `Custom` mode URL that isn't one of SkyBridge's own model profiles (for example, a separate custom Agent Server you are only forwarding to). SkyBridge does not know that server's model name and cannot build a check for it.

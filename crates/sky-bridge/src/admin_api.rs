@@ -17,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sky_bridge_agent_server::model_check;
 use sky_bridge_protocol::RunningSplitProxy;
 use sky_bridge_server_kit::{unix_now_ms, ResourceSample, ResourceSampler};
 use std::collections::HashSet;
@@ -181,6 +182,36 @@ pub struct BridgeControlState {
     pub probe_client: reqwest::Client,
     pub trace_dir: PathBuf,
     pub resources: std::sync::Mutex<ResourceSampler>,
+    /// Last on-demand model-capability check result, if one has ever been run.
+    /// Never populated automatically by a status poll; only `handle_capabilities_check` sets it.
+    pub capability_check: Mutex<Option<CapabilityCheckRecord>>,
+}
+
+/// Cached result of the last on-demand capability check for the configured custom
+/// model. Built from the same `AgentServerConfig` a real session on that profile
+/// would use, and checked with `model_check::check_model` (never reimplemented here).
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityCheckRecord {
+    pub checked_at_unix_ms: u64,
+    pub model: String,
+    pub upstream_url: String,
+    pub passed: bool,
+    pub report: String,
+}
+
+/// The configured custom model profile to check, or a plain reason there is none:
+/// official passthrough (no model at all) or a generic custom upstream that isn't
+/// a SkyBridge loopback model profile (no model name SkyBridge itself can check).
+fn configured_capability_subject(
+    mode: BridgeRoutingMode,
+    upstream_url: &str,
+) -> Result<crate::profile_adapter::Profile<'_>, &'static str> {
+    if mode != BridgeRoutingMode::Custom {
+        return Err("Official passthrough is active; there is no custom model to check.");
+    }
+    crate::profile_adapter::Profile::parse(upstream_url).ok_or(
+        "The configured custom upstream is not a SkyBridge model profile; nothing to check.",
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +236,8 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
         .route("/admin/v1/switch", post(handle_switch))
         .route("/admin/v1/presets", post(handle_presets))
         .route("/admin/v1/open-client", post(handle_open_skydive))
+        .route("/admin/v1/capabilities", get(handle_capabilities_status))
+        .route("/admin/v1/capabilities/check", post(handle_capabilities_check))
         .route("/admin/v1/trajectories", get(handle_list_trajectories))
         .route(
             "/admin/v1/trajectories/{folder}",
@@ -494,6 +527,87 @@ async fn handle_presets(
             "presets": cfg.presets,
         })),
     )
+}
+
+/// Status poll: whether a capability check could be run right now (and for which
+/// model), plus the last cached result. Never runs a check itself — no network cost.
+async fn handle_capabilities_status(
+    State(state): State<Arc<BridgeControlState>>,
+) -> impl IntoResponse {
+    let (mode, upstream_url) = {
+        let g = state.target.read().unwrap();
+        (g.mode, g.upstream_url.clone())
+    };
+    let subject = configured_capability_subject(mode, &upstream_url);
+    let (available, reason, model) = match &subject {
+        Ok(profile) => match profile.agent_config(None, None) {
+            Ok(cfg) => (true, None, Some(cfg.cua_model)),
+            Err(err) => (false, Some(err.to_string()), None),
+        },
+        Err(reason) => (false, Some((*reason).to_owned()), None),
+    };
+    let last_check = state.capability_check.lock().await.clone();
+    Json(json!({
+        "ok": true,
+        "available": available,
+        "model": model,
+        "reason": reason,
+        "last_check": last_check,
+    }))
+}
+
+/// Explicit on-demand trigger: builds the same `AgentServerConfig` a real session on
+/// the configured model profile would use, then checks it with the existing
+/// `model_check::check_model` (never reimplemented here). Fails closed with a clear
+/// reason for official passthrough or a custom upstream with no known model.
+async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>) -> Response {
+    let (mode, upstream_url) = {
+        let g = state.target.read().unwrap();
+        (g.mode, g.upstream_url.clone())
+    };
+    let profile = match configured_capability_subject(mode, &upstream_url) {
+        Ok(profile) => profile,
+        Err(reason) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": reason })),
+            )
+                .into_response();
+        }
+    };
+    let config = match profile.agent_config(None, None).and_then(|cfg| {
+        cfg.validate()?;
+        Ok(cfg)
+    }) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let model = config.cua_model.clone();
+    let (report, passed) = match model_check::check_model(&config).await {
+        Ok(result) => result,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let record = CapabilityCheckRecord {
+        checked_at_unix_ms: unix_now_ms(),
+        model,
+        upstream_url,
+        passed,
+        report,
+    };
+    *state.capability_check.lock().await = Some(record.clone());
+    (StatusCode::OK, Json(json!({ "ok": true, "result": record }))).into_response()
 }
 
 fn remote_http_trace_base(state: &BridgeControlState) -> Option<String> {

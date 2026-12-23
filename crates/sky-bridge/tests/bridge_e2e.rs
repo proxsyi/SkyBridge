@@ -12,11 +12,34 @@ use sky_bridge_server_kit::{
     AdaptiveFrameSampler, AgentInputEvent, AgentKitBackend, AgentSessionContext, SkyBridgeAgent,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn capability_test_cli(temp_dir: &std::path::Path, upstream_url: Option<String>, mode: &str) -> BridgeCli {
+    BridgeCli {
+        split_tls_addr: "127.0.0.1:0".parse().unwrap(),
+        socks5_addr: None,
+        admin_addr: "127.0.0.1:0".parse().unwrap(),
+        upstream_url,
+        mode: Some(mode.to_owned()),
+        intercept_process: vec!["Skydive".into()],
+        cert_dir: Some(temp_dir.join("certs")),
+        init_certs: false,
+        route_watchdog: false,
+        watchdog_socket: temp_dir.join("unused_watchdog.sock"),
+        no_route_watchdog: true,
+        config_file: Some(temp_dir.join("bridge_config.json")),
+        app_support_dir: None,
+        no_vault_isolation: true,
+        skydive_app_path: None,
+        trace_dir: temp_dir.join("traces"),
+        json_logs: false,
+    }
+}
 
 /// Minimal custom Rust Agent implemented purely with `sky-bridge-server-kit`.
 struct MinimalCustomAgent {
@@ -308,6 +331,194 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
     assert_eq!(switch_off["ok"], true);
     assert_eq!(switch_off["active_vault_profile"], "official");
     assert!(!daemon.split_proxy.is_intercept_enabled());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Status polling never triggers a live check; an explicit POST does, reuses
+/// `model_check::check_model` against the configured model profile, and the
+/// result is cached for later status reads (not re-run).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_check_is_on_demand_and_cached_through_a_configured_model_profile() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sky_bridge_capability_ok_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let mock_app = axum::Router::new().route(
+        "/p/demo/v1/chat/completions",
+        axum::routing::post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let choice = json!({
+                    "message": {"content": "text 1\npress Down\n"},
+                    "finish_reason": "stop",
+                });
+                axum::Json(json!({"choices": [choice]}))
+            }
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let upstream_url = format!("http://{mock_addr}/p/demo/v1");
+    let daemon = start_bridge_daemon(capability_test_cli(&temp_dir, Some(upstream_url), "custom"))
+        .await
+        .unwrap();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let status0: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status0["ok"], true);
+    assert_eq!(status0["available"], true);
+    assert_eq!(status0["model"], "demo");
+    assert!(status0["last_check"].is_null());
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "polling status must never make a live model request"
+    );
+
+    let result: Value = http_client
+        .post(format!(
+            "http://{}/admin/v1/capabilities/check",
+            daemon.admin_addr
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["result"]["model"], "demo");
+    assert_eq!(result["result"]["passed"], false);
+    assert!(result["result"]["report"]
+        .as_str()
+        .unwrap()
+        .contains("Vision: no"));
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "the explicit trigger must make exactly one check"
+    );
+
+    let status1: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status1["last_check"]["passed"], false);
+    assert_eq!(status1["last_check"]["model"], "demo");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "re-reading status must reuse the cached result, not rerun the check"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Official passthrough has no custom model configured: the capability check must
+/// fail closed and clearly, never attempting a network call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_check_fails_closed_for_official_passthrough() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sky_bridge_capability_official_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let daemon = start_bridge_daemon(capability_test_cli(&temp_dir, None, "official"))
+        .await
+        .unwrap();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let status: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["available"], false);
+    assert!(status["model"].is_null());
+    assert!(status["reason"]
+        .as_str()
+        .unwrap()
+        .contains("passthrough"));
+    assert!(status["last_check"].is_null());
+
+    let resp = http_client
+        .post(format!(
+            "http://{}/admin/v1/capabilities/check",
+            daemon.admin_addr
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("passthrough"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// A generic custom upstream that isn't a SkyBridge model profile has no model
+/// SkyBridge itself can check: fail closed with a clear reason, same as official.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_check_fails_closed_for_a_generic_custom_upstream_without_a_known_model() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sky_bridge_capability_generic_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let daemon = start_bridge_daemon(capability_test_cli(
+        &temp_dir,
+        Some(format!("http://{addr}")),
+        "custom",
+    ))
+    .await
+    .unwrap();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let status: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["available"], false);
+    assert!(status["model"].is_null());
+    assert!(status["reason"].as_str().unwrap().contains("not a"));
+
+    let resp = http_client
+        .post(format!(
+            "http://{}/admin/v1/capabilities/check",
+            daemon.admin_addr
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
