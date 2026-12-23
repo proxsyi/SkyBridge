@@ -143,6 +143,7 @@ async fn handle_ces_telemetry(body: Bytes) -> impl IntoResponse {
 
 async fn handle_dynamic_signaling(
     State(state): State<BridgeGatewayState>,
+    peer: Option<axum::Extension<sky_bridge_protocol::proxy::SplitPeer>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
@@ -157,7 +158,7 @@ async fn handle_dynamic_signaling(
         if profile.verify().await.is_err() {
             return (StatusCode::SERVICE_UNAVAILABLE, "Profile model unavailable").into_response();
         }
-        let Ok(router) = profile.router(generation.clone()) else {
+        let Ok(router) = profile.router(generation.clone(), peer.map(|p| p.0)).await else {
             return (StatusCode::SERVICE_UNAVAILABLE, "Profile adapter unavailable").into_response();
         };
         {

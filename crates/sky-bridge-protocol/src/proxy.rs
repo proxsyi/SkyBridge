@@ -24,6 +24,14 @@ use crate::{GatewayConfig, SkyBridgeAgentBackend};
 // Darwin `libSystem.B.dylib` (`<libproc.h>` / `<sys/proc_info.h>`) FFI
 // ---------------------------------------------------------------------------
 
+/// Server-side socket metadata only. Port-based matching alone does not
+/// authenticate a client. No HTTP field or SOCKS route supplies this extension.
+#[derive(Clone, Copy)]
+pub struct SplitPeer {
+    pub pid: u32,
+    pub addr: SocketAddr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub pid: u32,
@@ -878,6 +886,17 @@ fn spawn_split_accept_loop(
                         %peer_addr,
                         "Local TLS route matched target app -> Skydive gateway"
                     );
+                    let router_c = match owner.as_ref() {
+                        Some(owner) if peer_addr.ip().is_loopback()
+                            && stream.local_addr().is_ok_and(|a| a.ip() == peer_addr.ip()) =>
+                        {
+                            router_c.layer(axum::Extension(SplitPeer {
+                                pid: owner.pid,
+                                addr: peer_addr,
+                            }))
+                        }
+                        _ => router_c,
+                    };
                     if let Err(e) = serve_tls_axum_stream(stream, tls_c, router_c).await {
                         let msg = e.to_string();
                         if msg.contains("unexpected end of file")
