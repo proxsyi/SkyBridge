@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The bundled Mac helper now recognizes an explicit app-focus/switch request ("open Hermes", "focus the Hermes app, please", "switch to TextEdit") and teaches the model the two blind mechanisms it has for reaching a named app (app-switcher chord, then Spotlight open/type-name/confirm), each as its own step so focus is rechecked before anything else. An ambiguous or partial app name (for example a second installed app whose name happens to start the same way) fails closed instead of silently matching the wrong running app. A trailing courtesy word ("...please.") no longer changes whether the request stays focus-only. Draft text is never treated as implicit authorization to press Return/Send; only an explicit send/submit instruction (or "press enter/return") allows it, even when the model batches several commands in one turn. [Scope and limits](README.md#named-app-input)
+
 - Limit standalone requests to close one tab to one Command-W attempt per task, even across retries and method corrections. Block other input rather than risking additional closes.
 
 - Open Settings with Command-comma or from the SkyBridge menu to manage launch at login and on-device voice input. Restart SkyBridge to apply voice changes.

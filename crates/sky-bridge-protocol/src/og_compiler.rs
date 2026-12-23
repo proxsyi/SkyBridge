@@ -67,6 +67,7 @@ pub struct OgTurnStreamer {
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     policy: crate::guardian::TaskInputPolicy,
+    target: Option<crate::named_app::Target>,
     sealed: bool,
 }
 
@@ -77,6 +78,7 @@ impl OgTurnStreamer {
             abort_epoch: handle.inner.abort_epoch(),
             guardian: None,
             policy: Default::default(),
+            target: None,
             sealed: false,
             handle,
             capture_ntp_ms,
@@ -118,7 +120,15 @@ impl OgTurnStreamer {
     }
 
     fn requires_complete_lines(&self) -> bool {
-        self.policy.restricted() || self.guardian.is_some()
+        self.policy.restricted() || self.guardian.is_some() || self.target.is_some()
+    }
+
+    /// Only the embedded same-Mac profile owns a local foreground observer.
+    /// Bind the turn's original request before accepting the first delta.
+    #[must_use]
+    pub fn with_local_target(mut self, goal: &str, frontmost: crate::named_app::Frontmost) -> Self {
+        self.target = Some(crate::named_app::Target::bind(goal, frontmost));
+        self
     }
 
     pub fn capture_ntp_ms(&self) -> i64 {
@@ -321,6 +331,12 @@ impl OgTurnStreamer {
                         &payloads,
                     )
                     .await?;
+                }
+                if let Some(target) = &mut self.target {
+                    anyhow::ensure!(
+                        target.admit(&payloads),
+                        crate::named_app::InputBlocked
+                    );
                 }
                 if self.policy.restricted() {
                     // Review can take seconds. Check known held input afterwards:

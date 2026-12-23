@@ -117,6 +117,29 @@ pub(crate) struct Profile<'a> {
     model: &'a str,
 }
 
+#[cfg(target_os = "macos")]
+fn frontmost() -> Option<(String, String)> {
+    unsafe extern "C" {
+        fn sky_frontmost(name: *mut u8, bundle: *mut u8, capacity: usize) -> bool;
+    }
+    let mut name = [0u8; 1024];
+    let mut bundle = [0u8; 1024];
+    // SAFETY: both buffers are writable for capacity bytes. The native side
+    // only ever writes a NUL-terminated string (or nothing on failure) and
+    // retains neither pointer past the call.
+    if !unsafe { sky_frontmost(name.as_mut_ptr(), bundle.as_mut_ptr(), name.len()) } {
+        return None;
+    }
+    let decode = |buf: &[u8]| {
+        std::ffi::CStr::from_bytes_until_nul(buf)
+            .ok()?
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    };
+    Some((decode(&name)?, decode(&bundle)?))
+}
+
 impl<'a> Profile<'a> {
     pub(crate) fn parse(url: &'a str) -> Option<Self> {
         let base = url.trim_end_matches('/');
@@ -232,7 +255,16 @@ impl<'a> Profile<'a> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = sky_bridge_agent_server::build_gateway_config(&config);
-        let backend = Backend(generation, CascadeOrchestratorBackend::new(config)?);
+        let agent = CascadeOrchestratorBackend::new(config)?;
+        // Only the packaged daemon shares the native client's desktop. This
+        // boundary is independent of voice availability and Guardian opt-in.
+        #[cfg(target_os = "macos")]
+        let agent = if std::env::current_exe()?.ends_with("Contents/Helpers/sky-bridge") {
+            agent.with_frontmost(frontmost)
+        } else {
+            agent
+        };
+        let backend = Backend(generation, agent);
         Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
     }
 }

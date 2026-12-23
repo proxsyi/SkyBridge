@@ -64,6 +64,12 @@ Check a compatible model before giving it a task. Replace the URL and model ID w
 - **Trajectory Inspector** — Review saved sessions by frame, action, prompt and timing. An empty list is normal without recorded traces. Opening the inspector does not start recording.
 - **Guardian** — Optional command review is off by default. It can block a command, but a request for confirmation does not open an approval dialog. [How review works](docs/openai-compatible.md#optional-guardian)
 
+### Named-app input
+
+On saved local single-model profiles, the bundled Mac helper recognizes an explicit app destination ("open Hermes", "focus the Hermes app", "switch to TextEdit", "in the TextEdit app, type hello") and checks the frontmost app before letting keyboard input, clicks or drags through for it. An unmarked or partial name (anything that isn't exactly a known app, or doesn't end at a clear `app`/`application` marker) is never guessed at; it fails closed rather than matching a shorter, wrong app. A trailing courtesy word ("...please.") does not change whether a request is focus-only.
+
+A focus-only request (no further action asked) may reach the app only through the macOS app-switcher chord or, if that can't reach it, Spotlight open + typing the exact app name + confirm — each its own turn so focus is rechecked first; nothing else is allowed. A request naming an app plus more to do (type, click) still requires the frontmost app to already match before that further input is allowed. Typing a draft is never itself authorization to send it: Return/Enter and other submit actions are blocked unless the request explicitly says to send, submit, or press enter/return, even when several commands are batched in one turn. This guard does not cover standalone servers, simulators or native passthrough, and cannot control which macOS Space ends up active after a switch.
+
 ### Recording and diagnostics
 
 The standalone agent records only when configured with `--trace-dir` or `SKY_BRIDGE_TRACE_DIR`. `--no-model-trace` overrides both. Saved traces may include unredacted screens and model traffic. New recordings exclude audio; older traces may contain microphone audio or spoken replies. Review files before sharing them.

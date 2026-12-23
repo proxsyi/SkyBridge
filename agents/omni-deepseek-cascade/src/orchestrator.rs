@@ -15,6 +15,7 @@ use sky_bridge_protocol::{
     BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
+use sky_bridge_protocol::named_app::Frontmost;
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
@@ -35,6 +36,7 @@ pub struct CascadeOrchestratorBackend {
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
+    frontmost: Option<Frontmost>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -51,7 +53,15 @@ impl CascadeOrchestratorBackend {
             cua,
             sampler,
             spoken_intent: Arc::new(StopPhraseClassifier),
+            frontmost: None,
         })
+    }
+
+    /// Only the embedded same-Mac profile owns a local foreground observer.
+    #[must_use]
+    pub fn with_frontmost(mut self, observer: Frontmost) -> Self {
+        self.frontmost = Some(observer);
+        self
     }
 
     /// Override final transcript classification for sessions on this backend.
@@ -88,6 +98,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.cua.clone(),
             self.sampler.clone(),
             self.spoken_intent.clone(),
+            self.frontmost,
         )?;
         info!(
             stage = "session_initialized",
@@ -228,6 +239,7 @@ pub struct SessionOrchestrator {
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
+    frontmost: Option<Frontmost>,
     // A replacement must not start dispatching while steering stops the prior run.
     run_start: Mutex<()>,
     state: Mutex<OrchestratorState>,
@@ -269,6 +281,7 @@ impl SessionOrchestrator {
             cua,
             sampler,
             Arc::new(StopPhraseClassifier),
+            None,
         )
     }
 
@@ -280,6 +293,7 @@ impl SessionOrchestrator {
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
         spoken_intent: Arc<dyn SpokenIntentClassifier>,
+        frontmost: Option<Frontmost>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -323,6 +337,7 @@ impl SessionOrchestrator {
             guardian,
             tracer,
             spoken_intent,
+            frontmost,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
@@ -810,6 +825,9 @@ impl SessionOrchestrator {
                 .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
             let mut streamer =
                 OgTurnStreamer::for_task(self.handle.clone(), capture, policy, reviewer);
+            if let Some(frontmost) = self.frontmost {
+                streamer = streamer.with_local_target(&current_subgoal, frontmost);
+            }
             if cancel.is_cancelled() {
                 return Ok(());
             }
