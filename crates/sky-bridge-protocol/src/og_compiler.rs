@@ -135,14 +135,23 @@ impl OgTurnStreamer {
     /// A fallback picture can guide planning but cannot validate a prior edit.
     #[must_use]
     pub fn with_local_observation(
-        mut self,
+        self,
         goal: &str,
         frontmost: crate::named_app::Frontmost,
         post_execution: Option<i64>,
     ) -> Self {
+        let request = crate::named_app::LocalRequest::from_rules(goal, frontmost);
+        self.with_local_request(&request, post_execution)
+    }
+
+    #[must_use]
+    pub fn with_local_request(
+        mut self,
+        request: &crate::named_app::LocalRequest,
+        post_execution: Option<i64>,
+    ) -> Self {
         self.target = Some(crate::named_app::Target::bind(
-            goal,
-            frontmost,
+            request,
             &self.policy.local_input,
             self.abort_epoch,
             post_execution.is_some_and(|limit| self.capture_ntp_ms > limit),

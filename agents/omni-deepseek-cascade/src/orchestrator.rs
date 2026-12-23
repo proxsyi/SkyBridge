@@ -15,7 +15,7 @@ use sky_bridge_protocol::{
     BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
-use sky_bridge_protocol::named_app::Frontmost;
+use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
@@ -29,6 +29,12 @@ use tracing::{debug, info, trace, warn};
 
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
 
+#[derive(Clone)]
+struct LocalChecks {
+    frontmost: Frontmost,
+    classifier: Arc<dyn DraftClassifier>,
+}
+
 /// `SkyBridgeAgentBackend` with one main vision model, built on `sky-bridge-server-kit`
 /// (100% decoupled from the `sky-bridge` proxy).
 pub struct CascadeOrchestratorBackend {
@@ -36,7 +42,7 @@ pub struct CascadeOrchestratorBackend {
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
-    frontmost: Option<Frontmost>,
+    local_checks: Option<LocalChecks>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -53,14 +59,27 @@ impl CascadeOrchestratorBackend {
             cua,
             sampler,
             spoken_intent: Arc::new(StopPhraseClassifier),
-            frontmost: None,
+            local_checks: None,
         })
     }
 
     /// Only the embedded same-Mac profile owns a local foreground observer.
     #[must_use]
-    pub fn with_frontmost(mut self, observer: Frontmost) -> Self {
-        self.frontmost = Some(observer);
+    pub fn with_frontmost(self, observer: Frontmost) -> Self {
+        self.with_local_classifier(observer, Arc::new(DraftRules))
+    }
+
+    /// Replace draft interpretation without replacing the same-host input guard.
+    #[must_use]
+    pub fn with_local_classifier(
+        mut self,
+        frontmost: Frontmost,
+        classifier: Arc<dyn DraftClassifier>,
+    ) -> Self {
+        self.local_checks = Some(LocalChecks {
+            frontmost,
+            classifier,
+        });
         self
     }
 
@@ -98,7 +117,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.cua.clone(),
             self.sampler.clone(),
             self.spoken_intent.clone(),
-            self.frontmost,
+            self.local_checks.clone(),
         )?;
         info!(
             stage = "session_initialized",
@@ -176,6 +195,7 @@ struct TrackedTask {
     goal: String,
     method: Option<String>,
     input_policy: sky_bridge_protocol::guardian::TaskInputPolicy,
+    local_task: Option<LocalTask>,
     turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
@@ -239,7 +259,7 @@ pub struct SessionOrchestrator {
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
-    frontmost: Option<Frontmost>,
+    local_checks: Option<LocalChecks>,
     // A replacement must not start dispatching while steering stops the prior run.
     run_start: Mutex<()>,
     state: Mutex<OrchestratorState>,
@@ -293,7 +313,7 @@ impl SessionOrchestrator {
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
         spoken_intent: Arc<dyn SpokenIntentClassifier>,
-        frontmost: Option<Frontmost>,
+        local_checks: Option<LocalChecks>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -337,7 +357,7 @@ impl SessionOrchestrator {
             guardian,
             tracer,
             spoken_intent,
-            frontmost,
+            local_checks,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
@@ -605,6 +625,13 @@ impl SessionOrchestrator {
                 input_policy: sky_bridge_protocol::guardian::TaskInputPolicy::for_goal(
                     &trimmed_goal,
                 ),
+                local_task: self.local_checks.as_ref().map(|checks| {
+                    classify_task(
+                        trimmed_goal.clone(),
+                        checks.frontmost,
+                        checks.classifier.clone(),
+                    )
+                }),
                 goal: trimmed_goal,
                 method: None,
                 turns_started: 0,
@@ -643,6 +670,7 @@ impl SessionOrchestrator {
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
                     "no_screen_frame" => "Screen frame unavailable.",
+                    "draft_intent_failed" => "Could not verify draft intent.",
                     "model_turn_failed" => "Model request failed.",
                     "command_send_failed" => "Command delivery failed.",
                     "task_update_failed" => "Task update failed.",
@@ -659,6 +687,28 @@ impl SessionOrchestrator {
         epoch: u64,
         cancel: CancellationToken,
     ) -> std::result::Result<(), RunFailure> {
+        // Resolve before sampling, outside both the state lock and the retry loop.
+        // A replacement run has its own epoch; steering shares the original future.
+        let local_task = {
+            let st = self.state.lock().await;
+            if st.generation_epoch != epoch {
+                return Ok(());
+            }
+            let Some(task) = st.current_task.as_ref() else {
+                return Ok(());
+            };
+            task.local_task.clone()
+        };
+        let local = match local_task {
+            Some(task) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                result = task => {
+                    Some(result.map_err(|err| ("draft_intent_failed", anyhow::Error::new(err)))?)
+                }
+            },
+            None => None,
+        };
         let max_turns = self.config.max_cua_turns.max(8);
         let mut consecutive_empty_turns = 0usize;
         let mut consecutive_parse_error_turns = 0usize;
@@ -720,7 +770,7 @@ impl SessionOrchestrator {
                     )
                     .await;
                 if let Ok(Some(sample)) = &result {
-                    if self.frontmost.is_some()
+                    if local.is_some()
                         && !policy.accept_observation(&self.handle, sample.frame.capture_ntp_ms)
                     {
                         continue;
@@ -771,7 +821,7 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, local) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -783,7 +833,6 @@ impl SessionOrchestrator {
                     return Ok(());
                 }
                 // Method corrections inform planning, never expand dispatch permission.
-                let local = self.frontmost.map(|observer| (task.goal.clone(), observer));
                 let subgoal = match &task.method {
                     Some(method) => format!(
                         "{}\nMethod only (keep all constraints): {method}",
@@ -807,7 +856,7 @@ impl SessionOrchestrator {
                     st.turn_peer_errors.clear();
                 }
 
-                (subgoal, enable_thinking, p, u, m, local)
+                (subgoal, enable_thinking, p, u, m)
             };
 
             let turn_started_unix_ms = unix_now_ms();
@@ -846,8 +895,8 @@ impl SessionOrchestrator {
                 .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
             let mut streamer =
                 OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer);
-            if let Some((goal, frontmost)) = local {
-                streamer = streamer.with_local_observation(&goal, frontmost, prev_turn_ntp_ms);
+            if let Some(request) = &local {
+                streamer = streamer.with_local_request(request, prev_turn_ntp_ms);
             }
             if cancel.is_cancelled() {
                 return Ok(());
