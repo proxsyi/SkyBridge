@@ -225,6 +225,27 @@ pub trait DraftClassifier: Send + Sync {
 pub struct DraftRules;
 
 impl DraftRules {
+    // A coordinate or shortcut cannot establish which control it activates.
+    // Prefer withholding ambiguous activations over guessing the intended one.
+    fn prohibits_activation(goal: &str) -> bool {
+        let lower = goal.to_ascii_lowercase().replace(['\'', '’'], "");
+        let mut negative = false;
+        for word in lower.split(|c: char| !c.is_alphanumeric()) {
+            match word {
+                "not" | "never" | "dont" | "no" | "without" | "avoid" => negative = true,
+                "click" | "clicking" | "press" | "pressing" | "tap" | "tapping" | "hit"
+                | "hitting" | "shortcut" | "shortcuts" => {
+                    if negative {
+                        return true;
+                    }
+                }
+                "" | "the" | "any" | "ever" | "use" | "using" | "double" | "keyboard" => {}
+                _ => negative = false,
+            }
+        }
+        false
+    }
+
     fn interpret(input: DraftInput<'_>) -> DraftIntent {
         if input.explicit_submission {
             DraftIntent::Submit
@@ -280,6 +301,7 @@ pub struct LocalRequest {
     submission: Submission,
     draft_request: bool,
     classified_draft: bool,
+    activation_prohibited: bool,
 }
 
 impl LocalRequest {
@@ -298,6 +320,7 @@ impl LocalRequest {
             submission: submission(goal),
             draft_request: requires_draft_guard(goal),
             classified_draft: false,
+            activation_prohibited: DraftRules::prohibits_activation(goal),
         }
     }
 
@@ -360,6 +383,12 @@ impl Target {
     /// Run before wire registration, once per compiled line. Unlike the
     /// observation fence, draft state survives every turn of this task.
     pub(crate) fn admit(&mut self, payloads: &[CommandPayload], input: &LocalInput) -> bool {
+        if self.request.activation_prohibited
+            && is_sensitive(payloads)
+            && !matches!(payloads, [CommandPayload::Text { .. }])
+        {
+            return false;
+        }
         if let Some(plan) = &input.dictation {
             return self.request.classified_draft
                 && !self.request.app.as_ref().is_some_and(|app| app.focus_only || app.name != "hermes")

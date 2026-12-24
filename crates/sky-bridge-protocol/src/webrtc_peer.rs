@@ -2394,6 +2394,16 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn draft_dispatch_prohibited_click_without_send_keyword() {
+        assert_local_block("Do not click the paper airplane", None, "click left\n").await;
+    }
+
+    #[tokio::test]
+    async fn draft_dispatch_prohibited_shortcut_without_send_keyword() {
+        assert_local_block("Don’t press Command-D", None, "press cmd+d\n").await;
+    }
+
+    #[tokio::test]
     async fn draft_dispatch_negated_enter_blocks_click() {
         assert_local_block("Do not press Enter", None, "click left\n").await;
     }
