@@ -2685,6 +2685,128 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn guardian_confirm_without_resolver_fails_closed_like_block() {
+        use crate::guardian::Decision;
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let mut turn =
+            crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Confirm)));
+        assert_eq!(turn.push_delta("text ab").await.unwrap(), 0);
+        assert!(writes.try_recv().is_err());
+        assert!(turn.push_delta("c\nclick left\n").await.is_err());
+        assert!(turn.push_delta("click left\n").await.is_err());
+        assert!(turn.finish().await.is_err());
+        let start: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let end: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(start["type"], "computer.safety.started");
+        assert!(start["check_id"].is_string());
+        assert_eq!(end["type"], "computer.safety.finished");
+        assert_eq!(end["check_id"], start["check_id"]);
+        assert_eq!(end["outcome"], "confirm");
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn guardian_confirm_resolved_allow_dispatches_after_pause() {
+        use crate::guardian::{Decision, PendingConfirmations};
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let confirmations = Arc::new(PendingConfirmations::new());
+        let mut turn =
+            crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Confirm)))
+                .with_confirm_resolver(confirmations.clone());
+        turn.push_delta("text a").await.unwrap();
+        assert!(writes.try_recv().is_err());
+        let send = turn.push_delta("bc\n");
+        let resolve = async {
+            let started: serde_json::Value =
+                serde_json::from_str(&writes.recv().await.unwrap()).unwrap();
+            assert_eq!(started["type"], "computer.safety.started");
+            let check_id = started["check_id"].as_str().unwrap().to_owned();
+            // A real external allow/deny decision, bound to this exact check
+            // id. Registration of the pending wait races this task's own
+            // polling, so retry briefly rather than assume `check()` has
+            // already reached `await_decision` on the first try.
+            while !confirmations.resolve(&check_id, true) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let (sent, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(send, resolve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(sent.unwrap(), 1);
+        let mut next =
+            || serde_json::from_str::<serde_json::Value>(&writes.try_recv().unwrap()).unwrap();
+        let finished = next();
+        assert_eq!(finished["type"], "computer.safety.finished");
+        assert_eq!(finished["outcome"], "confirm");
+        let batch = next();
+        assert_eq!(batch["type"], "computer.commands");
+        assert_eq!(batch["updates"][0]["op"], "ready");
+        assert_eq!(batch["updates"][0]["command"]["text"], "abc");
+        assert!(writes.try_recv().is_err());
+        turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn guardian_confirm_pending_resolution_stops_on_abort() {
+        use crate::guardian::{Decision, PendingConfirmations};
+        struct ConfirmOnly;
+        #[async_trait::async_trait]
+        impl crate::guardian::Guardian for ConfirmOnly {
+            async fn review(&self, _: &[crate::CommandPayload]) -> Decision {
+                Decision::Confirm
+            }
+        }
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle {
+            inner: inner.clone(),
+        };
+        let confirmations = Arc::new(PendingConfirmations::new());
+        let mut turn = crate::OgTurnStreamer::guarded(handle.clone(), 10, Arc::new(ConfirmOnly))
+            .with_confirm_resolver(confirmations);
+        let mut send = Box::pin(turn.push_delta("click left\n"));
+        let started = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                _ = &mut send => panic!("confirm pause ended before cancellation"),
+                value = writes.recv() => value.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        let start: serde_json::Value = serde_json::from_str(&started).unwrap();
+        assert_eq!(start["type"], "computer.safety.started");
+        // Cancellation mid-pause must fail closed, never read as allow.
+        handle.abort_in_flight().await.unwrap();
+        drop(send);
+        assert!(turn.finish().await.is_err());
+        let finished = tokio::time::timeout(Duration::from_secs(1), writes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let end: serde_json::Value = serde_json::from_str(&finished).unwrap();
+        assert_eq!(end["type"], "computer.safety.finished");
+        assert_eq!(end["check_id"], start["check_id"]);
+        assert_eq!(end["outcome"], "cancelled");
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn interrupted_stream_queues_begin_before_its_cancellation() {
         use tokio::task::coop;
 

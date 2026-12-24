@@ -67,6 +67,9 @@ pub struct OgTurnStreamer {
     command_times: Arc<TurnCommandTimes>,
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
+    /// Resolves a paused `Decision::Confirm`. `None` means Confirm fails
+    /// closed exactly like Block (no human-facing trigger wired in yet).
+    confirm: Option<Arc<dyn crate::guardian::ConfirmResolver>>,
     policy: crate::guardian::TaskInputPolicy,
     target: Option<crate::named_app::Target>,
     sealed: bool,
@@ -78,6 +81,7 @@ impl OgTurnStreamer {
         Self {
             abort_epoch: handle.inner.abort_epoch(),
             guardian: None,
+            confirm: None,
             policy: Default::default(),
             target: None,
             sealed: false,
@@ -123,6 +127,16 @@ impl OgTurnStreamer {
 
     fn requires_complete_lines(&self) -> bool {
         self.policy.restricted() || self.guardian.is_some() || self.target.is_some()
+    }
+
+    /// Supply a resolver for a future human-facing allow/deny trigger (a
+    /// SwiftUI dialog, an admin endpoint) so a paused `Decision::Confirm`
+    /// can be genuinely resolved instead of only failing closed on timeout.
+    /// No caller wires this in yet.
+    #[must_use]
+    pub fn with_confirm_resolver(mut self, resolver: Arc<dyn crate::guardian::ConfirmResolver>) -> Self {
+        self.confirm = Some(resolver);
+        self
     }
 
     /// Only the embedded same-Mac profile owns a local foreground observer.
@@ -404,6 +418,7 @@ impl OgTurnStreamer {
                         &self.handle,
                         self.abort_epoch,
                         guardian.as_ref(),
+                        self.confirm.as_deref(),
                         &payloads,
                     )
                     .await?;
