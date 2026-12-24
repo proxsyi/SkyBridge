@@ -31,7 +31,7 @@ impl AppTarget {
             other => other,
         };
         let words = match words {
-            ["please" | "kindly" | "please,", rest @ ..] => rest,
+            ["please" | "kindly" | "please," | "kindly,", rest @ ..] => rest,
             other => other,
         };
         let rest = match words {
@@ -173,6 +173,14 @@ mod guard_tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn focus_route_punctuated_courtesy_uses_direct_target() {
+        assert!(matches!(
+            AppTarget::parse("Kindly, focus Hermes."),
+            Some(AppTarget::Hermes)
+        ));
+    }
 
     /// Synthetic desktop test double: no real UI, no real app switching.
     /// `frontmost_bundle` replays a scripted sequence of observations;
