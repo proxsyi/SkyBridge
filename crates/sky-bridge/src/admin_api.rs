@@ -189,7 +189,7 @@ pub struct BridgeControlState {
 
 /// Cached result of the last on-demand capability check for the configured custom
 /// model. Built from the same `AgentServerConfig` a real session on that profile
-/// would use, and checked with `model_check::check_model` (never reimplemented here).
+/// would use, and checked with the same model check as the CLI.
 #[derive(Clone, Debug, Serialize)]
 pub struct CapabilityCheckRecord {
     pub checked_at_unix_ms: u64,
@@ -197,6 +197,9 @@ pub struct CapabilityCheckRecord {
     pub upstream_url: String,
     pub passed: bool,
     pub report: String,
+    pub capabilities: model_check::ProviderCapabilities,
+    #[serde(skip)]
+    generation: std::sync::Weak<crate::profile_adapter::Generation>,
 }
 
 /// The configured custom model profile to check, or a plain reason there is none:
@@ -534,22 +537,31 @@ async fn handle_presets(
 async fn handle_capabilities_status(
     State(state): State<Arc<BridgeControlState>>,
 ) -> impl IntoResponse {
-    let (mode, upstream_url) = {
-        let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone())
-    };
-    let subject = configured_capability_subject(mode, &upstream_url);
-    let (available, reason, model) = match &subject {
+    // Snapshot cache and route together. URL equality alone misses A -> B -> A.
+    let cache = state.capability_check.lock().await;
+    let target = state.target.read().unwrap();
+    let subject = configured_capability_subject(target.mode, &target.upstream_url);
+    let (model, reason, configured) = match subject {
         Ok(profile) => match profile.agent_config(None, None) {
-            Ok(cfg) => (true, None, Some(cfg.cua_model)),
-            Err(err) => (false, Some(err.to_string()), None),
+            Ok(cfg) => (
+                Some(cfg.cua_model),
+                None,
+                Some(model_check::ProviderCapabilities::configured(cfg.provider)),
+            ),
+            Err(err) => (None, Some(err.to_string()), None),
         },
-        Err(reason) => (false, Some((*reason).to_owned()), None),
+        Err(reason) => (None, Some(reason.to_owned()), None),
     };
-    let last_check = state.capability_check.lock().await.clone();
+    let last_check = cache.as_ref().filter(|record| {
+        model.as_ref() == Some(&record.model)
+            && record.upstream_url == target.upstream_url
+            && record.generation.ptr_eq(&Arc::downgrade(&target.generation))
+    });
+    let capabilities = last_check.map(|record| record.capabilities).or(configured);
     Json(json!({
         "ok": true,
-        "available": available,
+        "available": model.is_some(),
+        "capabilities": capabilities,
         "model": model,
         "reason": reason,
         "last_check": last_check,
@@ -558,12 +570,12 @@ async fn handle_capabilities_status(
 
 /// Explicit on-demand trigger: builds the same `AgentServerConfig` a real session on
 /// the configured model profile would use, then checks it with the existing
-/// `model_check::check_model` (never reimplemented here). Fails closed with a clear
+/// `model_check::check_model_with_capabilities`. Fails closed with a clear
 /// reason for official passthrough or a custom upstream with no known model.
 async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>) -> Response {
-    let (mode, upstream_url) = {
+    let (mode, upstream_url, generation) = {
         let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone())
+        (g.mode, g.upstream_url.clone(), g.generation.clone())
     };
     let profile = match configured_capability_subject(mode, &upstream_url) {
         Ok(profile) => profile,
@@ -589,7 +601,7 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
         }
     };
     let model = config.cua_model.clone();
-    let (report, passed) = match model_check::check_model(&config).await {
+    let check = match model_check::check_model_with_capabilities(&config).await {
         Ok(result) => result,
         Err(err) => {
             return (
@@ -603,10 +615,21 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
         checked_at_unix_ms: unix_now_ms(),
         model,
         upstream_url,
-        passed,
-        report,
+        passed: check.passed,
+        report: check.report,
+        capabilities: check.capabilities,
+        generation: Arc::downgrade(&generation),
     };
-    *state.capability_check.lock().await = Some(record.clone());
+    let mut cache = state.capability_check.lock().await;
+    let target = state.target.read().unwrap();
+    if !Arc::ptr_eq(&generation, &target.generation) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Profile changed during the model check." })),
+        )
+            .into_response();
+    }
+    *cache = Some(record.clone());
     (StatusCode::OK, Json(json!({ "ok": true, "result": record }))).into_response()
 }
 
