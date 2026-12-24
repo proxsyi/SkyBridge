@@ -1,9 +1,11 @@
 //! Optional pre-dispatch review of compiled actions. No model is selected here.
 use crate::{CommandPayload, SessionHandle};
 use anyhow::{ensure, Result};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,10 +268,71 @@ pub trait Guardian: Send + Sync {
     async fn review(&self, commands: &[CommandPayload]) -> Decision;
 }
 
+/// Resolves a paused `Decision::Confirm` with an explicit external allow/deny
+/// signal bound to one safety check id. Implementations must only return once
+/// a genuine decision for that exact `check_id` is known; they must never
+/// claim "allow" from a retry, a batch acknowledgment or simply running
+/// without error. `check()` below still owns the real deadline and the
+/// cancellation fence: an implementation that never resolves (no UI, no
+/// admin action, process restart) is raced against that same timeout, so it
+/// fails closed exactly like `Decision::Block` rather than hanging forever.
+#[async_trait::async_trait]
+pub trait ConfirmResolver: Send + Sync {
+    /// Wait for the external decision for this specific `check_id`. May wait
+    /// indefinitely; the caller enforces timeout and cancellation.
+    async fn await_decision(&self, check_id: &str) -> bool;
+}
+
+/// Deterministic in-process pending-confirmation primitive: one oneshot
+/// channel per outstanding `check_id`. `check()` registers one and awaits it
+/// through the `ConfirmResolver` impl below; a future native safety-event
+/// handler or admin endpoint calls `resolve()` with the real human decision.
+/// Nothing in this crate calls `resolve()` yet — wiring it to an actual
+/// human-facing trigger (SwiftUI dialog or admin route) is separate,
+/// follow-on work. Until something does, every Confirm still times out and
+/// fails closed, identical to today's Block behavior.
+#[derive(Clone, Default)]
+pub struct PendingConfirmations {
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+}
+
+impl PendingConfirmations {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Resolve the pending confirmation for `check_id` with an explicit
+    /// allow (`true`) or deny (`false`). Returns `false` when there is no
+    /// matching pending confirmation (never registered, already resolved,
+    /// or already expired/cancelled) so a caller can distinguish "no effect"
+    /// from "resolved."
+    pub fn resolve(&self, check_id: &str, allow: bool) -> bool {
+        match self.pending.lock().unwrap().remove(check_id) {
+            Some(sender) => sender.send(allow).is_ok(),
+            None => false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConfirmResolver for PendingConfirmations {
+    async fn await_decision(&self, check_id: &str) -> bool {
+        let rx = {
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(check_id.to_string(), tx);
+            rx
+        };
+        // A sender dropped without resolving (e.g. session torn down) must
+        // not read as allow.
+        rx.await.unwrap_or(false)
+    }
+}
+
 pub(crate) async fn check(
     handle: &SessionHandle,
     epoch: u64,
     reviewer: &dyn Guardian,
+    confirm: Option<&dyn ConfirmResolver>,
     commands: &[CommandPayload],
 ) -> Result<()> {
     // A single owner pairs the wire events even if the caller drops its future.
@@ -277,17 +340,18 @@ pub(crate) async fn check(
     let (started, ready) = tokio::sync::oneshot::channel();
     let (decide, decision) = tokio::sync::oneshot::channel::<&'static str>();
     let peer = handle.clone();
+    let id = uuid::Uuid::new_v4().to_string();
+    let wire_id = id.clone();
     let events = tokio::spawn(async move {
-        let id = uuid::Uuid::new_v4().to_string();
         let wire_limit = Duration::from_secs(2);
-        timeout(wire_limit, peer.send_safety_started(&id)).await??;
+        timeout(wire_limit, peer.send_safety_started(&wire_id)).await??;
         let _ = started.send(());
         let outcome = match timeout(Duration::from_secs(11), decision).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => "cancelled",
             Err(_) => "timeout",
         };
-        timeout(wire_limit, peer.send_safety_finished(&id, outcome, None)).await??;
+        timeout(wire_limit, peer.send_safety_finished(&wire_id, outcome, None)).await??;
         Ok::<_, anyhow::Error>(outcome)
     });
     ready.await?;
@@ -301,14 +365,39 @@ pub(crate) async fn check(
             Err(_) => "timeout",
         }
     };
+    // A Confirm verdict pauses for an explicit external allow/deny instead of
+    // silently behaving like Block. Same 10s deadline and cancellation fence
+    // as the review itself: no resolver attached, no reply, an explicit
+    // deny, or expiry/cancellation all fail closed. Never treated as allow
+    // just because this wait ran to completion without erroring. The wire
+    // event still reports the model's own verdict category ("confirm")
+    // unchanged -- only the internal dispatch gate below uses the resolved
+    // value, so native-observable telemetry is unaffected by this addition.
+    let resolved = if outcome == "confirm" {
+        match confirm {
+            Some(resolver) => tokio::select! {
+                biased;
+                _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
+                settled = timeout(Duration::from_secs(10), resolver.await_decision(&id)) => match settled {
+                    Ok(true) => "allow",
+                    Ok(false) => "block",
+                    Err(_) => "timeout",
+                },
+            },
+            None => "block",
+        }
+    } else {
+        outcome
+    };
     ensure!(
         decide.send(outcome).is_ok(),
         "Guardian event channel closed"
     );
     let outcome = events.await??;
     ensure!(
-        outcome == "allow" && handle.inner.abort_epoch() == epoch,
+        resolved == "allow" && (outcome == "allow" || outcome == "confirm"),
         "Guardian: {outcome}"
     );
+    ensure!(handle.inner.abort_epoch() == epoch, "Guardian: epoch advanced");
     Ok(())
 }
