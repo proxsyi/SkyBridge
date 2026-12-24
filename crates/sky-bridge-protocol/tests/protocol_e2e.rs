@@ -489,6 +489,56 @@ fn test_scroll_down_up_keywords_compile_to_corrected_sign() -> Result<()> {
     Ok(())
 }
 
+// Spaced scroll uses dx,dy; compact scroll uses dy,dx. Speed changes only delivery.
+#[test]
+fn test_scroll_speed_splits_magnitude_into_paced_ticks_without_regressing_plain_scroll() -> Result<()> {
+    // No regression: unchanged plain forms still compile to one instantaneous Scroll.
+    assert_eq!(
+        compile_og_line("scroll600,0", None, None)?,
+        Some(OgCompiledLine::Commands(vec![CommandPayload::Scroll { dy: 600, dx: 0 }]))
+    );
+    assert_eq!(
+        compile_og_line("scroll 0,600", None, None)?,
+        Some(OgCompiledLine::Commands(vec![CommandPayload::Scroll { dy: 600, dx: 0 }]))
+    );
+
+    // Speed 8 (compact `dy,dx,speed` order) paces 600 vertical px across 11-8=3 ticks of
+    // 200 each, 400/8=50ms apart; net displacement is exactly preserved.
+    match compile_og_line("scroll600,0,8", None, None)? {
+        Some(OgCompiledLine::PacedScroll { ticks, interval }) => {
+            assert_eq!(interval, Duration::from_millis(50));
+            assert_eq!(
+                ticks,
+                vec![
+                    CommandPayload::Scroll { dy: 200, dx: 0 },
+                    CommandPayload::Scroll { dy: 200, dx: 0 },
+                    CommandPayload::Scroll { dy: 200, dx: 0 },
+                ]
+            );
+            let total: i32 = ticks
+                .iter()
+                .cloned()
+                .map(|c| match c {
+                    CommandPayload::Scroll { dy, .. } => dy,
+                    _ => 0,
+                })
+                .sum();
+            assert_eq!(total, 600);
+        }
+        other => panic!("expected PacedScroll, got {other:?}"),
+    }
+
+    // Clamping 99 to 10 keeps one full tick, still subject to paced admission.
+    assert_eq!(
+        compile_og_line("scroll 0,600,99", None, None)?,
+        Some(OgCompiledLine::PacedScroll {
+            ticks: vec![CommandPayload::Scroll { dy: 600, dx: 0 }],
+            interval: Duration::from_millis(40),
+        })
+    );
+    Ok(())
+}
+
 #[test]
 fn test_task_state_store_monotonic_revision_512b_cap_and_64kib_chunking() -> Result<()> {
     let mut store = TaskStateStore::new(None);

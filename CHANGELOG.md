@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add optional scroll speed on the bundled Mac route. `scroll 0,600,8` sends 600 vertical pixels in paced ticks; compact `scroll600,0,8` uses the legacy reversed argument order. Explicit speeds require observed app focus and stop on focus loss, physical input or cancellation. Omitting speed keeps the original single command.
+
 - Route “Kindly, focus Hermes” through direct bundle activation. The bundled guard rejects Command-Tab chords for recognized named destinations rather than switching to an unverified app. Compound requests may now require manually focusing the destination first.
 
 - The bundled Mac input guard now blocks clicks and keyboard shortcuts for explicit prohibitions such as “do not click the paper airplane” and “don’t press Command-D”, even without a Send keyword. This conservative rule can also withhold other input in a mixed instruction.

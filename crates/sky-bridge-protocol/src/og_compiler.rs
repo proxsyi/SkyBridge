@@ -18,6 +18,12 @@ pub enum OgCompiledLine {
     Commands(Vec<CommandPayload>),
     /// Model signaled that the user goal is complete (`finish` / `done`).
     FinishSignal,
+    /// Explicit speed, including the one-tick maximum. Without speed,
+    /// `scroll dx,dy` remains a single ordinary command.
+    PacedScroll {
+        ticks: Vec<CommandPayload>,
+        interval: Duration,
+    },
 }
 
 /// Summary returned by `OgTurnStreamer::finish()`.
@@ -72,6 +78,8 @@ pub struct OgTurnStreamer {
     confirm: Option<Arc<dyn crate::guardian::ConfirmResolver>>,
     policy: crate::guardian::TaskInputPolicy,
     target: Option<crate::named_app::Target>,
+    scroll_fence: Option<crate::named_app::ScrollFence>,
+    paced: bool,
     sealed: bool,
 }
 
@@ -84,6 +92,8 @@ impl OgTurnStreamer {
             confirm: None,
             policy: Default::default(),
             target: None,
+            scroll_fence: None,
+            paced: false,
             sealed: false,
             handle,
             capture_ntp_ms,
@@ -170,6 +180,10 @@ impl OgTurnStreamer {
             self.abort_epoch,
             post_execution.is_some_and(|limit| self.capture_ntp_ms > limit),
         ));
+        // Pin the bundled identity before inference, never after a slow review.
+        self.scroll_fence = self.target.as_ref().and_then(|target| {
+            target.scroll_fence(&self.policy.local_input, self.capture_ntp_ms)
+        });
         self
     }
 
@@ -231,7 +245,14 @@ impl OgTurnStreamer {
         match self
             .handle
             .inner
-            .send_for_turn(updates, wait, times, Some(self.abort_epoch), submission)
+            .send_for_turn(
+                updates,
+                wait,
+                times,
+                Some(self.abort_epoch),
+                submission,
+                self.scroll_fence.as_ref().filter(|_| self.paced),
+            )
             .await
         {
             Ok((seq, rx)) => {
@@ -399,82 +420,138 @@ impl OgTurnStreamer {
             return Ok(0);
         };
 
-        match compiled {
+        let (payloads, pace) = match compiled {
             OgCompiledLine::FinishSignal => {
                 self.model_signaled_finish = true;
-                Ok(0)
+                return Ok(0);
             }
-            OgCompiledLine::Commands(payloads) => {
-                if payloads.is_empty() {
-                    return Ok(0);
-                }
-                self.policy.check_line(raw_line, &payloads)?;
-                anyhow::ensure!(
-                    self.policy.local_input.dictation.is_none() || self.target.is_some(),
-                    crate::named_app::InputBlocked
-                );
-                if let Some(guardian) = &self.guardian {
-                    crate::guardian::check(
-                        &self.handle,
-                        self.abort_epoch,
-                        guardian.as_ref(),
-                        self.confirm.as_deref(),
-                        &payloads,
-                    )
-                    .await?;
-                }
-                if self.policy.restricted()
-                    || (self.target.is_some()
-                        && crate::named_app::Target::needs_free_input(&payloads))
-                {
-                    // Check after review: an inherited modifier changes the
-                    // meaning of an otherwise bare Return or Command-W.
-                    let held = self.handle.inner.last_held_modifiers.lock().await;
-                    anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
-                }
-                if let Some(target) = &mut self.target {
-                    anyhow::ensure!(
-                        target.admit(&payloads, &self.policy.local_input),
-                        crate::named_app::InputBlocked
-                    );
-                }
-                // A line that bundles its own Hold/Drag with a trailing Release (a
-                // "chord": `press ctrl+c`, `drag X Y`) assumes nothing else is held.
-                // The wire `computer.release` has no selectivity -- it releases every
-                // currently held key/button, not just the ones this line just pressed
-                // (see CommandBatchOutcome::held_modifiers and sim_client's `held.clear()`
-                // on any Release). If an unrelated `hold` from an earlier, separate line
-                // is still open, dispatching this line's own release would silently drop
-                // it without the model asking to -- stopping, e.g., an in-progress game
-                // movement key the model never mentioned in this line. Reject the line
-                // instead of executing a chord that would have that hidden side effect;
-                // the model can `release` explicitly first if it really means to.
-                if self.has_open_press()
-                    && payloads.len() > 1
-                    && matches!(payloads.last(), Some(CommandPayload::Release {}))
-                    && payloads.iter().any(|p| {
-                        matches!(p, CommandPayload::Hold { .. } | CommandPayload::Drag { .. })
-                    })
-                {
-                    bail!(
-                        "`{raw_line}` would also release an unrelated already-held key or button; release it explicitly first"
-                    );
-                }
-                let mut updates = Vec::with_capacity(payloads.len());
-                for payload in payloads {
-                    let command_id = self.alloc_command_id();
-                    if is_passive(&payload) {
-                        self.passive_ids.push(command_id.clone());
-                    }
-                    updates.push(CommandUpdate::Ready {
+            OgCompiledLine::Commands(payloads) => (payloads, None),
+            OgCompiledLine::PacedScroll { ticks, interval } => {
+                // No local observer means no paced input, even with Guardian off.
+                self.sealed = true;
+                self.check_scroll_fence()?;
+                self.paced = true;
+                (ticks, Some(interval))
+            }
+        };
+        // Review the complete line and reserve its permissions just once.
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        self.policy.check_line(raw_line, &payloads)?;
+        anyhow::ensure!(
+            self.policy.local_input.dictation.is_none() || self.target.is_some(),
+            crate::named_app::InputBlocked
+        );
+        if let Some(guardian) = &self.guardian {
+            crate::guardian::check(
+                &self.handle,
+                self.abort_epoch,
+                guardian.as_ref(),
+                self.confirm.as_deref(),
+                &payloads,
+            )
+            .await?;
+        }
+        if pace.is_some()
+            || self.policy.restricted()
+            || (self.target.is_some()
+                && crate::named_app::Target::needs_free_input(&payloads))
+        {
+            // Check after review: an inherited modifier changes the
+            // meaning of an otherwise bare Return or Command-W.
+            let held = self.handle.inner.last_held_modifiers.lock().await;
+            anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
+        }
+        if let Some(target) = &mut self.target {
+            anyhow::ensure!(
+                target.admit(&payloads, &self.policy.local_input),
+                crate::named_app::InputBlocked
+            );
+        }
+        if let Some(interval) = pace {
+            return self.dispatch_paced_scroll(payloads, interval).await;
+        }
+        // A line that bundles its own Hold/Drag with a trailing Release (a
+        // "chord": `press ctrl+c`, `drag X Y`) assumes nothing else is held.
+        // The wire `computer.release` has no selectivity -- it releases every
+        // currently held key/button, not just the ones this line just pressed
+        // (see CommandBatchOutcome::held_modifiers and sim_client's `held.clear()`
+        // on any Release). If an unrelated `hold` from an earlier, separate line
+        // is still open, dispatching this line's own release would silently drop
+        // it without the model asking to -- stopping, e.g., an in-progress game
+        // movement key the model never mentioned in this line. Reject the line
+        // instead of executing a chord that would have that hidden side effect;
+        // the model can `release` explicitly first if it really means to.
+        if self.has_open_press()
+            && payloads.len() > 1
+            && matches!(payloads.last(), Some(CommandPayload::Release {}))
+            && payloads.iter().any(|p| {
+                matches!(p, CommandPayload::Hold { .. } | CommandPayload::Drag { .. })
+            })
+        {
+            bail!(
+                "`{raw_line}` would also release an unrelated already-held key or button; release it explicitly first"
+            );
+        }
+        let mut updates = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let command_id = self.alloc_command_id();
+            if is_passive(&payload) {
+                self.passive_ids.push(command_id.clone());
+            }
+            updates.push(CommandUpdate::Ready {
+                command_id,
+                input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
+                command: payload,
+            });
+        }
+        self.send_updates(updates, true, true).await
+    }
+
+    fn check_scroll_fence(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.scroll_fence
+                .as_ref()
+                .is_some_and(|fence| fence.current(&self.handle.inner)),
+            crate::named_app::InputBlocked
+        );
+        Ok(())
+    }
+
+    async fn dispatch_paced_scroll(
+        &mut self,
+        ticks: Vec<CommandPayload>,
+        interval: Duration,
+    ) -> Result<usize> {
+        let last = ticks.len() - 1;
+        let mut sent = 0usize;
+        for (idx, payload) in ticks.into_iter().enumerate() {
+            if self.interrupted() {
+                break;
+            }
+            self.check_scroll_fence()?;
+            let command_id = self.alloc_command_id();
+            sent += self
+                .send_updates(
+                    vec![CommandUpdate::Ready {
                         command_id,
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: payload,
-                    });
+                    }],
+                    true,
+                    true,
+                )
+                .await?;
+            if idx != last && !interval.is_zero() {
+                let epoch = self.abort_epoch;
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = self.handle.inner.wait_for_turn_end(epoch) => break,
                 }
-                self.send_updates(updates, true, true).await
             }
         }
+        Ok(sent)
     }
 
     /// Drop an unfinished last line instead of running it. Typing that has already started
@@ -519,7 +596,10 @@ impl OgTurnStreamer {
                 && self.active_typing_id.is_none()
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
             {
-                if self.flush_complete_line(&trailing).await.is_err() {
+                if let Err(error) = self.flush_complete_line(&trailing).await {
+                    if error.is::<crate::named_app::InputBlocked>() {
+                        return Err(error);
+                    }
                     tracing::warn!(
                         trailing_bytes = trailing.trim().len(),
                         "ignoring truncated trailing og fragment at stream EOF"
@@ -539,7 +619,7 @@ impl OgTurnStreamer {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut receipt_succeeded = false;
-        for rx in self.pending_outcomes {
+        for rx in std::mem::take(&mut self.pending_outcomes) {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
@@ -578,6 +658,12 @@ impl OgTurnStreamer {
         if self.handle.inner.abort_epoch() != self.abort_epoch {
             summary.was_interrupted = true;
             summary.model_signaled_finish = false;
+        }
+        // Interrupted summaries normally invite a fresh-frame retry. A partial
+        // scroll has no safe replay distance, even if receipts are missing.
+        if self.paced {
+            anyhow::ensure!(!summary.was_interrupted, crate::named_app::InputBlocked);
+            self.check_scroll_fence()?;
         }
         if let Some(plan) = &self.policy.local_input.dictation {
             if summary.emitted_commands == 1
@@ -753,7 +839,8 @@ pub fn compile_og_line(raw: &str, width: Option<u32>, height: Option<u32>) -> Re
         }
     }
 
-    // Compact no-space `scroll-360` or `scroll-360,0` (`"Use scrollDY or scrollDY,DX with integer pixels."`).
+    // Compact no-space `scroll-360` or `scroll-360,0` or `scroll-360,0,5` (`"Use scrollDY or
+    // scrollDY,DX or scrollDY,DX,SPEED with integer pixels; SPEED 1-10 paces delivery."`).
     for prefix in ["computer.scroll", "scroll"] {
         if let Some(after) = trimmed.strip_prefix(prefix) {
             if !after.is_empty()
@@ -761,10 +848,8 @@ pub fn compile_og_line(raw: &str, width: Option<u32>, height: Option<u32>) -> Re
                     || after.starts_with('-')
                     || after.starts_with('+'))
             {
-                let (dy, dx) = parse_compact_scroll_dy_dx(after)?;
-                return Ok(Some(OgCompiledLine::Commands(vec![
-                    CommandPayload::Scroll { dy, dx },
-                ])));
+                let (dy, dx, speed) = parse_compact_scroll_dy_dx(after)?;
+                return Ok(Some(compile_scroll_ticks(dy, dx, speed)));
             }
         }
     }
@@ -886,10 +971,8 @@ pub fn compile_og_line(raw: &str, width: Option<u32>, height: Option<u32>) -> Re
             }
         }
         "scroll" => {
-            let (dy, dx) = parse_scroll_args(rest)?;
-            Ok(Some(OgCompiledLine::Commands(vec![
-                CommandPayload::Scroll { dy, dx },
-            ])))
+            let (dy, dx, speed) = parse_scroll_args(rest)?;
+            Ok(Some(compile_scroll_ticks(dy, dx, speed)))
         }
         "angle" => {
             let degrees: f64 = rest
@@ -1594,16 +1677,70 @@ fn normalize_button(s: &str) -> String {
     }
 }
 
-fn parse_compact_scroll_dy_dx(after: &str) -> Result<(i32, i32)> {
-    let r = after.trim();
-    if let Some((dy_s, dx_s)) = r.split_once(',') {
-        Ok((dy_s.trim().parse()?, dx_s.trim().parse()?))
-    } else {
-        Ok((r.parse()?, 0))
+/// Minimum/maximum accepted scroll pace. Out-of-range input is clamped rather than rejected,
+/// keeping the dimension bounded without turning a slightly-off model guess into a hard error.
+const SCROLL_SPEED_MIN: u8 = 1;
+const SCROLL_SPEED_MAX: u8 = 10;
+
+fn parse_scroll_speed(token: &str) -> Result<u8> {
+    let t = token.trim();
+    let raw: u8 = t
+        .parse()
+        .map_err(|_| anyhow!("invalid scroll speed `{t}` (expected 1-10)"))?;
+    Ok(raw.clamp(SCROLL_SPEED_MIN, SCROLL_SPEED_MAX))
+}
+
+/// Split `total` into `n` integer parts that sum back to exactly `total` (remainder on the
+/// last part), so pacing a scroll across ticks never changes the net displacement.
+fn split_magnitude(total: i32, n: i32) -> Vec<i32> {
+    let n = n.max(1);
+    let base = total / n;
+    let rem = total - base * n;
+    (0..n)
+        .map(|i| if i == n - 1 { base + rem } else { base })
+        .collect()
+}
+
+/// No speed: identical to pre-speed behavior, one instantaneous `Scroll`. With a speed (clamped
+/// 1-10), split the same total `dy`/`dx` into `11 - speed` ticks (fast = few large ticks, slow =
+/// many small ticks) paced `400 / speed` ms apart, so a higher speed delivers the same total
+/// motion in less wall-clock time via fewer, larger steps.
+fn compile_scroll_ticks(dy: i32, dx: i32, speed: Option<u8>) -> OgCompiledLine {
+    let Some(speed) = speed else {
+        return OgCompiledLine::Commands(vec![CommandPayload::Scroll { dy, dx }]);
+    };
+    let n = (SCROLL_SPEED_MAX + 1 - speed) as i32;
+    // Speed 10 still needs the same observation and dispatch checks.
+    let interval_ms = 400u64 / speed as u64;
+    let dys = split_magnitude(dy, n);
+    let dxs = split_magnitude(dx, n);
+    let ticks = dys
+        .into_iter()
+        .zip(dxs)
+        .map(|(dy, dx)| CommandPayload::Scroll { dy, dx })
+        .collect();
+    OgCompiledLine::PacedScroll {
+        ticks,
+        interval: Duration::from_millis(interval_ms),
     }
 }
 
-fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
+fn parse_compact_scroll_dy_dx(after: &str) -> Result<(i32, i32, Option<u8>)> {
+    let r = after.trim();
+    let parts: Vec<&str> = r.split(',').collect();
+    match parts.as_slice() {
+        [dy] => Ok((dy.trim().parse()?, 0, None)),
+        [dy, dx] => Ok((dy.trim().parse()?, dx.trim().parse()?, None)),
+        [dy, dx, speed] => Ok((
+            dy.trim().parse()?,
+            dx.trim().parse()?,
+            Some(parse_scroll_speed(speed)?),
+        )),
+        _ => bail!("invalid compact scroll args `{after}`"),
+    }
+}
+
+fn parse_scroll_args(rest: &str) -> Result<(i32, i32, Option<u8>)> {
     // Evidence-backed direction fix (Cash confirmed the real native Skydive
     // executor): saying "down" previously emitted negative dy, which
     // revealed content further UP the page -- the opposite of the intended
@@ -1614,45 +1751,57 @@ fn parse_scroll_args(rest: &str) -> Result<(i32, i32)> {
     // wire-schema meaning, only which sign the "down"/"up" words produce.
     let r = rest.trim();
     if r.is_empty() {
-        return Ok((300, 0));
+        return Ok((300, 0, None));
     }
     if r.contains("dy=") || r.contains("dx=") {
         let mut dy = 0i32;
         let mut dx = 0i32;
+        let mut speed: Option<u8> = None;
         for part in r.split(|c: char| c.is_whitespace() || c == ',') {
             if let Some(v) = part.strip_prefix("dy=") {
                 dy = v.parse()?;
             } else if let Some(v) = part.strip_prefix("dx=") {
                 dx = v.parse()?;
+            } else if let Some(v) = part.strip_prefix("speed=") {
+                speed = Some(parse_scroll_speed(v)?);
             }
         }
-        return Ok((dy, dx));
+        return Ok((dy, dx, speed));
     }
-    if let Some((a, b)) = r.split_once(',') {
-        let first: i32 = a.trim().parse()?;
-        let second: i32 = b.trim().parse()?;
-        return Ok((second, first));
+    if r.contains(',') {
+        let parts: Vec<&str> = r.split(',').collect();
+        anyhow::ensure!(
+            parts.len() == 2 || parts.len() == 3,
+            "invalid scroll args `{r}`"
+        );
+        let first: i32 = parts[0].trim().parse()?;
+        let second: i32 = parts[1].trim().parse()?;
+        let speed = parts
+            .get(2)
+            .map(|s| parse_scroll_speed(s))
+            .transpose()?;
+        return Ok((second, first, speed));
     }
     let parts: Vec<&str> = r.split_whitespace().collect();
     if parts.len() == 2 {
         match parts[0].to_ascii_lowercase().as_str() {
-            "down" => return Ok((parts[1].parse::<i32>()?.abs(), 0)),
-            "up" => return Ok((-parts[1].parse::<i32>()?.abs(), 0)),
-            "left" => return Ok((0, -parts[1].parse::<i32>()?.abs())),
-            "right" => return Ok((0, parts[1].parse::<i32>()?.abs())),
+            "down" => return Ok((parts[1].parse::<i32>()?.abs(), 0, None)),
+            "up" => return Ok((-parts[1].parse::<i32>()?.abs(), 0, None)),
+            "left" => return Ok((0, -parts[1].parse::<i32>()?.abs(), None)),
+            "right" => return Ok((0, parts[1].parse::<i32>()?.abs(), None)),
             _ => {
                 let dy: i32 = parts[0].parse()?;
                 let dx: i32 = parts[1].parse()?;
-                return Ok((dy, dx));
+                return Ok((dy, dx, None));
             }
         }
     }
     match r.to_ascii_lowercase().as_str() {
-        "down" => Ok((360, 0)),
-        "up" => Ok((-360, 0)),
-        "left" => Ok((0, -360)),
-        "right" => Ok((0, 360)),
-        _ => Ok((r.parse()?, 0)),
+        "down" => Ok((360, 0, None)),
+        "up" => Ok((-360, 0, None)),
+        "left" => Ok((0, -360, None)),
+        "right" => Ok((0, 360, None)),
+        _ => Ok((r.parse()?, 0, None)),
     }
 }
 
