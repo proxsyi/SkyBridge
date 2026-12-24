@@ -2446,23 +2446,189 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn injected_spoken_intent_stops_instead_of_replacing_the_task() {
+    async fn queued_spoken_instruction_is_held_through_stop_and_resumed_by_continue() {
         use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier};
 
+        // Only the Decision AI classifier's replaceable role (Steer/Queue/Ignore) can route
+        // "Click again" to Queue; Stop/StopEverything/Continue below are deterministic and
+        // never reach this classifier at all.
         struct TestClassifier;
         impl SpokenIntentClassifier for TestClassifier {
             fn classify(&self, text: &str) -> SpokenIntent {
                 match text {
-                    "Click again" => SpokenIntent::Stop,
+                    "Click again" => SpokenIntent::Queue,
                     _ => SpokenIntent::Instruction,
                 }
             }
         }
 
-        assert_spoken_stop("Click again", |backend| {
-            backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
-        })
-        .await;
+        capture_logs();
+        use std::os::unix::fs::PermissionsExt;
+        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &helper,
+            r#"#!/usr/bin/perl
+$| = 1;
+my @say = ("Click the center", "Click again", "Stop.", "Continue.");
+while (read(STDIN, my $head, 9) == 9) {
+    my ($tag, $id, $len) = unpack("a V V", $head);
+    read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
+}
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: axum::body::Bytes| {
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into_owned());
+                async move {
+                    let items = vec![
+                        (30, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\nclick left\\n\"}}]}\n\n"),
+                        (0, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+                    ];
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(async_stream_chunks(items)))
+                        .unwrap()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::LocalSpeech,
+            speech_helper: Some(helper.clone()),
+            coordinate_space: CoordinateSpace::Pixels,
+            dashscope_api_key: SecretApiKey:***(""),
+            dashscope_http_url: format!("http://{addr}/v1/chat/completions"),
+            cua_model: "test".to_owned(),
+            guardian: None,
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 500,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gateway = build_gateway_config(&cfg);
+        let backend = CascadeOrchestratorBackend::new(cfg)
+            .unwrap()
+            .with_spoken_intent_classifier(Arc::new(TestClassifier));
+        let router = axum_router(Arc::new(backend), gateway);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{server_addr}"),
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let camera = sim.clone();
+        let video = tokio::spawn(async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+        let speech = speech_sample();
+
+        // 1) "Click the center" starts task 1 and it keeps running.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        for _ in 0..200 {
+            if executor.clicks.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(executor.clicks.lock().unwrap().len() >= 2);
+
+        // 2) "Click again" classifies as Queue while task 1 is still executing: it must be
+        // held, not started, and task 1 must keep running unreplaced.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !bodies.lock().unwrap().iter().any(|b| b.contains("Click again")),
+            "a queued utterance must not be dispatched to the model while held"
+        );
+        assert!(task_ends(&lifecycle_events(sim.session_id()), 1).is_empty());
+
+        // 3) "Stop." cancels task 1 but must HOLD the queued utterance, not drain it --
+        // this is exactly the PR #64 bug (drain_next_queued() right after cancelling) that
+        // must not be reintroduced here.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        for _ in 0..200 {
+            if !task_ends(&lifecycle_events(sim.session_id()), 1).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            task_ends(&lifecycle_events(sim.session_id()), 1),
+            ["cua_task_cancelled spoken_stop"]
+        );
+        let requests_after_stop = bodies.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            bodies.lock().unwrap().len(),
+            requests_after_stop,
+            "Stop must not auto-start the held queue"
+        );
+        assert!(
+            !bodies.lock().unwrap().iter().any(|b| b.contains("Click again")),
+            "the queued utterance must still not have been dispatched after Stop"
+        );
+
+        // 4) "Continue." rechecks context (fresh here: nothing else interrupted the session)
+        // and resumes the held queue, starting task 2 with the queued text.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        for _ in 0..200 {
+            if bodies.lock().unwrap().iter().any(|b| b.contains("Click again")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            bodies.lock().unwrap().iter().any(|b| b.contains("Click again")),
+            "Continue on fresh context must resume the held queued utterance"
+        );
+        let events = lifecycle_events(sim.session_id());
+        assert!(events.iter().any(|e| {
+            e["stage"] == "instruction_received" && e["task_id"] == 2 && e["source"] == "queued"
+        }));
+
+        video.abort();
+        let _ = sim.close().await;
+        server_task.abort();
+        let _ = std::fs::remove_file(helper);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
