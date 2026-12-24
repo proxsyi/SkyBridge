@@ -424,6 +424,35 @@ async fn capability_check_is_on_demand_and_cached_through_a_configured_model_pro
         .unwrap();
     assert_eq!(status1["last_check"]["passed"], false);
     assert_eq!(status1["last_check"]["model"], "demo");
+    // Reusing the identical URL after a switch must not revive the old observation.
+    {
+        use sky_bridge::upstream_router::BridgeRoutingMode;
+        let mut target = daemon.control_state.target.write().unwrap();
+        let url = target.upstream_url.clone();
+        target.switch(BridgeRoutingMode::Official, url.clone());
+        target.switch(BridgeRoutingMode::Custom, url);
+    }
+    let returned: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(returned["model"], "demo");
+    assert!(returned["last_check"].is_null());
+
+    let capabilities = &result["result"]["capabilities"];
+    assert_eq!(capabilities["adapter"], "open_ai_compat");
+    assert_eq!(capabilities["vision"], "not_observed");
+    assert_eq!(capabilities["actions"], "not_observed");
+    assert_eq!(capabilities["output_streaming"], "unknown");
+    assert_eq!(capabilities["persistent_session_context"], "unsupported_by_adapter");
+    assert_eq!(capabilities["native_multimodal_streaming"], "unsupported_by_adapter");
+    assert_eq!(capabilities["cancellation"]["local_abort"], true);
+    assert_eq!(capabilities["cancellation"]["remote_stop"], "unknown");
+    assert_eq!(&status1["last_check"]["capabilities"], capabilities);
     assert_eq!(
         requests.load(Ordering::SeqCst),
         1,

@@ -9,10 +9,13 @@ use crate::cua_client::{
     FnDeltaSink, RefusedRequestError,
 };
 use crate::orchestrator::ResilientOgDeltaFilter;
+use crate::providers::{CuaWireProtocol, ProviderId};
 use anyhow::{bail, Result};
+use serde::Serialize;
 use sky_bridge_protocol::{compile_og_line, CommandPayload, DecodedVideoFrame, OgCompiledLine};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+use CapabilityEvidence::{NotObserved, Observed, Unknown, UnsupportedByAdapter};
 
 const CHECK_GOAL: &str = "The app already has keyboard focus. Read the 5-digit number in the screenshot and type it. Then press Down, Right and Up, one at a time in that order.";
 const ACTION_KEYS: [&str; 3] = ["down", "right", "up"];
@@ -41,8 +44,82 @@ const CELL: u32 = 24;
 const DIGITS_LEFT: u32 = 92;
 const DIGITS_TOP: u32 = 120;
 
-/// `yes`, `no` or `not shown`, with a short reason.
-type Finding = (&'static str, String);
+/// A negative sample is not proof that the provider lacks the feature.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityEvidence {
+    Observed,
+    NotObserved,
+    Unknown,
+    UnsupportedByAdapter,
+}
+
+impl CapabilityEvidence {
+    fn label(self) -> &'static str {
+        match self {
+            Observed => "yes",
+            NotObserved => "no",
+            Unknown => "not shown",
+            UnsupportedByAdapter => "unsupported by adapter",
+        }
+    }
+}
+
+type Finding = (CapabilityEvidence, String);
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CancellationCapabilities {
+    pub local_abort: bool,
+    pub remote_stop: CapabilityEvidence,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ProviderCapabilities {
+    pub provider: ProviderId,
+    pub adapter: CuaWireProtocol,
+    pub vision: CapabilityEvidence,
+    pub output_streaming: CapabilityEvidence,
+    pub actions: CapabilityEvidence,
+    pub persistent_session_context: CapabilityEvidence,
+    pub native_multimodal_streaming: CapabilityEvidence,
+    pub cancellation: CancellationCapabilities,
+}
+
+impl ProviderCapabilities {
+    /// Same selector as CuaClient::new. Both adapters send history and stills per turn;
+    /// neither sends a remote cancellation command or receives a stop acknowledgement.
+    pub fn configured(provider: ProviderId) -> Self {
+        let adapter = provider.cua_wire_protocol();
+        match adapter {
+            CuaWireProtocol::OpenAiCompat | CuaWireProtocol::AnthropicMessages => Self {
+                provider,
+                adapter,
+                vision: Unknown,
+                output_streaming: Unknown,
+                actions: Unknown,
+                persistent_session_context: UnsupportedByAdapter,
+                native_multimodal_streaming: UnsupportedByAdapter,
+                cancellation: CancellationCapabilities {
+                    local_abort: true,
+                    remote_stop: Unknown,
+                },
+            },
+        }
+    }
+
+    fn adapter_name(self) -> &'static str {
+        match self.adapter {
+            CuaWireProtocol::OpenAiCompat => "OpenAI-compatible Chat Completions",
+            CuaWireProtocol::AnthropicMessages => "Anthropic Messages",
+        }
+    }
+}
+
+pub struct ModelCheck {
+    pub report: String,
+    pub passed: bool,
+    pub capabilities: ProviderCapabilities,
+}
 
 struct Reply {
     text: String,
@@ -62,6 +139,12 @@ pub fn notice(config: &AgentServerConfig) -> String {
 
 /// Returns the report, and whether the model answers, sees images and gives valid commands.
 pub async fn check_model(config: &AgentServerConfig) -> Result<(String, bool)> {
+    let check = check_model_with_capabilities(config).await?;
+    Ok((check.report, check.passed))
+}
+
+/// Return both representations of one explicit check, without a second request.
+pub async fn check_model_with_capabilities(config: &AgentServerConfig) -> Result<ModelCheck> {
     let client = CuaClient::new(config)?;
     let number = (10_000 + uuid::Uuid::new_v4().as_u128() % 90_000).to_string();
     let frame = test_image(&number, config.jpeg_quality)?;
@@ -71,28 +154,55 @@ pub async fn check_model(config: &AgentServerConfig) -> Result<(String, bool)> {
     let answers = answers_finding(&reply);
     let reply = reply.as_ref().ok();
     let (vision, actions) = command_findings(config, reply, &frame, &number);
+    let streaming = streaming_finding(reply);
+    let capabilities = ProviderCapabilities {
+        vision: vision.0,
+        output_streaming: streaming.0,
+        actions: actions.0,
+        ..ProviderCapabilities::configured(config.provider)
+    };
     let passed = [&answers, &vision, &actions]
         .iter()
-        .all(|finding| finding.0 == "yes");
+        .all(|finding| finding.0 == Observed);
     let (usage, cached) = usage_findings(&client, reply);
 
-    let mut report = String::new();
+    let mut report = format!("Adapter: {}\n", capabilities.adapter_name());
     for (name, (verdict, reason)) in [
         ("Model answers", answers),
         ("Vision", vision),
-        ("Streaming", streaming_finding(reply)),
+        ("Streaming", streaming),
         ("Actions", actions),
         ("Token usage", usage),
         ("Cached tokens", cached),
     ] {
-        report.push_str(&format!("{name}: {verdict} - {reason}\n"));
+        report.push_str(&format!("{name}: {} - {reason}\n", verdict.label()));
     }
+    report.push_str(&format!(
+        "Persistent session context: {} - history is resent each turn\n\
+         Native multimodal streaming: {} - still images per request\n\
+         Cancellation: {} - remote stop {}\n",
+        capabilities.persistent_session_context.label(),
+        capabilities.native_multimodal_streaming.label(),
+        if capabilities.cancellation.local_abort {
+            "local only"
+        } else {
+            "no local abort"
+        },
+        match capabilities.cancellation.remote_stop {
+            Unknown => "unknown",
+            evidence => evidence.label(),
+        },
+    ));
     report.push_str(if passed {
         "\nPassed: SkyBridge can use this model."
     } else {
         "\nNot passed: SkyBridge needs a model that answers, sees images and gives valid commands."
     });
-    Ok((report, passed))
+    Ok(ModelCheck {
+        report,
+        passed,
+        capabilities,
+    })
 }
 
 async fn ask(
@@ -130,30 +240,30 @@ async fn ask(
 fn answers_finding(reply: &Result<Reply>) -> Finding {
     match reply {
         Ok(reply) if !reply.text.trim().is_empty() => (
-            "yes",
+            Observed,
             format!("replied in {:.0} ms", reply.telemetry.total_ms),
         ),
-        Ok(_) => ("no", "the reply was empty".to_owned()),
+        Ok(_) => (NotObserved, "the reply was empty".to_owned()),
         Err(err) if err.is::<RefusedRequestError>() => {
-            ("no", "the server refused the request".to_owned())
+            (NotObserved, "the server refused the request".to_owned())
         }
-        Err(_) => ("no", "the request failed".to_owned()),
+        Err(_) => (NotObserved, "the request failed".to_owned()),
     }
 }
 
 fn streaming_finding(reply: Option<&Reply>) -> Finding {
     let Some(reply) = reply else {
-        return ("not shown", "there was no reply".to_owned());
+        return (Unknown, "there was no reply".to_owned());
     };
     let pieces = reply.telemetry.chunk_count;
     if pieces > 1 && reply.span >= MIN_STREAM_SPAN {
         let ms = reply.span.as_millis();
-        ("yes", format!("{pieces} pieces over {ms} ms"))
+        (Observed, format!("{pieces} pieces over {ms} ms"))
     } else if pieces == 1 && reply.text.chars().count() >= MIN_SPLIT_CHARS {
-        ("no", "the whole reply came in one piece".to_owned())
+        (NotObserved, "the whole reply came in one piece".to_owned())
     } else {
         let reason = "the reply was too short or too fast to tell";
-        ("not shown", reason.to_owned())
+        (Unknown, reason.to_owned())
     }
 }
 
@@ -165,7 +275,7 @@ fn command_findings(
     number: &str,
 ) -> (Finding, Finding) {
     let unavailable = |reason: &str| {
-        let finding = ("not shown", reason.to_owned());
+        let finding = (Unknown, reason.to_owned());
         (finding.clone(), finding)
     };
     let Some(reply) = reply else {
@@ -209,9 +319,9 @@ fn command_findings(
         prefix += 1;
     }
     let vision = if typed == number {
-        ("yes", "read the number in the test image".to_owned())
+        (Observed, "read the number in the test image".to_owned())
     } else {
-        ("no", "did not type the image number".to_owned())
+        (NotObserved, "did not type the image number".to_owned())
     };
     let keys = &commands[prefix..];
     let complete = keys.len() == ACTION_KEYS.len() && keys.iter().zip(ACTION_KEYS).all(|(cmd, expected)| {
@@ -219,27 +329,27 @@ fn command_findings(
     });
     let actions = if valid && typed == number && complete {
         (
-            "yes",
+            Observed,
             format!("{} valid commands, none were run", commands.len()),
         )
     } else {
-        ("no", "did not give the commands asked for".to_owned())
+        (NotObserved, "did not give the commands asked for".to_owned())
     };
     (vision, actions)
 }
 
 fn usage_findings(client: &CuaClient, reply: Option<&Reply>) -> (Finding, Finding) {
     let Some(reply) = reply else {
-        let none = ("not shown", "there was no reply".to_owned());
+        let none = (Unknown, "there was no reply".to_owned());
         return (none.clone(), none);
     };
     let t = &reply.telemetry;
     let (prompt, completion) = (t.prompt_tokens, t.completion_tokens);
     let cached = if t.cached_tokens_reported {
-        ("yes", format!("{} in all", t.cached_tokens))
+        (Observed, format!("{} in all", t.cached_tokens))
     } else {
         (
-            "not shown",
+            Unknown,
             "the server did not report cached tokens".to_owned(),
         )
     };
@@ -250,15 +360,15 @@ fn usage_findings(client: &CuaClient, reply: Option<&Reply>) -> (Finding, Findin
             || body.get("stream_options").is_some()
             || body.get("usage").is_some();
         let usage = if asked {
-            ("no", "the server sent no token counts")
+            (NotObserved, "the server sent no token counts")
         } else {
             let reason = "none were sent, and SkyBridge does not ask this kind of server for them";
-            ("not shown", reason)
+            (Unknown, reason)
         };
         return ((usage.0, usage.1.to_owned()), cached);
     }
     let usage = format!("{prompt} prompt and {completion} reply tokens in all");
-    (("yes", usage), cached)
+    ((Observed, usage), cached)
 }
 
 /// A white picture with a number in large black digits.
@@ -413,6 +523,10 @@ mod tests {
             "Actions: yes - 4 valid commands",
             "Token usage: yes - 50 prompt and 7 reply tokens",
             "Cached tokens: yes - 0 in all",
+            "Adapter: OpenAI-compatible Chat Completions",
+            "Persistent session context: unsupported by adapter",
+            "Native multimodal streaming: unsupported by adapter",
+            "Cancellation: local only - remote stop unknown",
         ] {
             assert!(report.contains(line), "{line}\n{report}");
         }

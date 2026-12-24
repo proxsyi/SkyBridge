@@ -16,12 +16,16 @@ The notice identifies the provider. Neither the notice nor the report prints the
 A made-up example:
 
 ```text
+Adapter: OpenAI-compatible Chat Completions
 Model answers: yes - replied in 640 ms
 Vision: yes - read the number in the test image
 Streaming: yes - 15 pieces over 410 ms
 Actions: yes - 4 valid commands, none were run
 Token usage: yes - 10420 prompt and 40 reply tokens in all
 Cached tokens: not shown - the token counts do not mention them
+Persistent session context: unsupported by adapter - history is resent each turn
+Native multimodal streaming: unsupported by adapter - still images per request
+Cancellation: local only - remote stop unknown
 
 Passed: SkyBridge can use this model.
 ```
@@ -55,10 +59,14 @@ Token counts are requested from `dashscope`, `openai`, `gemini`, `deepseek` and 
 
 ## Through the bundled bridge's admin status
 
-The bundled `sky-bridge` daemon exposes this same check over its local admin API (`127.0.0.1:8766` by default, already used by the SwiftUI menu bar app — no new unauthenticated network surface, no new listener, and existing admin access boundaries are unchanged). It reuses `check_model` exactly as above; nothing here reimplements the check.
+The bundled `sky-bridge` daemon exposes this same check over its local admin API (`127.0.0.1:8766` by default, already used by the SwiftUI menu bar app — no new unauthenticated network surface, no new listener, and existing admin access boundaries are unchanged). It uses the same Rust check and pass criteria as the CLI.
 
-- `GET /admin/v1/capabilities` — **always automatic, never makes a network request.** Reports whether a check could be run right now (`available`), the configured model name if so, a plain `reason` if not, and the `last_check` result if one has ever been run (`null` otherwise). Polling this endpoint, including repeatedly, never contacts the model.
-- `POST /admin/v1/capabilities/check` — **the only way a check actually runs, and only when explicitly called.** It is never triggered by a status poll, a mode switch, startup, or any other automatic path. On success it caches the result (visible on the next `GET`) and returns it immediately; the cache only changes when this endpoint is called again.
+- `GET /admin/v1/capabilities` — **read-only, never makes a model request.** Reports whether a check could be run right now (`available`), the configured model name if so, a plain `reason` if not, and the `last_check` result for this routing generation (`null` until checked). Polling this endpoint, including repeatedly, never contacts the model.
+- `POST /admin/v1/capabilities/check` — **the only way a check actually runs, and only when explicitly called.** It is never triggered by a status poll, a mode switch, startup, or any other automatic path. On success it caches the result (visible on the next `GET`) and returns it immediately; a mode or URL change invalidates the result, even if you switch back. A check that finishes after its route changed returns `409 Conflict` without replacing the current result. This does not recall an already sent request.
+
+`GET` returns `capabilities` for the configured adapter even before a check (`null` without a known profile). After a check, it matches `last_check.capabilities` and the POST response's `result.capabilities`. `provider` is the configured preset, not an identification of the service behind a proxy. `adapter` uses the same wire selection as the session: `open_ai_compat` for the bundled profile, or `anthropic_messages` for standalone Anthropic checks.
+
+`vision`, `output_streaming` and `actions` start as `unknown`. The check maps yes to `observed`, no to `not_observed` and inconclusive results to `unknown`. These describe one sample, not a routing policy. `persistent_session_context` and `native_multimodal_streaming` are `unsupported_by_adapter` on both request-based paths, not claims about other provider APIs. A prompt-cache hit is not session continuity. `cancellation.local_abort` is a configured client ability, not a probe; `cancellation.remote_stop` remains `unknown`.
 
 This only has something to check when SkyBridge itself is routing to a known custom model profile — the bridge's own loopback adapter at `http://127.0.0.1:<port>/p/<model>/v1`, which is the one case where SkyBridge holds a model name it can build a request for. It fails closed with a clear `reason` (and `POST` responds `409 Conflict`, never silently as if checked) for:
 
