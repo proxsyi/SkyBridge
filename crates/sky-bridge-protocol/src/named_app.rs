@@ -20,7 +20,7 @@ pub(crate) struct LocalInput {
     submitted: AtomicBool,
     revoked: AtomicBool,
     // Serialize acceptance of the first sample with physical-input fences.
-    observed: std::sync::Mutex<bool>,
+    observed: std::sync::Mutex<Option<Observation>>,
     // One receipt, consumed when the next turn binds, never on text reservation.
     confirmed: std::sync::Mutex<Option<(u64, String)>>,
 }
@@ -160,7 +160,7 @@ impl LocalInput {
     pub(crate) fn physical_input(&self, handle: &crate::SessionHandle) -> i64 {
         let observed = self.observed.lock().unwrap();
         let fence = handle.mark_nack_fence();
-        if *observed
+        if observed.is_some()
             || self.drafted.load(Ordering::Acquire)
             || self.submitted.load(Ordering::Acquire)
         {
@@ -174,7 +174,11 @@ impl LocalInput {
         if capture < handle.min_fresh_ntp_ms() {
             return false;
         }
-        *observed = true;
+        *observed = Some(Observation {
+            capture,
+            input_epoch: handle.inner.input_epoch(),
+            abort_epoch: handle.inner.abort_epoch(),
+        });
         true
     }
 
@@ -333,6 +337,32 @@ impl LocalRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Observation {
+    capture: i64,
+    input_epoch: u64,
+    abort_epoch: u64,
+}
+
+/// Read-only evidence for a paced line. Never reserve another task action on a tick.
+pub(crate) struct ScrollFence {
+    observation: Observation,
+    input: Arc<LocalInput>,
+    observer: Frontmost,
+    identity: (String, String),
+}
+
+impl ScrollFence {
+    pub(crate) fn current(&self, session: &crate::webrtc_peer::SessionInner) -> bool {
+        (self.observer)().as_ref() == Some(&self.identity)
+            && *self.input.observed.lock().unwrap() == Some(self.observation)
+            && self.observation.capture >= session.frames.min_fresh_ntp_ms()
+            && self.observation.input_epoch == session.input_epoch()
+            && self.observation.abort_epoch == session.abort_epoch()
+            && !self.input.revoked()
+    }
+}
+
 /// Only the interpretation survives turns. Rebind evidence on every picture.
 pub(crate) struct Target {
     request: LocalRequest,
@@ -359,6 +389,26 @@ impl Target {
             needs_observation: false,
             fresh_after_execution,
         }
+    }
+
+    pub(crate) fn scroll_fence(&self, input: &Arc<LocalInput>, capture: i64) -> Option<ScrollFence> {
+        let observation = (*input.observed.lock().unwrap())?;
+        if observation.capture != capture || capture <= 0 || input.revoked() {
+            return None;
+        }
+        let identity = (self.request.frontmost)()?;
+        let name = identity.0.to_lowercase();
+        if name.trim().is_empty() || !bundle_is_plausible(&name, &identity.1)
+            || self.request.app.as_ref().is_some_and(|app| app.focus_only || app.name != name)
+        {
+            return None;
+        }
+        Some(ScrollFence {
+            observation,
+            input: Arc::clone(input),
+            observer: self.request.frontmost,
+            identity,
+        })
     }
 
     pub(crate) fn dictation_focus(&self) -> bool {

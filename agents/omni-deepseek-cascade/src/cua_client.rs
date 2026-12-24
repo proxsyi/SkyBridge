@@ -116,9 +116,9 @@ Pointer (move before clicking; release held inputs in the same turn):
 moveX,Y | move +dX,-dY
 click left|right|middle|b4|b5 | double_click
 drag left|right|middle | drag X1,Y1 X2,Y2
-scroll dx,dy (positive dy down) | angle degrees
-Scale dy magnitude to the user's wording: a small nudge is dy ~120; "a lot"/"way more"/"significantly more" is dy ~1200 or more, repeated if still insufficient.
-Verify scroll direction from the next screenshot before deciding to reverse it: a single scroll step followed by a screenshot showing it was wrong is the only reliable way to confirm which way the view actually moved. Do not flip direction again after only one step; reversing repeatedly without checking the result wastes turns and can undo correct progress.
+scroll dx,dy[,speed] (integer pixels, positive dy down) | angle degrees
+Scale dy to the request: ~120 for a nudge, ~1200 or more for a lot. Omit speed for one immediate scroll. Only for requested pacing with bundled Mac focus checks, append 1 (slow) to 10 (fast); speed never changes total pixels.
+Check the next screenshot before repeating or reversing. Do not oscillate.
 Keyboard:
 hold command|shift|option|control|left|right|KEY | press KEY | release (button:X=mouse)
 Close one tab: only if focused with multiple tabs visible, press cmd+w once. Never retry, click or guess. Stop if unsure. Verify before finish.

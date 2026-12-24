@@ -74,6 +74,8 @@ pub(crate) struct SessionInner {
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
     abort_epoch: AtomicU64,
+    // NACKs can retire the same picture repeatedly without aborting a turn.
+    input_epoch: AtomicU64,
     abort_notice: Notify,
     pub(crate) last_held_modifiers: Mutex<Vec<String>>,
     /// Latest `hold` or `drag` command sent without a later `release`. Kept after the client
@@ -259,7 +261,7 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
-        self.send_for_turn(updates, wait_for_results, times, None, None)
+        self.send_for_turn(updates, wait_for_results, times, None, None, None)
             .await
     }
 
@@ -274,6 +276,10 @@ impl SessionInner {
         self.abort_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn input_epoch(&self) -> u64 {
+        self.input_epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) async fn send_for_turn(
         &self,
         updates: Vec<CommandUpdate>,
@@ -281,6 +287,7 @@ impl SessionInner {
         times: Option<Arc<TurnCommandTimes>>,
         turn_epoch: Option<u64>,
         submission: Option<(&crate::named_app::LocalInput, &crate::named_app::Target)>,
+        scroll: Option<&crate::named_app::ScrollFence>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
@@ -378,6 +385,10 @@ impl SessionInner {
                         ..
                     }]
                 );
+        // No await between this last focus/input check and sequence allocation.
+        if scroll.is_some_and(|fence| !fence.current(self)) {
+            return Err(crate::named_app::InputBlocked.into());
+        }
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
         let rx = registration.map(|mut pending| {
             let (tx, rx) = oneshot::channel();
@@ -1080,6 +1091,7 @@ pub async fn accept_webrtc_session(
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
         abort_epoch: AtomicU64::new(0),
+        input_epoch: AtomicU64::new(0),
         abort_notice: Notify::new(),
         last_held_modifiers: Mutex::new(Vec::new()),
         open_press: StdMutex::new(None),
@@ -1350,6 +1362,11 @@ async fn handle_datachannel_message(
             results,
             held_modifiers,
         } => {
+            if results.iter().any(|item| {
+                item.status == "interrupted" || item.code.as_deref() == Some("stale_context")
+            }) {
+                inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             *inner.last_held_modifiers.lock().await = held_modifiers.clone();
             forget_skipped_press(&mut inner.open_press.lock().unwrap(), &results);
             let mut effective_batch_seq = batch_seq;
@@ -1442,6 +1459,7 @@ async fn handle_datachannel_message(
             held_modifiers,
             ..
         } => {
+            inner.input_epoch.fetch_add(1, Ordering::AcqRel);
             *inner.last_held_modifiers.lock().await = held_modifiers.clone();
             inner.frames.mark_nack_fence();
             handler
@@ -1954,6 +1972,7 @@ mod session_end_tests {
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
             abort_epoch: AtomicU64::new(0),
+            input_epoch: AtomicU64::new(0),
             abort_notice: Notify::new(),
             last_held_modifiers: Mutex::new(Vec::new()),
             open_press: StdMutex::new(None),
@@ -2035,6 +2054,157 @@ mod session_end_tests {
             &[2, 1],
         )
         .await;
+    }
+
+    async fn scroll_turn(observer: crate::named_app::Frontmost) -> (
+        SessionHandle,
+        crate::guardian::TaskInputPolicy,
+        crate::OgTurnStreamer,
+        mpsc::UnboundedReceiver<String>,
+    ) {
+        let mut inner = open_test_session().await;
+        let (tx, writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner };
+        let goal = "scroll down slowly";
+        let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
+        assert!(policy.accept_observation(&handle, 10));
+        let turn = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None)
+            .with_local_target(goal, observer);
+        (handle, policy, turn, writes)
+    }
+
+    #[tokio::test]
+    async fn scroll_speed_focus_loss_stops_ticks_and_suffix() {
+        static LOST: AtomicBool = AtomicBool::new(false);
+        let (handle, _, mut turn, mut writes) = scroll_turn(|| {
+            if LOST.load(Ordering::Acquire) {
+                None
+            } else {
+                hermes_foreground()
+            }
+        })
+        .await;
+        let result = {
+            let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,8\nclick left\n"));
+            assert!(futures_util::poll!(&mut push).is_pending());
+            assert!(writes.try_recv().unwrap().contains("computer.scroll"));
+            LOST.store(true, Ordering::Release);
+            push.await
+        };
+        assert!(writes.try_recv().is_err(), "wrote after focus loss");
+        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
+        assert!(turn.push_delta("click left\n").await.is_err());
+        handle.inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn scroll_speed_physical_input_blocks_queued_tick() {
+        let (handle, policy, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,8\nclick left\n"));
+        assert!(futures_util::poll!(&mut push).is_pending());
+        assert!(writes.try_recv().unwrap().contains("computer.scroll"));
+        let fifo = handle.inner.dc_send_lock.lock().await;
+        // Drive past the 50 ms delay into the locked send queue. With no video
+        // published the NACK cannot advance the frame fence or abort epoch.
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut push).await.is_err());
+        let next = handle.inner.next_batch_seq.load(Ordering::Acquire);
+        policy.physical_input(&handle);
+        drop(fifo);
+        let result = push.await;
+        assert_eq!(handle.inner.next_batch_seq.load(Ordering::Acquire), next);
+        assert!(writes.try_recv().is_err());
+        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
+        handle.inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn scroll_speed_max_speed_single_tick_still_checks_fence_before_dispatch() {
+        // Speed 10 -> 11-10=1 tick, no pacing wait at all. The only thing that can
+        // still catch a focus/physical-input race for this single tick is the
+        // scroll-fence recheck inside `dispatch_paced_scroll` immediately before
+        // the tick is sent -- confirm it still fires even though there is no
+        // multi-tick loop or inter-tick sleep to hang the race on.
+        let (handle, policy, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,10\nclick left\n"));
+        let fifo = handle.inner.dc_send_lock.lock().await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut push).await.is_err());
+        let next = handle.inner.next_batch_seq.load(Ordering::Acquire);
+        policy.physical_input(&handle);
+        drop(fifo);
+        let result = push.await;
+        assert_eq!(handle.inner.next_batch_seq.load(Ordering::Acquire), next);
+        assert!(writes.try_recv().is_err(), "the single speed-10 tick dispatched anyway");
+        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
+        handle.inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn scroll_speed_dispatches_separate_paced_ticks_preserving_total_displacement() {
+        let (handle, _, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let inner = &handle.inner;
+        // speed 8 -> 11-8=3 ticks of 200 each, 400/8=50ms apart.
+        let sent = turn.push_delta("scroll600,0,8\n").await.unwrap();
+        assert_eq!(sent, 3);
+        turn.finish_with_timeout(Duration::ZERO).await.unwrap();
+
+        let batches: Vec<_> = std::iter::from_fn(|| writes.try_recv().ok())
+            .map(|wire| serde_json::from_str::<serde_json::Value>(&wire).unwrap())
+            .filter(|event| event["type"] == "computer.commands")
+            .collect();
+        // One wire batch per tick.
+        assert_eq!(batches.len(), 3);
+        let mut total_dy = 0i64;
+        for batch in &batches {
+            let updates = batch["updates"].as_array().unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0]["command"]["type"], "computer.scroll");
+            total_dy += updates[0]["command"]["dy"].as_i64().unwrap();
+        }
+        assert_eq!(total_dy, 600);
+        inner.close_connection().await;
+    }
+
+    /// Cancellation mid-sequence (a new instruction/abort bumping the abort epoch)
+    /// must stop any remaining queued ticks immediately -- no tick fires after cancellation.
+    #[tokio::test]
+    async fn scroll_speed_cancellation_stops_remaining_ticks_immediately() {
+        let (handle, _, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let inner = &handle.inner;
+        // speed 5 -> 11-5=6 ticks of 100 each, 400/5=80ms apart: enough ticks and headroom to
+        // reliably cancel after the first tick lands but well before the sixth would.
+        let task = tokio::spawn(async move {
+            let sent = turn.push_delta("scroll600,0,5\n").await.unwrap();
+            let error = turn.finish_with_timeout(Duration::ZERO).await.unwrap_err();
+            assert!(error.is::<crate::named_app::InputBlocked>());
+            sent
+        });
+
+        // Wait for the first tick's wire write, then cancel the task's turn.
+        let first = tokio::time::timeout(Duration::from_secs(2), writes.recv())
+            .await
+            .expect("first tick did not arrive in time")
+            .expect("writes channel closed early");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first).unwrap()["type"],
+            "computer.commands"
+        );
+        inner.abort_turn(Some(0)).await.unwrap();
+
+        let sent = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("turn did not stop promptly after cancellation")
+            .unwrap();
+        assert!(sent < 6, "expected cancellation before all 6 ticks sent, got {sent}");
+
+        // No further tick arrives after cancellation, even after waiting past the pacing
+        // interval that would have delivered the next one.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert!(
+            writes.try_recv().is_err(),
+            "a queued tick fired after cancellation"
+        );
+        inner.close_connection().await;
     }
 
     #[tokio::test]
