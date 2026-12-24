@@ -296,7 +296,7 @@ fn command_findings(
     let mut commands = Vec::new();
     let mut finished = false;
     for line in lines.lines() {
-        match compile_og_line(line) {
+        match compile_og_line(line, None, None) {
             Ok(None) => continue,
             Ok(Some(OgCompiledLine::FinishSignal)) if !finished => finished = true,
             Ok(Some(OgCompiledLine::Commands(batch))) if !finished => commands.extend(batch),
