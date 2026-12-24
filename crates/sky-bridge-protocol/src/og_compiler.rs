@@ -381,7 +381,7 @@ impl OgTurnStreamer {
             return Ok(sent);
         }
 
-        let Some(compiled) = compile_og_line(raw_line)? else {
+        let Some(compiled) = compile_og_line(raw_line, None, None)? else {
             return Ok(0);
         };
 
@@ -686,7 +686,7 @@ fn strip_live_text_prefix(s: &str) -> Option<&str> {
 /// Compile a single `"og"` DSL line (or raw `CommandPayload` JSON line) into wire `CommandPayload`(s).
 /// Supports all 33 `Command.Kind`s, all 11 `computer.ink` tools, all 10 `computer.ink` gestures,
 /// compact forms (`move467,162`, `sleep250`, `scroll-360`), and ergonomic shorthands (`double_click`, `note X,Y:TEXT`).
-pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
+pub fn compile_og_line(raw: &str, width: Option<u32>, height: Option<u32>) -> Result<Option<OgCompiledLine>> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('#')
@@ -714,7 +714,7 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
                     || after_ws.starts_with("rel:")
                     || after_ws.starts_with('('))
             {
-                let (x, y) = parse_coord_axes(after_ws)?;
+                let (x, y) = parse_coord_axes(after_ws, width, height)?;
                 return Ok(Some(OgCompiledLine::Commands(vec![CommandPayload::Move {
                     x,
                     y,
@@ -793,7 +793,7 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
             if !rest.is_empty() && rest.contains(',') {
                 let mut parts = rest.split_whitespace();
                 let coords = parts.next().unwrap_or("");
-                let (x, y) = parse_coord_axes(coords)?;
+                let (x, y) = parse_coord_axes(coords, width, height)?;
                 let button = normalize_button(parts.next().unwrap_or("left"));
                 Ok(Some(OgCompiledLine::Commands(vec![
                     CommandPayload::Move { x, y },
@@ -809,7 +809,7 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
         "double_click" | "dblclick" => {
             if !rest.is_empty() && rest.contains(',') {
                 let mut parts = rest.split_whitespace();
-                let (x, y) = parse_coord_axes(parts.next().unwrap_or(""))?;
+                let (x, y) = parse_coord_axes(parts.next().unwrap_or(""), width, height)?;
                 let button = normalize_button(parts.next().unwrap_or("left"));
                 Ok(Some(OgCompiledLine::Commands(vec![
                     CommandPayload::Move { x, y },
@@ -830,7 +830,7 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
         }
         "right_click" => {
             if !rest.is_empty() && rest.contains(',') {
-                let (x, y) = parse_coord_axes(rest)?;
+                let (x, y) = parse_coord_axes(rest, width, height)?;
                 Ok(Some(OgCompiledLine::Commands(vec![
                     CommandPayload::Move { x, y },
                     CommandPayload::Click {
@@ -846,8 +846,8 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
         "drag" => {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.len() >= 2 && tokens[0].contains(',') && tokens[1].contains(',') {
-                let (x1, y1) = parse_coord_axes(tokens[0])?;
-                let (x2, y2) = parse_coord_axes(tokens[1])?;
+                let (x1, y1) = parse_coord_axes(tokens[0], width, height)?;
+                let (x2, y2) = parse_coord_axes(tokens[1], width, height)?;
                 let button = normalize_button(tokens.get(2).copied().unwrap_or("left"));
                 Ok(Some(OgCompiledLine::Commands(vec![
                     CommandPayload::Move { x: x1, y: y1 },
@@ -856,7 +856,7 @@ pub fn compile_og_line(raw: &str) -> Result<Option<OgCompiledLine>> {
                     CommandPayload::Release {},
                 ])))
             } else if tokens.len() == 1 && tokens[0].contains(',') {
-                let (x2, y2) = parse_coord_axes(tokens[0])?;
+                let (x2, y2) = parse_coord_axes(tokens[0], width, height)?;
                 Ok(Some(OgCompiledLine::Commands(vec![
                     CommandPayload::Move { x: x2, y: y2 },
                     CommandPayload::Drag {
@@ -1524,7 +1524,11 @@ fn parse_point(token: &str) -> Result<Point> {
     Ok(Point { x, y })
 }
 
-fn parse_coord_axes(token: &str) -> Result<(CoordinateAxis, CoordinateAxis)> {
+pub fn parse_coord_axes(
+    token: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(CoordinateAxis, CoordinateAxis)> {
     let cleaned = token.trim();
     if let Some(rel) = cleaned.strip_prefix("rel:") {
         let p = parse_point(rel)?;
@@ -1541,16 +1545,25 @@ fn parse_coord_axes(token: &str) -> Result<(CoordinateAxis, CoordinateAxis)> {
     } else if xs.starts_with('+') || xs.starts_with('-') {
         CoordinateAxis::Relative(xs.parse()?)
     } else {
-        CoordinateAxis::Absolute(xs.parse()?)
+        CoordinateAxis::Absolute(clamp_coord(xs.parse::<i32>()?, width))
     };
     let y = if let Some(r) = ys.strip_prefix("rel:") {
         CoordinateAxis::Relative(r.parse()?)
     } else if ys.starts_with('+') || ys.starts_with('-') {
         CoordinateAxis::Relative(ys.parse()?)
     } else {
-        CoordinateAxis::Absolute(ys.parse()?)
+        CoordinateAxis::Absolute(clamp_coord(ys.parse::<i32>()?, height))
     };
     Ok((x, y))
+}
+
+/// Clamp an absolute pixel coordinate to `0..=bound` when a frame bound is known.
+/// Relative deltas pass through unchanged; `None` preserves prior behavior exactly.
+fn clamp_coord(v: i32, bound: Option<u32>) -> i32 {
+    match bound {
+        Some(b) if b > 0 => v.clamp(0, b as i32),
+        _ => v,
+    }
 }
 
 fn normalize_button(s: &str) -> String {

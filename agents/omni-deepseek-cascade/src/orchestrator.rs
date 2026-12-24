@@ -2429,7 +2429,7 @@ impl ResilientOgDeltaFilter {
                             self.frame_height,
                         );
                     }
-                    match sky_bridge_protocol::compile_og_line(&raw_line) {
+                    match sky_bridge_protocol::compile_og_line(&raw_line, Some(self.frame_width), Some(self.frame_height)) {
                         Ok(compiled) => {
                             use sky_bridge_protocol::{CommandPayload, OgCompiledLine};
                             // Preserve normal EOF cleanup: `hold left` and `drag left`
