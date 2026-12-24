@@ -408,11 +408,8 @@ impl Target {
             if std::mem::replace(&mut self.needs_observation, true) {
                 return false;
             }
-            // Frontmost identity cannot verify Spotlight's field or selection.
-            if is_cmd_tab_chord(payloads) {
-                return true;
-            }
-            if app.focus_only {
+            // A switcher chord cannot establish which app will receive focus.
+            if app.focus_only || is_cmd_tab_chord(payloads) {
                 return false;
             }
             let Some((name, bundle)) = (self.request.frontmost)() else {

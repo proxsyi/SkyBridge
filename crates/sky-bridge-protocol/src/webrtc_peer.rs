@@ -2148,6 +2148,11 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn focus_route_unknown_destination_cannot_cycle_apps() {
+        assert_local_block("Focus the Hermes Beta app", None, "press cmd+tab\n").await;
+    }
+
+    #[tokio::test]
     async fn named_app_trailing_courtesy_word_keeps_focus_only() {
         // A trailing "please" must not change the parsed request: it stays a
         // focus-only switch and still allows no typing or clicking.
