@@ -1653,7 +1653,7 @@ impl SessionOrchestrator {
     }
 
     /// Completes the task, but only after an attached verifier confirms the result. Without one,
-    /// this is just `complete_task_if_current`. Nothing is ever sent again from here.
+    /// only a reported success completes it; silence fails it. No command is ever resent from here.
     async fn complete_verified_task(
         &self,
         epoch: u64,
@@ -1664,7 +1664,19 @@ impl SessionOrchestrator {
         cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> std::result::Result<(), RunFailure> {
         let Some(verifier) = self.outcome_verifier.as_deref() else {
-            return self.complete_task_if_current(epoch, reason).await;
+            if reported_success {
+                return self.complete_task_if_current(epoch, reason).await;
+            }
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            // A command without a result may still hold a key or button.
+            self.clean_up_failed_turn(cleanup).await;
+            // A replacement must not start midway and have its status label cleared.
+            let _start = self.run_start.lock().await;
+            self.fail_task_if_current(epoch, "incomplete_response", INCOMPLETE_RESPONSE_REASON)
+                .await;
+            return Ok(());
         };
         let (goal, fence_ntp_ms, ran_action, skipped_or_failed_action) = {
             let st = self.state.lock().await;
@@ -2306,6 +2318,8 @@ const NOTHING_RAN_REASON: &str = "no command ran for this goal";
 const ACTIONS_NOT_RUN_REASON: &str =
     "The app reported an action failure or skip. No successful action was confirmed.";
 const NOT_VERIFIED_REASON: &str = "The result could not be verified.";
+const INCOMPLETE_RESPONSE_REASON: &str =
+    "The model stopped responding before confirming the task was complete.";
 /// A stalled verifier must not keep a finished task open.
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest margin `post_action_render_margin_ms` returns, for when the commands are unknown.

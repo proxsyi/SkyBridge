@@ -40,7 +40,9 @@ The primary vision model client (`CuaClient`) is a two-variant enum selected onc
 
 `CascadeOrchestratorBackend::with_outcome_verifier` requires confirmation before a new session accepts planner completion. Without an attachment, the session skips this step without calling a model. No verifier model is bundled. Direct focus-only tasks keep their separate foreground check.
 
-`verify_with_evidence` receives the original goal, whether the planner reported success, the sampled JPEG and capture timestamp, and task-level action result flags. The default implementation delegates to `verify` and ignores the extra evidence. Override it to inspect the frame. Two empty replies after an action are not a success claim and do not bypass the check.
+`verify_with_evidence` receives the original goal, whether the planner reported success, the sampled JPEG and capture timestamp, and task-level action result flags. The default implementation delegates to `verify` and ignores the extra evidence. Override it to inspect the frame.
+
+Two empty replies in a row after an action are not a success claim. Without a verifier, the task fails with code `incomplete_response` and the message “The model stopped responding before confirming the task was complete.” With one attached, the task completes only on a fresh `Verified`. Neither path replays the action.
 
 Only `Verified` permits completion. Stale evidence, `Unverified`, `Skipped` from an explicitly attached verifier (including an explicitly attached no-op), or a ten-second timeout produces a task error without replay. Verification grants no permission to dispatch or submit.
 
