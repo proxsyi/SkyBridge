@@ -618,7 +618,7 @@ async fn ai_check_preferences_reject_unknown_role_without_changing_state() {
     // Start from a non-default state so an accidental reset is also caught.
     let resp = http_client
         .post(&url)
-        .json(&json!({"role": "verifier", "enabled": true}))
+        .json(&json!({"role": "guardian", "enabled": true}))
         .send()
         .await
         .unwrap();
@@ -628,7 +628,7 @@ async fn ai_check_preferences_reject_unknown_role_without_changing_state() {
     let checks = temp_dir.join("ai-checks.json");
     let original = std::fs::read(&checks).unwrap();
 
-    for role in ["unknown", "Guardian"] {
+    for role in ["unknown", "Guardian", "decision", "verifier"] {
         let status = http_client
             .post(&url)
             .json(&json!({"role": role, "enabled": true}))
@@ -647,7 +647,7 @@ async fn ai_check_preferences_reject_unknown_role_without_changing_state() {
     let current: Value = resp.json().await.unwrap();
     assert_eq!(
         current,
-        json!({"decision": false, "guardian": false, "verifier": true})
+        json!({"decision": false, "guardian": true, "verifier": false})
     );
     assert_eq!(std::fs::read(&config_file).unwrap(), saved);
     assert_eq!(std::fs::read(&checks).unwrap(), original);

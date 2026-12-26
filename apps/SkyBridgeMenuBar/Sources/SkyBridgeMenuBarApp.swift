@@ -881,26 +881,12 @@ final class BridgeViewModel: ObservableObject {
 
 // MARK: - Root Container Switching Onboarding & Main Control Panel
 
-private enum AICheckRole: String, Encodable {
-    case decision, guardian, verifier
-}
-
 private struct AICheckPreferences: Decodable {
-    let decision: Bool
     let guardian: Bool
-    let verifier: Bool
-
-    func isEnabled(_ role: AICheckRole) -> Bool {
-        switch role {
-        case .decision: return decision
-        case .guardian: return guardian
-        case .verifier: return verifier
-        }
-    }
 }
 
 private struct AICheckUpdate: Encodable {
-    let role: AICheckRole
+    let role = "guardian"
     let enabled: Bool
 }
 
@@ -926,17 +912,17 @@ private final class AIChecksModel: ObservableObject {
         isLoading = false
     }
 
-    func save(_ role: AICheckRole, enabled: Bool, adminBaseURL: String) {
+    func save(enabled: Bool, adminBaseURL: String) {
         guard !isLoading, !isSaving, let preferences,
-              preferences.isEnabled(role) != enabled else { return }
+              preferences.guardian != enabled else { return }
         isSaving = true
         Task {
             let saved = await Self.request(
                 adminBaseURL: adminBaseURL,
-                update: AICheckUpdate(role: role, enabled: enabled)
+                update: AICheckUpdate(enabled: enabled)
             )
             // After a failed save the stored value is unknown, so require a reload.
-            self.preferences = saved?.isEnabled(role) == enabled ? saved : nil
+            self.preferences = saved?.guardian == enabled ? saved : nil
             isSaving = false
         }
     }
@@ -1007,9 +993,11 @@ private struct BridgeSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {
-                aiCheckToggle("Decision", role: .decision)
-                aiCheckToggle("Guardian", role: .guardian)
-                aiCheckToggle("Verifier", role: .verifier)
+                Toggle("Guardian preference", isOn: Binding(
+                    get: { aiChecks.preferences?.guardian ?? false },
+                    set: { aiChecks.save(enabled: $0, adminBaseURL: vm.adminBaseURL) }
+                ))
+                .disabled(aiChecks.preferences == nil || aiChecks.isLoading || aiChecks.isSaving)
                 if aiChecks.isSaving {
                     Text("Saving…").font(.callout).foregroundStyle(.secondary)
                 } else if aiChecks.isLoading {
@@ -1026,7 +1014,7 @@ private struct BridgeSettingsView: View {
             } header: {
                 Text("AI Checks")
             } footer: {
-                Text("These switches save your preferences. No check models are available to download yet. Existing Guardian and profile settings are unchanged.")
+                Text("This saves a preference only. It does not turn on review or change your active profile.")
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1042,13 +1030,7 @@ private struct BridgeSettingsView: View {
         }
     }
 
-    private func aiCheckToggle(_ title: String, role: AICheckRole) -> some View {
-        Toggle(title, isOn: Binding(
-            get: { aiChecks.preferences?.isEnabled(role) ?? false },
-            set: { aiChecks.save(role, enabled: $0, adminBaseURL: vm.adminBaseURL) }
-        ))
-        .disabled(aiChecks.preferences == nil || aiChecks.isLoading || aiChecks.isSaving)
-    }
+
 }
 
 struct BridgeRootView: View {

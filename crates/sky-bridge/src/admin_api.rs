@@ -667,12 +667,11 @@ async fn handle_set_ai_check(
             );
         }
     };
-    match update.role.as_str() {
-        "decision" => preferences.decision = update.enabled,
-        "guardian" => preferences.guardian = update.enabled,
-        "verifier" => preferences.verifier = update.enabled,
-        _ => return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request."),
+    // Preserve the legacy fields on disk and in responses for older clients.
+    if update.role != "guardian" {
+        return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request.");
     }
+    preferences.guardian = update.enabled;
     if let Err(err) = preferences.save(&path) {
         warn!(kind = ?err.kind(), "could not save AI check preferences");
         return ai_checks_error(
