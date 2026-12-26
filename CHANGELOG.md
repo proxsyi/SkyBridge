@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `PendingConfirmations` now removes its entry when a waiting confirmation is dropped, such as on timeout or cancellation. A duplicate concurrent wait for the same check id is denied instead of replacing the original.
+
 - An absent outcome verifier now reports `Skipped` instead of falsely reporting `Verified`, including for failed tasks. This adds a public `VerificationOutcome::Skipped` variant, so downstream exhaustive `match` expressions need a new arm. Task completion is unchanged; nothing calls the verifier yet.
 
 - A delayed rejection tied only to a previous task’s command no longer revokes the replacement task’s submission permission or enters its feedback. Unknown or ambiguous rejections still revoke permission.
