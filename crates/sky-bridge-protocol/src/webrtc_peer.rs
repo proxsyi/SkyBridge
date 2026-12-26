@@ -2756,6 +2756,44 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn stale_receipt_without_status_is_skipped_not_run() {
+        let (inner, mut writes, turn) = local_task("Click the Mail icon").await;
+        let mut step = turn(10);
+        assert_eq!(step.push_delta("move 100,200\n").await.unwrap(), 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            mpsc::unbounded_channel().0,
+            SessionHandle {
+                inner: inner.clone(),
+            },
+        ));
+        let result = serde_json::json!({
+            "type": "computer.command.results",
+            "batch_seq": packet["batch_seq"],
+            "results": [{
+                "command_id": packet["updates"][0]["command_id"],
+                "code": "stale_context"
+            }]
+        });
+        handle_datachannel_message(
+            &inner,
+            &handler,
+            DataChannelMessage {
+                is_string: true,
+                data: result.to_string().into_bytes().into(),
+            },
+        )
+        .await
+        .unwrap();
+        let summary = step.finish().await.unwrap();
+        assert_eq!(summary.results.len(), 1);
+        assert!(summary.had_stale_context);
+        assert!(!summary.ran_action, "a stale command never ran");
+        assert!(summary.skipped_or_failed_action);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn draft_dispatch_allows_text_selection() {
         let (inner, mut writes, turn) = local_task("Select all text with Command-A").await;
         assert_eq!(turn(10).push_delta("press cmd+a\n").await.unwrap(), 3);
