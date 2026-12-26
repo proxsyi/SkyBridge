@@ -2341,6 +2341,8 @@ mod tests {
                     let mut seen = seen.lock().await;
                     seen.push(String::from_utf8_lossy(&body).into_owned());
                     let content = match seen.len() {
+                        13 => "press f1\n",
+                        14 | 15 => "finish\n",
                         7.. => "",
                         1 => "hold command\npress f1\nrelease\n",
                         3 => "move300,200\nclick left\n",
@@ -2411,8 +2413,28 @@ mod tests {
         }
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
 
+        let presses = || async {
+            let updates = executor.updates.lock().await;
+            updates
+                .iter()
+                .filter(|(_, u)| {
+                    matches!(u, CommandUpdate::Ready { command, .. }
+                        if matches!(command, CommandPayload::Press { .. }))
+                })
+                .count()
+        };
+        let presses_before = presses().await;
+
         // An already finished goal is accepted on the second look, and then silence fails.
-        for (prompt, requests) in [("Already done", 6), ("Say nothing", 9), ("Next goal", 12)] {
+        // Repeating `finish` after the client skipped the only action fails too.
+        const SKIPPED: &str = "Skipped action";
+        let mut seen_events = Vec::new();
+        for (prompt, requests) in [
+            ("Already done", 6),
+            ("Say nothing", 9),
+            ("Next goal", 12),
+            (SKIPPED, 15),
+        ] {
             sim.send_text_prompt(prompt).await.unwrap();
             for i in 0..100 {
                 tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2422,20 +2444,70 @@ mod tests {
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            if prompt == SKIPPED {
+                // Keep every event in order, up to the one that ends this task.
+                let mut events = sim.server_events_rx.lock().await;
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        let event = events.recv().await.expect("event stream closed");
+                        let ended = matches!(
+                            &event,
+                            ServerWireEvent::MemoryUpdate { update: Some(update), .. }
+                                if update.upsert_tasks.iter().any(|task| {
+                                    task.request == SKIPPED && task.state == TaskState::Done
+                                })
+                        );
+                        seen_events.push(event);
+                        if ended {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("the skipped task never ended");
+            } else {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             assert_eq!(bodies.lock().await.len(), requests, "{prompt}");
         }
         let bodies = bodies.lock().await;
         assert!(!bodies[6].contains("finish not accepted yet"), "notice leaked");
         assert!(bodies[8].contains("contained no command"));
         assert!(!bodies[9].contains("contained no command"), "notice leaked");
+        assert!(bodies[14].contains("finish not accepted yet"));
+        assert_eq!(presses().await, presses_before + 1, "a skipped action was replayed");
+        const NOT_RUN: &str =
+            "The app reported an action failure or skip. No successful action was confirmed.";
         let mut events = sim.server_events_rx.lock().await;
-        let mut failed = false;
         while let Ok(event) = events.try_recv() {
-            failed |= format!("{event:?}").contains("no command ran for this goal");
+            seen_events.push(event);
         }
         drop(events);
+        let mut failed = false;
+        let mut not_run_errors = 0;
+        let mut last_done = None;
+        for event in seen_events {
+            failed |= format!("{event:?}").contains("no command ran for this goal");
+            match event {
+                ServerWireEvent::Error { error } => {
+                    not_run_errors += usize::from(error.message == NOT_RUN);
+                }
+                ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                    for task in update.upsert_tasks {
+                        if task.state == TaskState::Done {
+                            if task.request == SKIPPED {
+                                assert_eq!(not_run_errors, 1, "one error must precede Done");
+                            }
+                            last_done = Some((task.request, task.reason));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         assert!(failed, "silence must fail the task");
+        assert_eq!(not_run_errors, 1, "skipped actions must report one failure");
+        assert_eq!(last_done, Some((SKIPPED.to_owned(), Some(NOT_RUN.to_owned()))));
         let _ = sim.close().await;
         server_task.abort();
     }
