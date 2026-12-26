@@ -53,9 +53,11 @@ All durations are in milliseconds and come from a clock that never jumps. `unix_
 | End | `reason` |
 | --- | --- |
 | Completed | `model_finished`, `no_more_commands` |
-| Failed | `no_screen_frame`, `model_turn_failed` (request, reply, or sending a command during the reply), `command_send_failed`, `invalid_replies`, `no_command_ran`, `turn_limit`, `start_failed`, `task_update_failed` |
+| Failed | `no_screen_frame`, `model_turn_failed` (request, reply, or sending a command during the reply), `command_send_failed`, `invalid_replies`, `no_command_ran`, `incomplete_response`, `turn_limit`, `start_failed`, `task_update_failed` |
 | Cancelled | `computer.input.nack` (mouse or keyboard use while typing), `command_interrupted` (repeated mouse or keyboard use), `audio_clear`, `spoken_stop`, `empty_instruction`, `session_closed` |
 | Replaced | `new_instruction` |
+
+`incomplete_response` means the model sent two empty replies in a row after an action ran, with no outcome verifier attached. `no_more_commands` is logged for the same silence only when an [attached verifier](openai-compatible.md#optional-outcome-verification) returns a fresh `Verified`.
 
 ## Not measured
 

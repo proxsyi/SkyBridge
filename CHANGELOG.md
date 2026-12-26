@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A task no longer reports success when the model sends two empty replies in a row after an action ran. Without an outcome verifier, it now fails with `incomplete_response` and the message “The model stopped responding before confirming the task was complete.” With a verifier attached, it completes only on a fresh `Verified` result. Earlier actions are not replayed or undone. No protocol change.
+
 - Stale command results no longer count as successful actions, even when the client omits status or reports success. Mixed-batch feedback asks for a fresh observation rather than a blanket retry.
 
 - Model replies now have size limits: 4 MiB of action text per turn, 4 MiB for a reply sent as one JSON body, and 64 KiB for an HTTP error body. An oversized response fails the turn with a fixed message. The text that crosses the limit is not run, and nothing is truncated, replayed or retried. Compatibility: a 408, 429 or 5xx error with a body over 64 KiB is no longer retried, and an oversized OpenRouter 400 no longer triggers the reasoning fallback. No wire change.
