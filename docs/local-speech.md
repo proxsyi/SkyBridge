@@ -23,11 +23,36 @@ Set the language as an environment variable; it is not read from a `.env` file. 
 
 Each stdout line must contain one JSON object: `{"ready":true}`, `{"error":"message"}`, or `{"id":7,"text":"final transcript"}`. Only the last form can trigger a command, once, for a recent pending utterance. Custom helpers must reserve this exact shape for final text. Extra fields are rejected, even `"final":true`. Preview output is not supported yet.
 
-Rust callers can use `CascadeOrchestratorBackend::with_spoken_intent_classifier` to supply an `Arc<dyn SpokenIntentClassifier>` for that backend's sessions. Only accepted final transcripts reach the classifier. The default `StopPhraseClassifier` recognizes whole stop requests such as “please stop” locally. `SpokenIntent::Stop` cancels the current task without sending the phrase to the model. `SpokenIntent::Instruction` starts or replaces a task with the original text. Typed input bypasses classification.
+Rust callers can use `CascadeOrchestratorBackend::with_spoken_intent_classifier` to supply an `Arc<dyn SpokenIntentClassifier>` for that backend's sessions. Only accepted final transcripts reach the classifier. The default `StopPhraseClassifier` recognizes whole stop requests such as “please stop” locally. `SpokenIntent::Stop` stops the current task without sending the phrase to the model. `SpokenIntent::Instruction` starts or replaces a task with the original text. Typed input bypasses classification.
 
 `SpokenIntent::Steer` changes only the method. The default recognizes whole English phrases “try a different way”, “try another way” and “search for TextEdit a different way” (replace TextEdit with one alphanumeric word in the current goal). A different target starts a new task. There is no general intent inference. For example, if you asked to open TextEdit, create a document and type without saving, changing how to find TextEdit does not remove the typing goal or authorize saving.
 
 The bridge ignores corrections without an executing task or from an older run, including delayed speech results after a replacement. It keeps the same task, turn budget and completed history, stops the old stream and pending actions, then requests a fresh screen before continuing. Only the latest single-line correction (at most 256 bytes, no control characters) is kept alongside the original goal. The optional Guardian receives those user instructions, not planner history or feedback. The bridge does not replay earlier commands. Already delivered actions cannot be undone, and a fresh frame does not guarantee the intended field has focus.
+
+## Pause, continue and queue
+
+**No model that makes these decisions ships yet.** The default classifier never returns the queue and continue intents, so these controls only work with a classifier you supply. SkyBridge does not look for words itself. Your classifier decides what an utterance means, and the session carries it out.
+
+`SpokenIntentClassifier::classify` is async. It receives a `SpokenIntentInput` with the transcript, the running or held goal, whether work is held, and how many items are queued.
+
+| Intent | Effect |
+| --- | --- |
+| `Pause`, `Stop` | Stops the current task, releases held keys and buttons, and holds the goal and the queue. Repeating it changes nothing. |
+| `Continue` | Resumes the held goal from a fresh screen, with the same task, turn budget, input policy and history. The queue follows. |
+| `StopEverything` | Stops the current task and clears the held goal and the queue. |
+| `Queue` | Runs the utterance after the current work. With nothing running or held, it starts right away. |
+| `Instruction` | Replaces the current or held goal. Queued items stay and run afterwards. |
+| `Ignore` | Does nothing. |
+
+- The queue holds four items. A fifth is refused with an error in the app.
+- The next item starts only after a task completes. If a task fails, or physical input or an audio clear interrupts it, the queue is held.
+- `Continue` needs a ready session that has not changed since the pause and, where SkyBridge can see the front app, the same app in front. Otherwise the app shows an error and everything stays held. Go back to the first app and continue again.
+- If the app clears its audio while work is held, that work can no longer continue. Use `StopEverything` or give a new instruction.
+- Commands already sent are never sent again, but the model sees the screen anew and chooses its next action itself. A held request that only switches apps fails on `Continue` instead of switching again.
+- The app shows a paused task as ended until it resumes.
+- A decision has 1.5 seconds. If it is late, panics, or you give newer input first, the utterance is dropped and never runs later. The one exception: if only a queued item started in the meantime, `Pause`, `Stop` and `StopEverything` still apply to it.
+- Typed prompts and the app's own controls never wait for a decision. Utterances are decided one at a time, in order.
+- Closing the session clears the held goal and the queue.
 
 ## Saved loopback profiles
 
@@ -58,7 +83,7 @@ The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are
 - Except for the explicit method corrections and stop phrases above, a new instruction replaces the current task, like a new typed prompt. If you pause for longer than 0.8 seconds in the middle of a sentence, the second half replaces the first.
 - Typing a prompt while you speak drops that sentence. The rest of it is ignored until you pause for 0.8 seconds. The same happens if the helper stops partway through a sentence, the app clears its audio, or repeated mouse or keyboard use stops the current task.
 - The current task keeps running until your new instruction has been recognized. For an immediate stop, use the app's own controls.
-- Saying only "stop", "cancel", "never mind" or a close variant ends the current task. These phrases are English only.
+- Saying only "stop", "cancel", "never mind" or a close variant stops the current task. With the default classifier you cannot resume it by voice. These phrases are English only.
 - Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.
 - If the helper fails three times in a row, speech turns off for that session. Typed prompts keep working.
 

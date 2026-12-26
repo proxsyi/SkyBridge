@@ -2804,12 +2804,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn injected_spoken_intent_stops_instead_of_replacing_the_task() {
-        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier};
+        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
 
         struct TestClassifier;
+        #[async_trait::async_trait]
         impl SpokenIntentClassifier for TestClassifier {
-            fn classify(&self, text: &str) -> SpokenIntent {
-                match text {
+            async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
+                match input.transcript {
                     "Click again" => SpokenIntent::Stop,
                     _ => SpokenIntent::Instruction,
                 }
@@ -3011,6 +3012,390 @@ while (read(STDIN, my $head, 9) == 9) {
             .iter()
             .any(|e| e["stage"] == "local_speech_final" && e["utterance"] == 2));
         assert_no_private_text(&events, &[GOAL, METHOD, NEXT]);
+    }
+
+    /// What a decision was told: the goal, whether work is held, and the queue length.
+    type DecisionFacts = (Option<String>, bool, usize);
+
+    // Transcripts without meaning. Only the test decision gives them one.
+    const SAY_QUEUE: &str = "zq1";
+    const SAY_PAUSE: &str = "zq2";
+    const SAY_CONTINUE: &str = "zq3";
+    const SAY_STOP_EVERYTHING: &str = "zq4";
+
+    /// A session whose helper hears a fixed list of transcripts, one per `speak`.
+    struct SpokenQueue {
+        sim: Arc<SkyBridgeSimClient>,
+        executor: Arc<RecordingActionExecutor>,
+        /// The goal of each model request, oldest first.
+        goals: Arc<std::sync::Mutex<Vec<String>>>,
+        decisions: Arc<std::sync::Mutex<Vec<DecisionFacts>>>,
+        video: JoinHandle<()>,
+        server: JoinHandle<()>,
+        helper: std::path::PathBuf,
+    }
+
+    impl SpokenQueue {
+        /// `reply` gets a goal and how often it was requested. `None` never answers.
+        async fn start(
+            say: &[&str],
+            frontmost: Option<sky_bridge_protocol::named_app::Frontmost>,
+            reply: fn(&str, usize) -> Option<&'static str>,
+        ) -> Self {
+            use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
+            use std::os::unix::fs::PermissionsExt;
+
+            struct OpaqueDecision(Arc<std::sync::Mutex<Vec<DecisionFacts>>>);
+            #[async_trait::async_trait]
+            impl SpokenIntentClassifier for OpaqueDecision {
+                async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
+                    self.0.lock().unwrap().push((
+                        input.active_goal.map(str::to_owned),
+                        input.held,
+                        input.queued,
+                    ));
+                    match input.transcript {
+                        SAY_QUEUE => SpokenIntent::Queue,
+                        SAY_PAUSE => SpokenIntent::Pause,
+                        SAY_CONTINUE => SpokenIntent::Continue,
+                        SAY_STOP_EVERYTHING => SpokenIntent::StopEverything,
+                        _ => SpokenIntent::Instruction,
+                    }
+                }
+            }
+
+            capture_logs();
+            let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
+            std::fs::write(
+                &helper,
+                r#"#!/usr/bin/perl
+$| = 1;
+my @say = qw(TRANSCRIPTS);
+while (read(STDIN, my $head, 9) == 9) {
+    my ($tag, $id, $len) = unpack("a V V", $head);
+    read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
+}
+"#
+                .replace("TRANSCRIPTS", &say.join(" ")),
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mock_addr = mock.local_addr().unwrap();
+            let goals = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = goals.clone();
+            let app = Router::new().route(
+                "/v1/chat/completions",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"][0]
+                        ["text"]
+                        .as_str()
+                        .unwrap();
+                    let (_, goal) = prompt.split_once("Task Goal: ").unwrap();
+                    let goal = goal.lines().next().unwrap().to_owned();
+                    let nth = {
+                        let mut seen = seen.lock().unwrap();
+                        seen.push(goal.clone());
+                        seen.iter().filter(|other| **other == goal).count()
+                    };
+                    let content = reply(&goal, nth);
+                    async move {
+                        let Some(content) = content else {
+                            return std::future::pending::<String>().await;
+                        };
+                        let event = serde_json::json!({"choices": [{
+                            "delta": {"content": content}, "finish_reason": "stop"
+                        }]});
+                        format!("data: {event}\n\ndata: [DONE]\n\n")
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                let _ = axum::serve(mock, app).await;
+            });
+
+            let cfg = AgentServerConfig {
+                host: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                tls_cert: None,
+                tls_key: None,
+                provider: ProviderId::Local,
+                voice_protocol: VoiceProtocol::LocalSpeech,
+                speech_helper: Some(helper.clone()),
+                coordinate_space: CoordinateSpace::Pixels,
+                dashscope_api_key: SecretApiKey::default(),
+                dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+                cua_model: "fixture".to_owned(),
+                guardian: None,
+                frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+                max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+                fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+                sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+                jpeg_quality: DEFAULT_JPEG_QUALITY,
+                max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+                json_logs: false,
+                trace_dir: None,
+                trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+            };
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let gateway = build_gateway_config(&cfg);
+            let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut backend = CascadeOrchestratorBackend::new(cfg)
+                .unwrap()
+                .with_spoken_intent_classifier(Arc::new(OpaqueDecision(decisions.clone())));
+            if let Some(observer) = frontmost {
+                backend = backend.with_frontmost(observer);
+            }
+            let router = axum_router(Arc::new(backend), gateway);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let executor = Arc::new(RecordingActionExecutor::default());
+            let sim = Arc::new(
+                SkyBridgeSimClient::connect(
+                    SimConnectOptions {
+                        base_url: format!("http://{addr}"),
+                        ..SimConnectOptions::default()
+                    },
+                    executor.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            let camera = sim.clone();
+            let video = tokio::spawn(async move {
+                for i in 0u32.. {
+                    let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                    let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                    tokio::time::sleep(Duration::from_millis(33)).await;
+                }
+            });
+            Self {
+                sim,
+                executor,
+                goals,
+                decisions,
+                video,
+                server,
+                helper,
+            }
+        }
+
+        async fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
+            for _ in 0..300 {
+                if done(self) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            panic!("timed out waiting for {what}");
+        }
+
+        /// Says the next transcript and waits until the decision was asked for.
+        async fn speak(&self) {
+            let before = self.decisions.lock().unwrap().len();
+            self.sim
+                .stream_audio_pcm16k_mono(&speech_sample(), true)
+                .await
+                .unwrap();
+            self.wait_for("a decision", |s| s.decisions.lock().unwrap().len() > before)
+                .await;
+        }
+
+        fn goals(&self) -> Vec<String> {
+            self.goals.lock().unwrap().clone()
+        }
+
+        fn decisions(&self) -> Vec<DecisionFacts> {
+            self.decisions.lock().unwrap().clone()
+        }
+
+        fn events(&self) -> Vec<serde_json::Value> {
+            lifecycle_events(self.sim.session_id())
+        }
+
+        async fn close(self) {
+            self.video.abort();
+            let _ = self.sim.close().await;
+            self.server.abort();
+            let _ = std::fs::remove_file(self.helper);
+        }
+    }
+
+    /// The queued item waits out the pause, and the suspended goal goes first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_queue_survives_pause_and_runs_after_the_resumed_goal() {
+        use sky_bridge_protocol::CommandPayload;
+
+        const GOAL: &str = "Click the center once";
+        let session = SpokenQueue::start(
+            &[SAY_QUEUE, SAY_PAUSE, SAY_CONTINUE],
+            None,
+            |goal, nth| match (goal, nth) {
+                (GOAL, 1) => Some("move320,180\nclick left\n"),
+                // Parked until the pause cancels it.
+                (GOAL, 2) => None,
+                (SAY_QUEUE, 1) => Some("press f1\n"),
+                _ => Some("finish\n"),
+            },
+        )
+        .await;
+        session.sim.send_text_prompt(GOAL).await.unwrap();
+        session
+            .wait_for("the second turn", |s| s.goals().len() == 2)
+            .await;
+        session.speak().await;
+        session.speak().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(session.goals(), [GOAL, GOAL], "nothing runs while paused");
+        session.speak().await;
+        session
+            .wait_for("the queued item to finish", |s| {
+                !task_ends(&s.events(), 2).is_empty()
+            })
+            .await;
+        // Leave time for a wrong replay to show up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let goal = || Some(GOAL.to_owned());
+        assert_eq!(
+            session.decisions(),
+            [(goal(), false, 0), (goal(), false, 1), (goal(), true, 1)]
+        );
+        assert_eq!(session.goals(), [GOAL, GOAL, GOAL, SAY_QUEUE, SAY_QUEUE]);
+        assert_eq!(session.executor.clicks.lock().unwrap().len(), 1, "replayed");
+        let presses = session
+            .executor
+            .updates
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, update)| {
+                matches!(
+                    update,
+                    CommandUpdate::Ready { command: CommandPayload::Press { .. }, .. }
+                )
+            })
+            .count();
+        assert_eq!(presses, 1);
+        let events = session.events();
+        assert_eq!(
+            task_ends(&events, 1),
+            ["cua_task_cancelled spoken_stop", "cua_task_completed model_finished"]
+        );
+        assert_eq!(task_ends(&events, 2), ["cua_task_completed model_finished"]);
+        let mut resumed = events
+            .iter()
+            .skip_while(|event| event["stage"] != "cua_task_resumed");
+        let fence = resumed.next().unwrap()["fence_ntp"].as_i64().unwrap();
+        let turn = resumed.find(|e| e["stage"] == "cua_turn_start").unwrap();
+        assert_eq!(turn["task_id"], 1);
+        assert!(fence > 0 && turn["capture_ntp_ms"].as_i64().unwrap() >= fence);
+        assert_no_private_text(&events, &[GOAL, "zq"]);
+        session.close().await;
+    }
+
+    /// Nothing is left for a later continue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_queue_stop_everything_leaves_nothing_to_continue() {
+        const GOAL: &str = "Click the center once";
+        let session = SpokenQueue::start(
+            &[SAY_QUEUE, SAY_PAUSE, SAY_STOP_EVERYTHING, SAY_CONTINUE],
+            None,
+            |_, nth| (nth == 1).then_some("move320,180\nclick left\n"),
+        )
+        .await;
+        session.sim.send_text_prompt(GOAL).await.unwrap();
+        session
+            .wait_for("the second turn", |s| s.goals().len() == 2)
+            .await;
+        for _ in 0..4 {
+            session.speak().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+
+        let goal = || Some(GOAL.to_owned());
+        assert_eq!(
+            session.decisions(),
+            [
+                (goal(), false, 0),
+                (goal(), false, 1),
+                (goal(), true, 1),
+                (None, false, 0)
+            ]
+        );
+        assert_eq!(session.goals(), [GOAL, GOAL], "nothing may start");
+        assert_eq!(session.executor.clicks.lock().unwrap().len(), 1);
+        assert_eq!(
+            task_ends(&session.events(), 1),
+            ["cua_task_cancelled spoken_stop"]
+        );
+        session.close().await;
+    }
+
+    /// Continuing in another app is refused, and works again once the first app is back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_queue_continue_in_another_app_keeps_work_held() {
+        use std::sync::atomic::AtomicBool;
+
+        static OTHER_APP: AtomicBool = AtomicBool::new(false);
+        fn front() -> Option<(String, String)> {
+            let name = if OTHER_APP.load(Ordering::SeqCst) {
+                "zq-other"
+            } else {
+                "zq-first"
+            };
+            Some((name.to_owned(), format!("test.{name}")))
+        }
+
+        const GOAL: &str = "Click the center once";
+        let session = SpokenQueue::start(
+            &[SAY_QUEUE, SAY_PAUSE, SAY_CONTINUE, SAY_CONTINUE],
+            Some(front),
+            |_, _| None,
+        )
+        .await;
+        session.sim.send_text_prompt(GOAL).await.unwrap();
+        session
+            .wait_for("the first turn", |s| s.goals().len() == 1)
+            .await;
+        session.speak().await;
+        session.speak().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        OTHER_APP.store(true, Ordering::SeqCst);
+        session.speak().await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let mut errors = Vec::new();
+        while let Ok(event) = session.sim.server_events_rx.lock().await.try_recv() {
+            if let ServerWireEvent::Error { error } = event {
+                assert!(!error.message.contains("zq"), "app name in an error");
+                errors.extend(error.code);
+            }
+        }
+        assert_eq!(errors, ["continue_app_changed"]);
+        assert_eq!(session.goals(), [GOAL], "nothing may start");
+
+        OTHER_APP.store(false, Ordering::SeqCst);
+        session.speak().await;
+        session
+            .wait_for("the goal to resume", |s| s.goals().len() == 2)
+            .await;
+        let goal = || Some(GOAL.to_owned());
+        assert_eq!(
+            session.decisions(),
+            [
+                (goal(), false, 0),
+                (goal(), false, 1),
+                (goal(), true, 1),
+                (goal(), true, 1)
+            ]
+        );
+        assert_eq!(session.goals(), [GOAL, GOAL]);
+        assert_no_private_text(&session.events(), &[GOAL, "zq"]);
+        session.close().await;
     }
 
     fn speech_sample() -> Vec<i16> {

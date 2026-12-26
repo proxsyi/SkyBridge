@@ -1,22 +1,53 @@
+use async_trait::async_trait;
+
 /// Routing decision for one accepted final transcript.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpokenIntent {
+    /// Replace the current objective. Queued items stay queued.
     Instruction,
     /// Change only the method of the run that heard this utterance.
     Steer,
+    /// Same as `Pause`.
     Stop,
+    /// Stop acting, and hold the current goal and the queue.
+    Pause,
+    /// Resume the held goal, then the queue.
+    Continue,
+    /// Stop acting, and forget the current goal and the queue.
+    StopEverything,
+    /// Run this after the current work.
+    Queue,
+    /// Not meant for the agent.
+    Ignore,
 }
 
-/// Shared across a backend's sessions. Classify locally without blocking;
-/// the session owns cancellation and dispatch.
+/// What a decision may depend on. Has no `Debug`, so it cannot be logged by accident.
+#[derive(Clone, Copy)]
+pub struct SpokenIntentInput<'a> {
+    pub transcript: &'a str,
+    /// The goal that is running or held.
+    pub active_goal: Option<&'a str>,
+    /// Work is waiting for `Continue`.
+    pub held: bool,
+    /// Instructions waiting for their turn.
+    pub queued: usize,
+}
+
+/// Interprets speech for all sessions of a backend. It only decides; the session owns
+/// cancellation, queueing and dispatch. The session drops the utterance if the decision is late,
+/// panics or is overtaken by newer input. Implementations must not block the thread.
+#[async_trait]
 pub trait SpokenIntentClassifier: Send + Sync {
-    fn classify(&self, text: &str) -> SpokenIntent;
+    async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent;
 }
 
+/// The default. Never returns the queue and hold intents.
 pub struct StopPhraseClassifier;
 
+#[async_trait]
 impl SpokenIntentClassifier for StopPhraseClassifier {
-    fn classify(&self, text: &str) -> SpokenIntent {
+    async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
+        let text = input.transcript;
         let normalized = text.to_ascii_lowercase();
         if is_stop_instruction(text) {
             SpokenIntent::Stop
@@ -81,15 +112,24 @@ pub(crate) fn same_target(text: &str, goal: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn heard(transcript: &str) -> SpokenIntentInput<'_> {
+        SpokenIntentInput {
+            transcript,
+            active_goal: None,
+            held: false,
+            queued: 0,
+        }
+    }
+
     /// "try a different way"/"try another way" are the only phrasings the
     /// classifier recognizes today. A natural variant with an inserted word
     /// ("try IT a different way") is a correction on the same goal, not a
     /// new instruction, and must route the same way.
-    #[test]
-    fn try_it_a_different_way_is_a_correction_not_a_new_instruction() {
+    #[tokio::test]
+    async fn try_it_a_different_way_is_a_correction_not_a_new_instruction() {
         let classifier = StopPhraseClassifier;
         assert_eq!(
-            classifier.classify("Try it a different way."),
+            classifier.classify(heard("Try it a different way.")).await,
             SpokenIntent::Steer
         );
     }
@@ -97,11 +137,11 @@ mod tests {
     /// A natural correction can use "actually ... instead" rather than any
     /// "try/search ... way" phrasing. This is still a detail change on the
     /// same goal and must not be treated as a brand-new instruction.
-    #[test]
-    fn actually_instead_correction_is_steer() {
+    #[tokio::test]
+    async fn actually_instead_correction_is_steer() {
         let classifier = StopPhraseClassifier;
         assert_eq!(
-            classifier.classify("Actually, make it blue instead."),
+            classifier.classify(heard("Actually, make it blue instead.")).await,
             SpokenIntent::Steer
         );
     }

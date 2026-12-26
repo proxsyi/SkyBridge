@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Spoken work can now be paused, continued, queued or cleared, if you supply a classifier that decides this. **No such model ships yet**, and the default classifier never returns the queue and continue intents. Pausing holds the goal and up to four queued items. Continuing resumes the goal from a fresh screen without resending earlier commands, and is refused if the session or the front app changed. A failed task holds the queue. [Details](docs/local-speech.md#pause-continue-and-queue)
+
+  **Breaking for Rust implementers of `SpokenIntentClassifier`:** `classify` is now async and takes a `SpokenIntentInput` instead of `&str`. Exhaustive matches on `SpokenIntent` must handle `Pause`, `Continue`, `StopEverything`, `Queue` and `Ignore`. `Stop` now means the same as `Pause`. A decision that takes over 1.5 seconds, panics or is overtaken by newer input drops the utterance. No wire change.
+
 - A task no longer reports success when the model sends two empty replies in a row after an action ran. Without an outcome verifier, it now fails with `incomplete_response` and the message “The model stopped responding before confirming the task was complete.” With a verifier attached, it completes only on a fresh `Verified` result. Earlier actions are not replayed or undone. No protocol change.
 
 - Stale command results no longer count as successful actions, even when the client omits status or reports success. Mixed-batch feedback asks for a fresh observation rather than a blanket retry.
