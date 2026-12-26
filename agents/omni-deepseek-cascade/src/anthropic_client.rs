@@ -7,8 +7,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    InferenceTimeout, InferenceWindow, RetryableRequestError,
+    check_growth, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+    InferenceTimeout, InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
 };
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -393,6 +393,7 @@ where
             if payload.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
                 if let Some(text) = payload.pointer("/delta/text").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        check_growth(accumulated.len(), text.len(), MAX_REPLY_BYTES)?;
                         let now_ms = elapsed_ms(started_at);
                         if telemetry.ttft_ms.is_none() {
                             telemetry.ttft_ms = Some(now_ms);
@@ -547,6 +548,30 @@ mod tests {
             };
             assert_eq!(outcome, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn reply_bound_rejects_anthropic_delta_before_delivery() {
+        let held = 4 * 1024 * 1024 - 1;
+        let mut accumulated = "a".repeat(held);
+        let mut telemetry = CuaTurnTelemetry::default();
+        let mut deliveries = 0;
+        let mut sink = FnDeltaSink(|_: &str| {
+            deliveries += 1;
+            Ok(())
+        });
+        let result = process_anthropic_sse_payload(
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"b\n"}}"#,
+            Instant::now(),
+            &mut telemetry,
+            &mut accumulated,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(deliveries, 0);
+        assert_eq!(accumulated.len(), held);
+        let err = result.err().expect("oversized reply was accepted");
+        assert_eq!(err.to_string(), "CUA provider response is too large");
     }
 
     #[tokio::test]

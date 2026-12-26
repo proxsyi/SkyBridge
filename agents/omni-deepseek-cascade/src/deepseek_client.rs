@@ -6,8 +6,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    InferenceTimeout, InferenceWindow, RetryableRequestError,
+    check_growth, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+    InferenceTimeout, InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
 };
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -367,6 +367,7 @@ impl DeepSeekCuaClient {
                     json_reply = bytes.iter().find(|b| !b.is_ascii_whitespace()).map(|&b| b == b'{');
                 }
                 if json_reply == Some(true) {
+                    check_growth(json_buffer.len(), bytes.len(), MAX_REPLY_BYTES)?;
                     json_buffer.extend_from_slice(bytes);
                     continue;
                 }
@@ -572,6 +573,7 @@ where
 
     if let Some(content_delta) = payload.pointer(content_path).and_then(Value::as_str) {
         if !content_delta.is_empty() {
+            check_growth(accumulated.len(), content_delta.len(), MAX_REPLY_BYTES)?;
             let now_ms = elapsed_ms(started_at);
             if telemetry.ttft_ms.is_none() {
                 telemetry.ttft_ms = Some(now_ms);
@@ -851,6 +853,29 @@ mod tests {
             assert!(err.to_string().contains("finish_reason=error"));
             assert!(sent.is_empty() && accumulated.is_empty(), "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn reply_bound_rejects_openai_delta_before_delivery() {
+        let held = 4 * 1024 * 1024 - 1;
+        let mut accumulated = "a".repeat(held);
+        let mut telemetry = CuaTurnTelemetry::default();
+        let mut deliveries = 0;
+        let mut sink = FnDeltaSink(|_: &str| {
+            deliveries += 1;
+            Ok(())
+        });
+        let result = process_sse_json_payload(
+            r#"{"choices":[{"delta":{"content":"b\n"}}]}"#,
+            Instant::now(),
+            &mut telemetry,
+            &mut accumulated,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(deliveries, 0);
+        assert_eq!(accumulated.len(), held);
+        assert_eq!(result.unwrap_err().to_string(), "CUA provider response is too large");
     }
 
     #[tokio::test]

@@ -291,18 +291,54 @@ impl InferenceWindow {
     }
 }
 
+/// Largest action text accepted in one turn, and largest single JSON reply body, in bytes.
+pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest accepted HTTP error body, in bytes.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Never retry an oversized response: a stream may already have dispatched actions.
+/// The fixed message holds no provider text.
+#[derive(Debug, thiserror::Error)]
+#[error("CUA provider response is too large")]
+pub(crate) struct ResponseTooLarge;
+
+/// Call before appending `added` bytes to a buffer that already holds `held`.
+pub(crate) fn check_growth(
+    held: usize,
+    added: usize,
+    limit: usize,
+) -> std::result::Result<(), ResponseTooLarge> {
+    if added > limit.saturating_sub(held) {
+        return Err(ResponseTooLarge);
+    }
+    Ok(())
+}
+
 /// Only cancellation returns None; unreadable error bodies still use the HTTP status.
+/// An oversized body fails with `ResponseTooLarge`, whatever the status.
 pub(crate) async fn read_error_body(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     cancel: &CancellationToken,
     window: &InferenceWindow,
 ) -> Result<Option<String>> {
     #[cfg(test)]
     let _ = READING_ERROR_BODY.try_with(|signal| signal.notify_one());
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok(None),
-        body = window.wait(response.text()) => Ok(Some(body?.unwrap_or_default())),
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            chunk = window.wait(response.chunk()) => chunk?,
+        };
+        match chunk {
+            Ok(Some(bytes)) => {
+                check_growth(body.len(), bytes.len(), MAX_ERROR_BODY_BYTES)?;
+                body.extend_from_slice(&bytes);
+            }
+            Ok(None) => return Ok(Some(String::from_utf8_lossy(&body).into_owned())),
+            Err(_) => return Ok(Some(String::new())),
+        }
     }
 }
 
@@ -1117,6 +1153,49 @@ mod tests {
         assert!(partial_content.is_empty());
         assert_eq!(telemetry.turn_index, 7);
         assert!(telemetry.total_ms > 0.0);
+    }
+
+    #[tokio::test]
+    async fn reply_bound_makes_oversized_http_error_terminal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            let body = "x".repeat(64 * 1024 + 1);
+            let reply = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The client may hang up as soon as the limit is crossed.
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+        let client = CuaClient::OpenAiCompat(
+            DeepSeekCuaClient::with_params(url, Default::default(), "fixture".into()).unwrap(),
+        );
+        let frame = CuaFrameInput {
+            width: 640,
+            height: 360,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![],
+        };
+        let mut sink = FnDeltaSink(|_: &str| panic!("unexpected delta"));
+        let messages = vec![json!({"role": "user", "content": "click"})];
+        let err = client
+            .stream_turn_with_thinking(1, &frame, messages, false, CancellationToken::new(), &mut sink)
+            .await
+            .unwrap_err();
+        // A 429 with a body of accepted size is retryable.
+        assert!(!err.is::<RetryableRequestError>());
+        assert_eq!(err.to_string(), "CUA provider response is too large");
     }
 
     fn count_images_in_messages(messages: &[Value]) -> usize {
