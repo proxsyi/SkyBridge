@@ -8,7 +8,9 @@ use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
-use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, StopPhraseClassifier};
+use crate::spoken_intent::{
+    SpokenIntent, SpokenIntentClassifier, SpokenIntentInput, StopPhraseClassifier,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -23,7 +25,7 @@ use sky_bridge_protocol::outcome_verifier::{
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -182,7 +184,7 @@ enum PreemptReason {
     InputNack,
     CommandInterrupted(u64),
     NewTypedPrompt,
-    SpokenInstruction,
+    SpokenInstruction(DecisionFence),
     SessionClosed,
 }
 
@@ -193,7 +195,7 @@ impl PreemptReason {
             Self::InputNack => "computer.input.nack",
             Self::CommandInterrupted(_) => "command_interrupted",
             Self::NewTypedPrompt => "new_text_prompt",
-            Self::SpokenInstruction => "spoken_instruction",
+            Self::SpokenInstruction(_) => "spoken_instruction",
             Self::SessionClosed => "session_closed",
         }
     }
@@ -202,7 +204,10 @@ impl PreemptReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackedTaskLifecycle {
     Executing,
+    /// Interrupted by the app or physical input.
     Paused,
+    /// Stopped by a spoken request, and held until the user continues.
+    Suspended,
     Completed,
     Cancelled,
     Failed,
@@ -211,7 +216,7 @@ enum TrackedTaskLifecycle {
 impl TrackedTaskLifecycle {
     /// Only the caller that transitions a live task may publish its cancellation.
     fn preempt(&mut self, next: Self) -> bool {
-        if !matches!(self, Self::Executing | Self::Paused) {
+        if !matches!(self, Self::Executing | Self::Paused | Self::Suspended) {
             return false;
         }
         *self = next;
@@ -227,12 +232,18 @@ struct ActiveCuaRun {
 struct Preempted {
     was_running: bool,
     task_id: Option<u64>,
+    /// The epoch afterwards. `None` if the request was out of date and nothing changed.
+    epoch: Option<u64>,
 }
 
 struct TrackedTask {
     task_id: u64,
     title: String,
     goal: String,
+    /// What the app was told, to show the task as active again when it resumes.
+    record: TaskRecord,
+    /// The goal was held and then continued.
+    resumed: bool,
     method: Option<String>,
     input_policy: sky_bridge_protocol::guardian::TaskInputPolicy,
     local_task: Option<LocalTask>,
@@ -260,7 +271,8 @@ struct TrackedTask {
 type EndedTask = (u64, Option<usize>);
 
 impl TrackedTask {
-    /// Returns the task only the first time, so each task logs exactly one end.
+    /// Returns the task only the first time, so each task logs exactly one end. A resumed task
+    /// can end once more.
     fn claim_end(&mut self) -> Option<EndedTask> {
         if std::mem::replace(&mut self.end_claimed, true) {
             return None;
@@ -272,6 +284,107 @@ impl TrackedTask {
 /// A fixed word for logs and the error behind it.
 type RunFailure = (&'static str, anyhow::Error);
 
+/// Fixed error code and message for the app. Never includes a transcript or an app name.
+type Refusal = (&'static str, &'static str);
+
+const QUEUE_FULL: Refusal = (
+    "queue_full",
+    "The queue is full. The newest request was not added.",
+);
+const CONTINUE_NOT_READY: Refusal = (
+    "continue_not_ready",
+    "Could not continue: the session is not ready.",
+);
+const CONTINUE_INTERRUPTED: Refusal = (
+    "continue_interrupted",
+    "Could not continue: the session changed while work was held.",
+);
+const CONTINUE_APP_CHANGED: Refusal = (
+    "continue_app_changed",
+    "Could not continue: the front app changed or could not be checked.",
+);
+
+const MAX_QUEUED_INSTRUCTIONS: usize = 4;
+/// Shorter than the two seconds of audio that can wait while an utterance is being decided.
+const DECISION_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Method hint for a resumed goal that has no spoken correction.
+const RESUMED_METHOD: &str = "keep the current method";
+
+#[derive(Clone)]
+struct QueuedInstruction {
+    text: String,
+    utterance: u32,
+}
+
+/// The conditions under which held work may continue.
+struct WorkHold {
+    /// Read after the cancellation that caused the hold.
+    epoch: u64,
+    /// The suspended goal, still in `current_task`. `None` when only the queue is held.
+    task_id: Option<u64>,
+    /// Never logged. `None` without an observer or a reliable answer.
+    frontmost: Option<(String, String)>,
+}
+
+/// The state a spoken decision was made against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecisionFence {
+    epoch: u64,
+    auto_starts: u64,
+}
+
+impl DecisionFence {
+    /// Newer input voids the decision. A queued item that merely started does not void a stop,
+    /// which then applies to that item. Check in the same lock as the action.
+    fn still_applies(self, st: &OrchestratorState, stops_work: bool) -> bool {
+        let auto_starts = st.auto_starts - self.auto_starts;
+        !st.closed
+            && st.generation_epoch == self.epoch + auto_starts
+            && (auto_starts == 0 || stops_work)
+    }
+}
+
+/// Where a new task comes from, and the epoch it needs to still be current.
+#[derive(Clone, Copy)]
+enum StartSource {
+    Initial,
+    Typed,
+    Spoken { utterance: u32, epoch: u64 },
+    /// `held` is set when the queue starts from a hold instead of after a completed task.
+    Queued { utterance: u32, epoch: u64, held: bool },
+}
+
+impl StartSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Typed => "typed",
+            Self::Spoken { .. } => "spoken",
+            Self::Queued { .. } => "queued",
+        }
+    }
+
+    fn utterance(self) -> Option<u32> {
+        match self {
+            Self::Initial | Self::Typed => None,
+            Self::Spoken { utterance, .. } | Self::Queued { utterance, .. } => Some(utterance),
+        }
+    }
+
+    fn may_start(self, st: &OrchestratorState) -> bool {
+        !st.closed
+            && match self {
+                Self::Initial | Self::Typed => true,
+                Self::Spoken { epoch, .. } => st.generation_epoch == epoch,
+                Self::Queued { epoch, held, .. } => {
+                    st.generation_epoch == epoch
+                        && st.hold.is_some() == held
+                        && !st.queue.is_empty()
+                }
+            }
+    }
+}
+
 struct OrchestratorState {
     session_ready: bool,
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
@@ -281,12 +394,61 @@ struct OrchestratorState {
     /// Persistent conversation history shared across all tasks within the same WebRTC session so
     /// visual context is never lost.
     cua_history: Option<CuaConversationHistory>,
+    /// Spoken instructions waiting for the current work, oldest first.
+    queue: VecDeque<QueuedInstruction>,
+    /// Set while work waits for `SpokenIntent::Continue`. Never set during an active run.
+    hold: Option<WorkHold>,
+    /// How many times `generation_epoch` advanced only because a queued item started.
+    auto_starts: u64,
+    closed: bool,
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
     turn_peer_errors: Vec<String>,
     /// Observed upper-bound clock offset `(mac_capture_ntp_ms - server_unix_ms)` derived from
     /// incoming `STIME\x03` video frames. Used to compute exact post-execution Mac NTP causal fences.
     mac_ntp_offset_ms: Option<i64>,
+}
+
+impl OrchestratorState {
+    /// Call after the epoch has advanced. Repeating it keeps the original hold.
+    fn hold_work(&mut self, task_id: Option<u64>, observer: Option<Frontmost>) {
+        if self.hold.is_some() || (task_id.is_none() && self.queue.is_empty()) {
+            return;
+        }
+        self.hold = Some(WorkHold {
+            epoch: self.generation_epoch,
+            task_id,
+            frontmost: observer.and_then(|observe| observe()),
+        });
+    }
+
+    fn suspended_task(&self) -> Option<&TrackedTask> {
+        let task_id = self.hold.as_ref()?.task_id?;
+        self.current_task
+            .as_ref()
+            .filter(|task| task.task_id == task_id)
+    }
+
+    /// Whether held work may continue now.
+    fn check_hold(&self, observer: Option<Frontmost>) -> std::result::Result<(), Refusal> {
+        if !self.session_ready || self.closed {
+            return Err(CONTINUE_NOT_READY);
+        }
+        let Some(hold) = self
+            .hold
+            .as_ref()
+            .filter(|hold| hold.epoch == self.generation_epoch)
+        else {
+            return Err(CONTINUE_INTERRUPTED);
+        };
+        if let Some(observe) = observer {
+            let now = observe();
+            if now.is_none() || now != hold.frontmost {
+                return Err(CONTINUE_APP_CHANGED);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Per-session orchestrator bridging WebRTC events, on-device speech, `CuaClient`, and
@@ -422,6 +584,10 @@ impl SessionOrchestrator {
                 active_run: None,
                 current_task: None,
                 cua_history: None,
+                queue: VecDeque::new(),
+                hold: None,
+                auto_starts: 0,
+                closed: false,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
                 turn_peer_errors: Vec::new(),
@@ -447,13 +613,24 @@ impl SessionOrchestrator {
         next_lifecycle: Option<TrackedTaskLifecycle>,
     ) -> Preempted {
         let started = Instant::now();
-        let (was_running, should_fence, task_id, stopped, ended) = {
+        let (was_running, should_fence, task_id, stopped, ended, epoch) = {
             let mut st = self.state.lock().await;
-            if matches!(reason, PreemptReason::CommandInterrupted(epoch) if epoch != st.generation_epoch)
-            {
+            let out_of_date = match reason {
+                PreemptReason::CommandInterrupted(epoch) => epoch != st.generation_epoch,
+                PreemptReason::SpokenInstruction(decided) => {
+                    !decided.still_applies(&st, next_lifecycle.is_some())
+                }
+                _ => false,
+            };
+            // Work that is already held keeps its hold, which depends on the epoch.
+            let already_held = next_lifecycle == Some(TrackedTaskLifecycle::Suspended)
+                && st.active_run.is_none()
+                && st.hold.is_some();
+            if out_of_date || already_held {
                 return Preempted {
                     was_running: false,
                     task_id: None,
+                    epoch: None,
                 };
             }
             if let Some(task) = &st.current_task {
@@ -484,16 +661,27 @@ impl SessionOrchestrator {
                 .as_mut()
                 .filter(|_| ends_task)
                 .and_then(TrackedTask::claim_end);
+            if matches!(reason, PreemptReason::SessionClosed) {
+                st.closed = true;
+                st.pending_bootstrap_prompt = None;
+            }
+            if st.closed || next_lifecycle == Some(TrackedTaskLifecycle::Cancelled) {
+                st.queue.clear();
+                st.hold = None;
+            } else if next_lifecycle.is_some() {
+                st.hold_work(transitioned, self.frontmost_observer());
+            }
             (
                 had_active_run,
                 force_nack_fence || had_active_run,
                 transitioned,
                 stopped,
                 ended,
+                st.generation_epoch,
             )
         };
-        let end_reason = match next_lifecycle {
-            Some(TrackedTaskLifecycle::Cancelled) => "spoken_stop",
+        let end_reason = match reason {
+            PreemptReason::SpokenInstruction(_) => "spoken_stop",
             _ => reason.as_str(),
         };
         self.log_task_end(ended, "cua_task_cancelled", end_reason);
@@ -503,7 +691,7 @@ impl SessionOrchestrator {
         // instruction must not drop the next one either.
         if !matches!(
             reason,
-            PreemptReason::SpokenInstruction | PreemptReason::InputNack
+            PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
         ) {
             if let Some(speech) = self.speech.as_ref() {
                 speech.discard();
@@ -525,7 +713,7 @@ impl SessionOrchestrator {
             }
             if matches!(
                 reason,
-                PreemptReason::SpokenInstruction
+                PreemptReason::SpokenInstruction(_)
                     | PreemptReason::NewTypedPrompt
                     | PreemptReason::AudioClear
             ) {
@@ -557,7 +745,12 @@ impl SessionOrchestrator {
         Preempted {
             was_running,
             task_id,
+            epoch: Some(epoch),
         }
+    }
+
+    fn frontmost_observer(&self) -> Option<Frontmost> {
+        self.local_checks.as_ref().map(|checks| checks.frontmost)
     }
 
     /// Logs how a task ended. Completed tasks are logged by `complete_task_if_current`.
@@ -576,11 +769,15 @@ impl SessionOrchestrator {
         );
     }
 
-    /// Ends a task that was stopped for a new instruction that then did not start.
+    /// Ends a task that was stopped for a new instruction that then did not start. The queue has
+    /// nothing left to wait for, so it is held.
     async fn end_stopped_task(&self, stage: &'static str, reason: &'static str) {
         let ended = {
             let mut st = self.state.lock().await;
             let running = st.active_run.is_some();
+            if !running {
+                st.hold_work(None, self.frontmost_observer());
+            }
             st.current_task
                 .as_mut()
                 .filter(|_| !running)
@@ -594,15 +791,31 @@ impl SessionOrchestrator {
         goal: String,
         submission_id: Option<String>,
         origin_event_id: Option<String>,
-        source: &'static str,
-        utterance: Option<u32>,
+        source: StartSource,
         arrived: Instant,
     ) -> Result<()> {
         let _start = self.run_start.lock().await;
+        self.start_task(goal, submission_id, origin_event_id, source, arrived)
+            .await
+    }
+
+    /// The caller must hold `run_start`.
+    async fn start_task(
+        self: &Arc<Self>,
+        goal: String,
+        submission_id: Option<String>,
+        origin_event_id: Option<String>,
+        source: StartSource,
+        arrived: Instant,
+    ) -> Result<()> {
         let trimmed_goal = goal.trim().to_owned();
         if trimmed_goal.is_empty() {
             self.end_stopped_task("cua_task_cancelled", "empty_instruction")
                 .await;
+            return Ok(());
+        }
+        // Something newer may have happened while waiting for `run_start`.
+        if !source.may_start(&*self.state.lock().await) {
             return Ok(());
         }
 
@@ -613,8 +826,8 @@ impl SessionOrchestrator {
             unix_ms = unix_now_ms(),
             session_id = %self.session_id,
             task_id,
-            source,
-            utterance,
+            source = source.as_str(),
+            utterance = source.utterance(),
             text_chars = trimmed_goal.chars().count(),
             "instruction received"
         );
@@ -627,7 +840,7 @@ impl SessionOrchestrator {
         );
         if let Err(err) = self
             .handle
-            .upsert_task(record, origin_event_id.clone())
+            .upsert_task(record.clone(), origin_event_id.clone())
             .await
         {
             self.end_stopped_task("cua_task_replaced", "new_instruction")
@@ -641,14 +854,34 @@ impl SessionOrchestrator {
             .await;
 
         let cancel = CancellationToken::new();
-        let (epoch, replaced) = {
+        let mut refusal = None;
+        let started = 'commit: {
             let mut st = self.state.lock().await;
+            if !source.may_start(&st) {
+                break 'commit None;
+            }
+            // Publishing the task can yield long enough for focus to change.
+            if matches!(source, StartSource::Queued { held: true, .. }) {
+                if let Err(reason) = st.check_hold(self.frontmost_observer()) {
+                    refusal = Some(reason);
+                    break 'commit None;
+                }
+            }
+            // A new objective always ends a hold. Other queued items stay.
+            st.hold = None;
+            if matches!(source, StartSource::Queued { .. }) {
+                st.queue.pop_front();
+                st.auto_starts += 1;
+            }
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
             }
             let prev_outcome = match st.current_task.as_ref().map(|t| t.lifecycle) {
                 Some(TrackedTaskLifecycle::Completed) => "completed",
-                Some(TrackedTaskLifecycle::Cancelled) => "cancelled",
+                // The user dropped a suspended goal by starting another one.
+                Some(TrackedTaskLifecycle::Cancelled | TrackedTaskLifecycle::Suspended) => {
+                    "cancelled"
+                }
                 Some(TrackedTaskLifecycle::Failed) => "stopped with error",
                 Some(TrackedTaskLifecycle::Paused) => "paused",
                 Some(TrackedTaskLifecycle::Executing) => "replaced by new instruction",
@@ -686,6 +919,8 @@ impl SessionOrchestrator {
                     )
                 }),
                 goal: trimmed_goal,
+                record,
+                resumed: false,
                 method: None,
                 turns_started: 0,
                 origin_event_id,
@@ -701,7 +936,19 @@ impl SessionOrchestrator {
             st.active_run = Some(ActiveCuaRun {
                 cancel: cancel.clone(),
             });
-            (epoch, replaced)
+            Some((epoch, replaced))
+        };
+        let Some((epoch, replaced)) = started else {
+            let _ = self
+                .handle
+                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                .await;
+            let _ = self.handle.finish_task(task_id, None).await;
+            self.log_task_end(Some((task_id, None)), "cua_task_cancelled", "superseded");
+            if let Some(reason) = refusal {
+                self.report_refusal(reason).await;
+            }
+            return Ok(());
         };
         self.log_task_end(replaced, "cua_task_replaced", "new_instruction");
         info!(
@@ -739,8 +986,33 @@ impl SessionOrchestrator {
                 };
                 warn!(session_id = %orch.session_id, epoch, reason = code, "CUA execution loop ended with error");
                 orch.fail_task_if_current(epoch, code, message).await;
+            } else if orch.start_next_queued(epoch).await.is_err() {
+                warn!(session_id = %orch.session_id, "could not start the next queued item");
             }
         });
+    }
+
+    /// Starts the oldest queued item, but only right after the task of `epoch` completed.
+    async fn start_next_queued(self: &Arc<Self>, epoch: u64) -> Result<()> {
+        let _start = self.run_start.lock().await;
+        let next = {
+            let st = self.state.lock().await;
+            let completed = st
+                .current_task
+                .as_ref()
+                .is_some_and(|task| task.lifecycle == TrackedTaskLifecycle::Completed);
+            st.queue.front().filter(|_| completed).cloned()
+        };
+        let Some(QueuedInstruction { text, utterance }) = next else {
+            return Ok(());
+        };
+        let source = StartSource::Queued {
+            utterance,
+            epoch,
+            held: false,
+        };
+        self.start_task(text, None, None, source, Instant::now())
+            .await
     }
 
     async fn run_cua_loop(
@@ -758,13 +1030,17 @@ impl SessionOrchestrator {
             let Some(task) = st.current_task.as_ref() else {
                 return Ok(());
             };
-            (task.local_task.clone(), task.focus, task.method.is_some())
+            (
+                task.local_task.clone(),
+                task.focus,
+                task.method.is_some() || task.resumed,
+            )
         };
         if let Some(target) = focus {
             if self.config.guardian.is_some() {
                 return Err(("focus_guardian", anyhow::anyhow!("unsupported local review")));
             }
-            // A method correction starts a new run, not a new authorization.
+            // A method correction or a resume starts a new run, not a new authorization.
             let desktop = self.local_checks.as_ref()
                 .and_then(|checks| checks.activation.as_deref())
                 .filter(|_| !steered)
@@ -935,7 +1211,11 @@ impl SessionOrchestrator {
                     .cua_history
                     .as_ref()
                     .expect("cua_history initialized in start_or_replace_cua_task");
-                let method = policy.dictation_hint().or(task.method.as_deref());
+                // Any method hint also warns that interrupted actions may have taken effect.
+                let method = policy
+                    .dictation_hint()
+                    .or(task.method.as_deref())
+                    .or(task.resumed.then_some(RESUMED_METHOD));
                 // Measured narrowly around just assembling this turn's messages, not
                 // the state-lock wait: the "request build" telemetry stage.
                 let build_started = Instant::now();
@@ -1282,11 +1562,7 @@ impl SessionOrchestrator {
                     if !stopped.was_running {
                         return Ok(());
                     }
-                    let _ = self
-                        .handle
-                        .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                        .await;
-                    let _ = self.handle.finish_task(task_id, None).await;
+                    self.show_task_stopped(task_id).await;
                     return Ok(());
                 }
                 warn!(
@@ -1869,7 +2145,10 @@ impl SessionOrchestrator {
                 return;
             };
             task.lifecycle = TrackedTaskLifecycle::Failed;
-            (task.task_id, task.origin_event_id.clone(), task.claim_end())
+            let failed = (task.task_id, task.origin_event_id.clone(), task.claim_end());
+            // The next item may depend on this one, so the user decides what happens to it.
+            st.hold_work(None, self.frontmost_observer());
+            failed
         };
         self.log_task_end(ended, "cua_task_failed", code);
 
@@ -1937,10 +2216,26 @@ impl SessionOrchestrator {
         text: String,
     ) -> Result<()> {
         let arrived = Instant::now();
-        match self.spoken_intent.classify(&text) {
-            SpokenIntent::Stop => {
-                self.cancel_current_task().await;
+        let Some((intent, decided)) = self.decide(utterance, &text).await else {
+            return Ok(());
+        };
+        match intent {
+            SpokenIntent::Stop | SpokenIntent::Pause => {
+                self.stop_work(decided, TrackedTaskLifecycle::Suspended)
+                    .await;
                 return Ok(());
+            }
+            SpokenIntent::StopEverything => {
+                self.stop_work(decided, TrackedTaskLifecycle::Cancelled)
+                    .await;
+                return Ok(());
+            }
+            SpokenIntent::Continue => return self.continue_held_work(decided).await,
+            SpokenIntent::Ignore => return Ok(()),
+            SpokenIntent::Queue => {
+                if self.queue_instruction(decided, utterance, &text).await {
+                    return Ok(());
+                }
             }
             SpokenIntent::Steer => {
                 if self.steer_active_run(epoch, utterance, &text).await {
@@ -1949,10 +2244,211 @@ impl SessionOrchestrator {
             }
             SpokenIntent::Instruction => {}
         }
-        self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
+        let stopped = self
+            .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, None)
             .await;
-        self.start_or_replace_cua_task(text, None, None, "spoken", Some(utterance), arrived)
+        let Some(epoch) = stopped.epoch else {
+            return Ok(());
+        };
+        let source = StartSource::Spoken { utterance, epoch };
+        self.start_or_replace_cua_task(text, None, None, source, arrived)
             .await
+    }
+
+    /// Returns false when there is nothing to wait for, so the caller starts it right away.
+    async fn queue_instruction(&self, decided: DecisionFence, utterance: u32, text: &str) -> bool {
+        let queued = {
+            let mut st = self.state.lock().await;
+            if !decided.still_applies(&st, false) {
+                return true;
+            }
+            if st.active_run.is_none() && st.hold.is_none() && st.queue.is_empty() {
+                return false;
+            }
+            if st.queue.len() < MAX_QUEUED_INSTRUCTIONS {
+                st.queue.push_back(QueuedInstruction {
+                    text: text.to_owned(),
+                    utterance,
+                });
+                Some(st.queue.len())
+            } else {
+                None
+            }
+        };
+        match queued {
+            Some(queued) => info!(
+                stage = "instruction_queued",
+                unix_ms = unix_now_ms(),
+                session_id = %self.session_id,
+                utterance,
+                queued,
+                "instruction waits for the current work"
+            ),
+            None => self.report_refusal(QUEUE_FULL).await,
+        }
+        true
+    }
+
+    async fn report_refusal(&self, (code, message): Refusal) {
+        warn!(session_id = %self.session_id, reason = code, "spoken request refused");
+        if self
+            .handle
+            .send_error(message, Some(code), None)
+            .await
+            .is_err()
+        {
+            warn!(session_id = %self.session_id, "could not deliver the refusal");
+        }
+    }
+
+    /// Resumes the suspended goal, or starts the queue if only that is held. On any doubt
+    /// everything stays held.
+    async fn continue_held_work(self: &Arc<Self>, decided: DecisionFence) -> Result<()> {
+        let _start = self.run_start.lock().await;
+        let observer = self.frontmost_observer();
+        let checked = {
+            let st = self.state.lock().await;
+            if !decided.still_applies(&st, false) || st.hold.is_none() {
+                return Ok(());
+            }
+            st.check_hold(observer).map(|()| {
+                (
+                    st.generation_epoch,
+                    st.suspended_task().map(|task| task.record.clone()),
+                    st.queue.front().cloned(),
+                )
+            })
+        };
+        let (held_epoch, record, next) = match checked {
+            Ok(held) => held,
+            Err(refusal) => {
+                self.report_refusal(refusal).await;
+                return Ok(());
+            }
+        };
+        let Some(record) = record else {
+            let Some(QueuedInstruction { text, utterance }) = next else {
+                return Ok(());
+            };
+            self.handle.mark_nack_fence();
+            let source = StartSource::Queued {
+                utterance,
+                epoch: held_epoch,
+                held: true,
+            };
+            return self
+                .start_task(text, None, None, source, Instant::now())
+                .await;
+        };
+
+        let task_id = record.id;
+        let title = record.title.clone();
+        let shown = self.handle.upsert_task(record, None).await;
+        let _ = self
+            .handle
+            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
+            .await;
+        let cancel = CancellationToken::new();
+        let resumed = {
+            let mut st = self.state.lock().await;
+            let allowed = match shown {
+                Ok(_) => st.check_hold(observer),
+                Err(_) => Err(CONTINUE_NOT_READY),
+            };
+            allowed.map(|()| {
+                st.hold = None;
+                st.generation_epoch += 1;
+                st.turn_peer_errors.clear();
+                st.active_run = Some(ActiveCuaRun {
+                    cancel: cancel.clone(),
+                });
+                let fence_ntp = self.handle.mark_nack_fence();
+                self.fence_stopped_commands(&mut st);
+                if let Some(task) = st.current_task.as_mut() {
+                    task.input_policy.revoke_submission();
+                    task.lifecycle = TrackedTaskLifecycle::Executing;
+                    task.resumed = true;
+                    task.end_claimed = false;
+                }
+                (st.generation_epoch, fence_ntp)
+            })
+        };
+        match resumed {
+            Ok((epoch, fence_ntp)) => {
+                info!(
+                    stage = "cua_task_resumed",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    task_id,
+                    fence_ntp,
+                    "continuing the held task from a fresh screen"
+                );
+                self.spawn_run(epoch, cancel);
+            }
+            Err(refusal) => {
+                let _ = self
+                    .handle
+                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+                    .await;
+                let _ = self.handle.finish_task(task_id, None).await;
+                self.report_refusal(refusal).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// A stopped turn never recorded its own fence, though its commands may have run.
+    fn fence_stopped_commands(&self, st: &mut OrchestratorState) {
+        if self.outcome_verifier.is_none() {
+            return;
+        }
+        let stopped_ntp_ms = compute_post_exec_causal_ntp_ms(
+            0,
+            self.handle
+                .latest_frame_unfiltered()
+                .map_or(0, |f| f.capture_ntp_ms),
+            st.mac_ntp_offset_ms,
+            unix_now_ms() as i64,
+            MAX_RENDER_MARGIN_MS,
+        );
+        if let Some(task) = st.current_task.as_mut() {
+            task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(stopped_ntp_ms));
+        }
+    }
+
+    /// Asks the classifier without holding any lock, so typed input and cancellation go ahead.
+    /// `None` means the utterance must be dropped.
+    async fn decide(&self, utterance: u32, text: &str) -> Option<(SpokenIntent, DecisionFence)> {
+        use futures_util::FutureExt;
+        let (decided, goal, held, queued) = {
+            let st = self.state.lock().await;
+            let goal = st
+                .current_task
+                .as_ref()
+                .filter(|_| st.active_run.is_some())
+                .or_else(|| st.suspended_task())
+                .map(|task| task.goal.clone());
+            let decided = DecisionFence {
+                epoch: st.generation_epoch,
+                auto_starts: st.auto_starts,
+            };
+            (decided, goal, st.hold.is_some(), st.queue.len())
+        };
+        let input = SpokenIntentInput {
+            transcript: text,
+            active_goal: goal.as_deref(),
+            held,
+            queued,
+        };
+        let decision = async move { self.spoken_intent.classify(input).await };
+        let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
+        let failure = match tokio::time::timeout(DECISION_TIMEOUT, decision).await {
+            Ok(Ok(intent)) => return Some((intent, decided)),
+            Ok(Err(_)) => "panicked",
+            Err(_) => "timed_out",
+        };
+        warn!(session_id = %self.session_id, utterance, failure, "no spoken decision; utterance dropped");
+        None
     }
 
     /// Consume stale or idle corrections without starting anything. Only a different
@@ -2007,21 +2503,7 @@ impl SessionOrchestrator {
         if st.generation_epoch != epoch || cancel.is_cancelled() {
             return true;
         }
-        if self.outcome_verifier.is_some() {
-            // The stopped turn never recorded its own fence, though its commands may have run.
-            let stopped_ntp_ms = compute_post_exec_causal_ntp_ms(
-                0,
-                self.handle
-                    .latest_frame_unfiltered()
-                    .map_or(0, |f| f.capture_ntp_ms),
-                st.mac_ntp_offset_ms,
-                unix_now_ms() as i64,
-                MAX_RENDER_MARGIN_MS,
-            );
-            if let Some(task) = st.current_task.as_mut() {
-                task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(stopped_ntp_ms));
-            }
-        }
+        self.fence_stopped_commands(&mut st);
         info!(
             stage = "cua_task_steered",
             unix_ms = unix_now_ms(),
@@ -2033,20 +2515,32 @@ impl SessionOrchestrator {
         true
     }
 
-    async fn cancel_current_task(&self) {
-        // A new instruction can start while the old task is being stopped, so from here on only
-        // the task that was stopped may be touched.
+    /// `Suspended` holds the goal and the queue. `Cancelled` clears both.
+    async fn stop_work(&self, decided: DecisionFence, next: TrackedTaskLifecycle) {
         let stopped = self
-            .preempt_immediately(
-                PreemptReason::SpokenInstruction,
-                false,
-                Some(TrackedTaskLifecycle::Cancelled),
-            )
+            .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, Some(next))
             .await;
-        let Some(task_id) = stopped.task_id else {
-            return;
+        if let Some(task_id) = stopped.task_id {
+            self.show_task_stopped(task_id).await;
+        }
+    }
+
+    /// Shows a stopped task as ended in the app. A new instruction can start while the old task
+    /// is being stopped, so only the task that was stopped may be touched, and only if it has not
+    /// resumed since.
+    async fn show_task_stopped(&self, task_id: u64) {
+        let _start = self.run_start.lock().await;
+        let running = {
+            let st = self.state.lock().await;
+            st.current_task
+                .as_ref()
+                .filter(|_| st.active_run.is_some())
+                .map(|task| task.task_id)
         };
-        if self.state.lock().await.active_run.is_none() {
+        if running == Some(task_id) {
+            return;
+        }
+        if running.is_none() {
             let _ = self
                 .handle
                 .update_cursor_label(HUD_STATUS_LABEL_ID, None)
@@ -2069,8 +2563,7 @@ impl SessionOrchestrator {
                         text,
                         submission_id,
                         None,
-                        "initial",
-                        None,
+                        StartSource::Initial,
                         arrived,
                     )
                     .await?;
@@ -2094,8 +2587,7 @@ impl SessionOrchestrator {
                     text,
                     submission_id,
                     Some(event_id),
-                    "typed",
-                    None,
+                    StartSource::Typed,
                     arrived,
                 )
                 .await?;
