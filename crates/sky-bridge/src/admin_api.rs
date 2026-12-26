@@ -239,6 +239,10 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
         .route("/admin/v1/switch", post(handle_switch))
         .route("/admin/v1/presets", post(handle_presets))
         .route("/admin/v1/open-client", post(handle_open_skydive))
+        .route(
+            "/admin/v1/ai-checks",
+            get(handle_get_ai_checks).post(handle_set_ai_check),
+        )
         .route("/admin/v1/capabilities", get(handle_capabilities_status))
         .route("/admin/v1/capabilities/check", post(handle_capabilities_check))
         .route("/admin/v1/trajectories", get(handle_list_trajectories))
@@ -530,6 +534,153 @@ async fn handle_presets(
             "presets": cfg.presets,
         })),
     )
+}
+
+/// Saved AI check preferences. These record what the user asked for, nothing more:
+/// they do not show that a model is installed or that a check is running, and no
+/// routing, Guardian or permission code reads them.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiCheckPreferences {
+    decision: bool,
+    guardian: bool,
+    verifier: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiCheckUpdate {
+    role: String,
+    enabled: bool,
+}
+
+/// Serde also accepts arrays for structs, so require an object explicitly.
+fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+impl AiCheckPreferences {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("ai-checks.json")
+    }
+
+    /// Only a missing file means "all off". Anything unreadable is an error, so a
+    /// later update cannot overwrite it with defaults.
+    fn load(path: &Path) -> std::io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => parse_json_object(&bytes)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Replace the file atomically; on failure the previous file is left as it was.
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let temp = path.with_file_name(format!(".ai-checks.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.write(true).create_new(true).open(&temp)?;
+        let result = file
+            .write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+}
+
+fn ai_checks_error(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(json!({ "ok": false, "error": message }))).into_response()
+}
+
+async fn handle_get_ai_checks(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    State(state): State<Arc<BridgeControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+        return ai_checks_error(StatusCode::FORBIDDEN, "Local app requests only.");
+    }
+    let _guard = state.persisted.lock().await;
+    match AiCheckPreferences::load(&AiCheckPreferences::path(&state.config_path)) {
+        Ok(preferences) => Json(preferences).into_response(),
+        Err(err) => {
+            warn!(kind = ?err.kind(), "could not read AI check preferences");
+            ai_checks_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "AI check preferences could not be read.",
+            )
+        }
+    }
+}
+
+async fn handle_set_ai_check(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    State(state): State<Arc<BridgeControlState>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+        return ai_checks_error(StatusCode::FORBIDDEN, "Local app requests only.");
+    }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return ai_checks_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json.",
+        );
+    }
+    let Some(update) = body
+        .ok()
+        .and_then(|bytes| parse_json_object::<AiCheckUpdate>(&bytes))
+    else {
+        return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request.");
+    };
+
+    // The config lock covers the whole read, change and write.
+    let _guard = state.persisted.lock().await;
+    let path = AiCheckPreferences::path(&state.config_path);
+    let mut preferences = match AiCheckPreferences::load(&path) {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            warn!(kind = ?err.kind(), "could not read AI check preferences");
+            return ai_checks_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "AI check preferences could not be read.",
+            );
+        }
+    };
+    match update.role.as_str() {
+        "decision" => preferences.decision = update.enabled,
+        "guardian" => preferences.guardian = update.enabled,
+        "verifier" => preferences.verifier = update.enabled,
+        _ => return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request."),
+    }
+    if let Err(err) = preferences.save(&path) {
+        warn!(kind = ?err.kind(), "could not save AI check preferences");
+        return ai_checks_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "AI check preferences could not be saved.",
+        );
+    }
+    Json(preferences).into_response()
 }
 
 /// Status poll: whether a capability check could be run right now (and for which
@@ -907,7 +1058,7 @@ pub async fn spawn_admin_server(
     let local_addr = listener.local_addr()?;
     let router = build_admin_router(state);
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
     Ok(local_addr)
 }

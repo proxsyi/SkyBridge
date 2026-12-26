@@ -551,3 +551,107 @@ async fn capability_check_fails_closed_for_a_generic_custom_upstream_without_a_k
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+/// Saved AI check preferences start off, change one role at a time, and survive a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_check_preferences_default_off_and_persist_one_role_across_restart() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sky_bridge_ai_check_persist_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let daemon = start_bridge_daemon(capability_test_cli(&temp_dir, None, "official"))
+        .await
+        .unwrap();
+    let url = format!("http://{}/admin/v1/ai-checks", daemon.admin_addr);
+
+    let resp = http_client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let initial: Value = resp.json().await.unwrap();
+    assert_eq!(
+        initial,
+        json!({"decision": false, "guardian": false, "verifier": false})
+    );
+
+    let expected = json!({"decision": false, "guardian": true, "verifier": false});
+    let resp = http_client
+        .post(&url)
+        .json(&json!({"role": "guardian", "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let updated: Value = resp.json().await.unwrap();
+    assert_eq!(updated, expected);
+
+    daemon.shutdown().await;
+    drop(daemon);
+    let restarted = start_bridge_daemon(capability_test_cli(&temp_dir, None, "official"))
+        .await
+        .unwrap();
+    let resp = http_client
+        .get(format!("http://{}/admin/v1/ai-checks", restarted.admin_addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let reloaded: Value = resp.json().await.unwrap();
+    assert_eq!(reloaded, expected);
+
+    restarted.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// An unknown role is refused by the route itself and changes nothing, in memory or on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_check_preferences_reject_unknown_role_without_changing_state() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "sky_bridge_ai_check_unknown_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let daemon = start_bridge_daemon(capability_test_cli(&temp_dir, None, "official"))
+        .await
+        .unwrap();
+    let url = format!("http://{}/admin/v1/ai-checks", daemon.admin_addr);
+
+    // Start from a non-default state so an accidental reset is also caught.
+    let resp = http_client
+        .post(&url)
+        .json(&json!({"role": "verifier", "enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let config_file = temp_dir.join("bridge_config.json");
+    let saved = std::fs::read(&config_file).unwrap();
+    let checks = temp_dir.join("ai-checks.json");
+    let original = std::fs::read(&checks).unwrap();
+
+    for role in ["unknown", "Guardian"] {
+        let status = http_client
+            .post(&url)
+            .json(&json!({"role": role, "enabled": true}))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert!(
+            matches!(status.as_u16(), 400 | 422),
+            "role {role:?} must be rejected as invalid input, got {status}"
+        );
+    }
+
+    let resp = http_client.get(&url).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let current: Value = resp.json().await.unwrap();
+    assert_eq!(
+        current,
+        json!({"decision": false, "guardian": false, "verifier": true})
+    );
+    assert_eq!(std::fs::read(&config_file).unwrap(), saved);
+    assert_eq!(std::fs::read(&checks).unwrap(), original);
+
+    daemon.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

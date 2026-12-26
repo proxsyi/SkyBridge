@@ -881,8 +881,95 @@ final class BridgeViewModel: ObservableObject {
 
 // MARK: - Root Container Switching Onboarding & Main Control Panel
 
+private enum AICheckRole: String, Encodable {
+    case decision, guardian, verifier
+}
+
+private struct AICheckPreferences: Decodable {
+    let decision: Bool
+    let guardian: Bool
+    let verifier: Bool
+
+    func isEnabled(_ role: AICheckRole) -> Bool {
+        switch role {
+        case .decision: return decision
+        case .guardian: return guardian
+        case .verifier: return verifier
+        }
+    }
+}
+
+private struct AICheckUpdate: Encodable {
+    let role: AICheckRole
+    let enabled: Bool
+}
+
+/// Saved preferences only. Nothing here reports or changes whether a check is running.
+@MainActor
+private final class AIChecksModel: ObservableObject {
+    @Published private(set) var preferences: AICheckPreferences?
+    @Published private(set) var isLoading = false
+    @Published private(set) var isSaving = false
+
+    private var loadGeneration = 0
+
+    func load(adminBaseURL: String) async {
+        // A save returns the full current state, so never race it with a read.
+        guard !isSaving else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        isLoading = true
+        preferences = nil
+        let loaded = await Self.request(adminBaseURL: adminBaseURL)
+        guard generation == loadGeneration else { return }
+        preferences = loaded
+        isLoading = false
+    }
+
+    func save(_ role: AICheckRole, enabled: Bool, adminBaseURL: String) {
+        guard !isLoading, !isSaving, let preferences,
+              preferences.isEnabled(role) != enabled else { return }
+        isSaving = true
+        Task {
+            let saved = await Self.request(
+                adminBaseURL: adminBaseURL,
+                update: AICheckUpdate(role: role, enabled: enabled)
+            )
+            // After a failed save the stored value is unknown, so require a reload.
+            self.preferences = saved?.isEnabled(role) == enabled ? saved : nil
+            isSaving = false
+        }
+    }
+
+    private static func request(
+        adminBaseURL: String,
+        update: AICheckUpdate? = nil
+    ) async -> AICheckPreferences? {
+        guard let url = URL(string: "\(adminBaseURL)/admin/v1/ai-checks"),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(url.host?.lowercased() ?? "")
+        else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 3.0
+        do {
+            if let update {
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONEncoder().encode(update)
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try JSONDecoder().decode(AICheckPreferences.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+}
+
 private struct BridgeSettingsView: View {
     @ObservedObject var vm: BridgeViewModel
+    @StateObject private var aiChecks = AIChecksModel()
     @AppStorage("DisableLocalSpeech") private var speechDisabled = false
     @State private var loginError: String?
 
@@ -919,13 +1006,48 @@ private struct BridgeSettingsView: View {
                 Text("Restart SkyBridge to apply voice changes. On macOS 26 or later, the bundled speech helper transcribes English locally. The selected model receives the text. Profile restrictions still apply.")
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Section {
+                aiCheckToggle("Decision", role: .decision)
+                aiCheckToggle("Guardian", role: .guardian)
+                aiCheckToggle("Verifier", role: .verifier)
+                if aiChecks.isSaving {
+                    Text("Saving…").font(.callout).foregroundStyle(.secondary)
+                } else if aiChecks.isLoading {
+                    Text("Loading…").font(.callout).foregroundStyle(.secondary)
+                } else if aiChecks.preferences == nil {
+                    HStack {
+                        Text("AI check preferences unavailable.").font(.callout)
+                        Spacer()
+                        Button("Retry") {
+                            Task { await aiChecks.load(adminBaseURL: vm.adminBaseURL) }
+                        }
+                    }
+                }
+            } header: {
+                Text("AI Checks")
+            } footer: {
+                Text("These switches save your preferences. No check models are available to download yet. Existing Guardian and profile settings are unchanged.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 330)
+        .frame(width: 440, height: 580)
         .onAppear {
             vm.loginItemEnabled = BridgeViewModel.queryLoginItemEnabled()
             NSApp.activate(ignoringOtherApps: true)
         }
+        // Loads on open, and again whenever the bridge goes offline or returns.
+        .task(id: vm.bridgeOnline) {
+            await aiChecks.load(adminBaseURL: vm.adminBaseURL)
+        }
+    }
+
+    private func aiCheckToggle(_ title: String, role: AICheckRole) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { aiChecks.preferences?.isEnabled(role) ?? false },
+            set: { aiChecks.save(role, enabled: $0, adminBaseURL: vm.adminBaseURL) }
+        ))
+        .disabled(aiChecks.preferences == nil || aiChecks.isLoading || aiChecks.isSaving)
     }
 }
 

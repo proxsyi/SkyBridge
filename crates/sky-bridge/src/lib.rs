@@ -264,7 +264,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
 
     let admin_router = crate::admin_api::build_admin_router(Arc::clone(&control_state));
     tokio::spawn(async move {
-        let _ = axum::serve(admin_listener, admin_router).await;
+        let _ = axum::serve(admin_listener, admin_router.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
 
     // Keep unused helper reference live for public consumers
