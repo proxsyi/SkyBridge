@@ -6,6 +6,8 @@
 //! Helper input frames are `tag, utterance id (u32 LE), length (u32 LE), payload`. The tags are
 //! `a` (16 kHz mono PCM16 audio), `e` (end of speech) and `x` (discard). It answers with one JSON
 //! line for each `e`: `{"id": 1, "text": "..."}`. It sends `{"ready": true}` once it has loaded.
+//! Before that answer it may send any number of `{"id": 1, "preview": "..."}` lines. Each holds the
+//! full transcript so far, replaces the one before it, and is never an instruction.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -143,9 +145,7 @@ enum RecognizerEvent {
     Error(String),
     /// A revisable, non-final decode of `id`. A recognizer may emit any number of
     /// these, including zero, before its `Final` for the same id. Never treated
-    /// as an instruction. The bundled on-device [`Helper`] never emits this
-    /// today; the variant exists for a future/alternate recognizer backend.
-    #[allow(dead_code)] // no bundled recognizer emits previews yet
+    /// as an instruction. `text` is the full current transcript, not a delta.
     Partial { id: u32, text: String },
     /// The one verified result for `id`. Only this variant may ever reach
     /// [`SpokenInstructionHandler::on_spoken_instruction`].
@@ -157,6 +157,7 @@ impl From<HelperReply> for RecognizerEvent {
         match reply {
             HelperReply::Ready { ready } => RecognizerEvent::Ready(ready),
             HelperReply::Error { error } => RecognizerEvent::Error(error),
+            HelperReply::Preview { id, preview } => RecognizerEvent::Partial { id, text: preview },
             HelperReply::Final { id, text } => RecognizerEvent::Final { id, text },
         }
     }
@@ -400,6 +401,7 @@ impl Segmenter {
 enum HelperReply {
     Ready { ready: bool },
     Error { error: String },
+    Preview { id: u32, preview: String },
     // Only the bundled helper's exact final shape is executable. A queued preview
     // can reach us after end_speech has already registered the same id.
     Final { id: u32, text: String },
@@ -713,11 +715,15 @@ impl LocalSpeech {
     }
 
     async fn drop_speech(&mut self) {
-        if self.segmenter.speaking {
+        let active = self.started.take().is_some_and(|(id, ..)| id == self.id);
+        if active || self.segmenter.speaking {
             self.send_discard_current().await;
             self.id += 1;
         }
         self.segmenter.drop_sentence();
+        // End and a new onset can share a packet. Keep the discarded tail muted
+        // even if handling the earlier end reset the segmenter's speaking flag.
+        self.segmenter.muted |= active;
     }
 
     /// What one recognizer event produced, for the caller to act on. Only
@@ -739,16 +745,32 @@ impl LocalSpeech {
                 SpeechOutcome::None
             }
             RecognizerEvent::Partial { id, text } => {
-                // Only a preview for speech we are still actually waiting on. A
-                // finished, discarded or superseded id must never surface a
-                // preview, exactly like a stale/duplicate final is rejected below.
-                if self.waiting.iter().any(|waiting| waiting.id == id) {
-                    SpeechOutcome::Preview {
-                        utterance: id,
-                        text,
-                    }
-                } else {
-                    SpeechOutcome::None
+                // Only a preview for speech in progress or still actually waiting on
+                // its final. A finished, discarded, expired or superseded id must
+                // never surface a preview, exactly like a stale/duplicate final is
+                // rejected below. Dropping speech advances `self.id`, so a leftover
+                // `started` entry no longer matches it.
+                let live =
+                    id == self.id && self.started.is_some_and(|(started, ..)| started == id);
+                let pending = self.waiting.iter().any(|waiting| {
+                    waiting.id == id && waiting.ended.elapsed() <= MAX_RESULT_AGE
+                });
+                if !live && !pending {
+                    return SpeechOutcome::None;
+                }
+                // Metadata only: provisional text must never reach the logs.
+                tracing::debug!(
+                    stage = "local_speech_preview",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    utterance = id,
+                    text_chars = text.chars().count(),
+                    live,
+                    "speech preview received"
+                );
+                SpeechOutcome::Preview {
+                    utterance: id,
+                    text,
                 }
             }
             RecognizerEvent::Final { id, text } => {
@@ -1020,6 +1042,86 @@ mod tests {
             }),
             SpeechOutcome::None
         );
+    }
+
+    fn receive(speech: &mut LocalSpeech, line: &str) -> SpeechOutcome {
+        HelperReply::parse(line)
+            .map(|reply| speech.accept_event(reply.into()))
+            .unwrap_or(SpeechOutcome::None)
+    }
+
+    fn preview(utterance: u32, text: &str) -> SpeechOutcome {
+        SpeechOutcome::Preview {
+            utterance,
+            text: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_previews_revise_live_speech_and_the_final_dispatches_once() {
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.speech_started(9);
+        assert_eq!(
+            receive(&mut speech, r#"{"id":1,"preview":"send"}"#),
+            preview(1, "send")
+        );
+        // Each preview replaces the whole transcript, so it may change earlier words.
+        assert_eq!(
+            receive(&mut speech, r#"{"id":1,"preview":"spend nothing"}"#),
+            preview(1, "spend nothing")
+        );
+        let last = r#"{"id":1,"text":"send nothing"}"#;
+        assert_eq!(
+            receive(&mut speech, last),
+            SpeechOutcome::None,
+            "a final before the end of speech is not an instruction"
+        );
+        speech.end_speech().await;
+        assert_eq!(
+            receive(&mut speech, r#"{"id":1,"preview":"send nothing"}"#),
+            preview(1, "send nothing")
+        );
+        assert_eq!(
+            receive(&mut speech, last),
+            SpeechOutcome::Instruction {
+                utterance: 1,
+                epoch: 9,
+                text: "send nothing".into(),
+            }
+        );
+        assert_eq!(receive(&mut speech, last), SpeechOutcome::None);
+        assert_eq!(
+            receive(&mut speech, r#"{"id":1,"preview":"send"}"#),
+            SpeechOutcome::None
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_previews_stop_after_discard_or_expiry() {
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.speech_started(9);
+        // A previous end in the same packet may have reset the segmenter.
+        assert!(!speech.segmenter.speaking);
+        let first = r#"{"id":1,"preview":"send"}"#;
+        assert_eq!(receive(&mut speech, first), preview(1, "send"));
+        assert_eq!(
+            receive(&mut speech, r#"{"id":1,"preview":"send","text":"send"}"#),
+            SpeechOutcome::None,
+            "a mixed shape is neither a preview nor a final"
+        );
+        speech.discard().await;
+        assert_eq!(receive(&mut speech, first), SpeechOutcome::None);
+        assert!(speech.segmenter.push(&[6_000; 5 * FRAME]).is_empty());
+        assert!(speech.segmenter.push(&[0; END_FRAMES * FRAME]).is_empty());
+        assert!(!speech.segmenter.push(&[6_000; 5 * FRAME]).is_empty());
+
+        speech.speech_started(10);
+        speech.end_speech().await;
+        let second = r#"{"id":2,"preview":"stop"}"#;
+        assert_eq!(receive(&mut speech, second), preview(2, "stop"));
+        speech.waiting[0].ended -= MAX_RESULT_AGE + Duration::from_secs(1);
+        assert_eq!(receive(&mut speech, second), SpeechOutcome::None);
+        assert_eq!(speech.waiting.len(), 1, "a preview never consumes speech");
     }
 
     #[tokio::test]

@@ -10,10 +10,72 @@ struct Frame: Sendable {
   let audio: Data
 }
 
+/// Writes one reply at a time. At most one preview waits, so a slow reader never builds a backlog.
+final class Output: @unchecked Sendable {
+  static let shared = Output()
+  /// Far more than the longest allowed speech. A longer preview is skipped, never cut short.
+  private static let maxPreviewBytes = 16 * 1024
+
+  private let writer = DispatchQueue(label: "speech-replies", qos: .userInitiated)
+  private let lock = NSLock()
+  // Guarded by `lock`, which is never held while writing.
+  private var open: UInt32?
+  private var waiting: String?
+  private var scheduled = false
+
+  /// Allows previews for this speech only.
+  func begin(_ id: UInt32) {
+    lock.withLock {
+      open = id
+      waiting = nil
+    }
+  }
+
+  /// Forgets the waiting preview and refuses later ones, even from a task that is still stopping.
+  func close() {
+    lock.withLock {
+      open = nil
+      waiting = nil
+    }
+  }
+
+  /// Text that may still change. A newer preview replaces one that is not written yet.
+  func preview(_ id: UInt32, _ text: String) {
+    let start = lock.withLock { () -> Bool in
+      guard open == id, text.utf8.count <= Self.maxPreviewBytes else { return false }
+      waiting = text
+      if scheduled { return false }
+      scheduled = true
+      return true
+    }
+    if start { writer.async { self.writePreview() } }
+  }
+
+  /// Returns once written, so nothing is lost when the process exits next.
+  func commit(_ fields: [String: Any]) {
+    close()
+    writer.sync { write(fields) }
+  }
+
+  private func writePreview() {
+    let next = lock.withLock { () -> [String: Any]? in
+      scheduled = false
+      guard let id = open, let text = waiting else { return nil }
+      waiting = nil
+      return ["id": Int(id), "preview": text]
+    }
+    if let next { write(next) }
+  }
+
+  private func write(_ fields: [String: Any]) {
+    guard var line = try? JSONSerialization.data(withJSONObject: fields) else { return }
+    line.append(0x0A)
+    FileHandle.standardOutput.write(line)
+  }
+}
+
 func reply(_ fields: [String: Any]) {
-  guard var line = try? JSONSerialization.data(withJSONObject: fields) else { return }
-  line.append(0x0A)
-  FileHandle.standardOutput.write(line)
+  Output.shared.commit(fields)
 }
 
 func fail(_ message: String) -> Never {
@@ -55,7 +117,8 @@ final class Utterance {
 
   static func transcriber(_ locale: Locale) -> SpeechTranscriber {
     SpeechTranscriber(
-      locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+      locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
+      attributeOptions: [])
   }
 
   init(id: UInt32, locale: Locale) async throws {
@@ -66,11 +129,22 @@ final class Utterance {
       options: .init(priority: .userInitiated, modelRetention: .processLifetime))
     let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
     input = continuation
+    Output.shared.begin(id)
     text = Task {
       var whole = ""
-      for try await result in transcriber.results where result.isFinal {
-        whole += String(result.text.characters)
+      var shown = ""
+      for try await result in transcriber.results {
+        try Task.checkCancellation()
+        let part = String(result.text.characters)
+        // Only final segments are kept. Any other text is replaced by the next result.
+        if result.isFinal { whole += part }
+        let preview = result.isFinal ? whole : whole + part
+        if preview != shown {
+          shown = preview
+          Output.shared.preview(id, preview)
+        }
       }
+      try Task.checkCancellation()
       return whole
     }
     try await analyzer.prepareToAnalyze(in: Self.format)
@@ -96,8 +170,9 @@ final class Utterance {
   }
 
   func discard() async {
-    input.finish()
+    Output.shared.close()
     text.cancel()
+    input.finish()
     await analyzer.cancelAndFinishNow()
   }
 }
