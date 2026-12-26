@@ -307,9 +307,32 @@ impl PendingConfirmations {
     /// or already expired/cancelled) so a caller can distinguish "no effect"
     /// from "resolved."
     pub fn resolve(&self, check_id: &str, allow: bool) -> bool {
-        match self.pending.lock().unwrap().remove(check_id) {
-            Some(sender) => sender.send(allow).is_ok(),
-            None => false,
+        // Release the lock before sending: a woken waiter may drop its
+        // registration, which takes the same lock.
+        let sender = self.pending.lock().unwrap().remove(check_id);
+        sender.is_some_and(|sender| sender.send(allow).is_ok())
+    }
+}
+
+/// Removes its own map entry when the waiting future completes or is dropped.
+struct PendingRegistration<'a> {
+    pending: &'a Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    check_id: &'a str,
+    decision: oneshot::Receiver<bool>,
+}
+
+impl Drop for PendingRegistration<'_> {
+    fn drop(&mut self) {
+        // Closing marks only our own sender closed. A newer registration under
+        // the same id still has a live receiver, so its entry is kept.
+        self.decision.close();
+        if let Ok(mut pending) = self.pending.lock() {
+            if pending
+                .get(self.check_id)
+                .is_some_and(oneshot::Sender::is_closed)
+            {
+                pending.remove(self.check_id);
+            }
         }
     }
 }
@@ -317,14 +340,23 @@ impl PendingConfirmations {
 #[async_trait::async_trait]
 impl ConfirmResolver for PendingConfirmations {
     async fn await_decision(&self, check_id: &str) -> bool {
-        let rx = {
-            let (tx, rx) = oneshot::channel();
-            self.pending.lock().unwrap().insert(check_id.to_string(), tx);
-            rx
+        let mut registration = {
+            let mut pending = self.pending.lock().unwrap();
+            // Deny a concurrent duplicate; the original waiter keeps its entry.
+            if pending.contains_key(check_id) {
+                return false;
+            }
+            let (tx, decision) = oneshot::channel();
+            pending.insert(check_id.to_string(), tx);
+            PendingRegistration {
+                pending: &self.pending,
+                check_id,
+                decision,
+            }
         };
         // A sender dropped without resolving (e.g. session torn down) must
         // not read as allow.
-        rx.await.unwrap_or(false)
+        (&mut registration.decision).await.unwrap_or(false)
     }
 }
 
@@ -400,4 +432,52 @@ pub(crate) async fn check(
     );
     ensure!(handle.inner.abort_epoch() == epoch, "Guardian: epoch advanced");
     Ok(())
+}
+
+#[cfg(test)]
+mod pending_confirmations_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn dropped_waiter_leaves_no_sender() {
+        let confirmations = PendingConfirmations::new();
+        let mut waiter = confirmations.await_decision("check");
+        assert_eq!(waiter.as_mut().now_or_never(), None);
+        assert!(confirmations.pending.lock().unwrap().contains_key("check"));
+
+        drop(waiter);
+
+        assert!(confirmations.pending.lock().unwrap().is_empty());
+        assert!(!confirmations.resolve("check", true));
+    }
+
+    #[test]
+    fn duplicate_is_denied_and_original_still_resolves() {
+        let confirmations = PendingConfirmations::new();
+        let mut original = confirmations.await_decision("check");
+        assert_eq!(original.as_mut().now_or_never(), None);
+
+        let duplicate = confirmations.await_decision("check").now_or_never();
+
+        assert_eq!(duplicate, Some(false));
+        assert!(confirmations.resolve("check", true));
+        assert_eq!(original.as_mut().now_or_never(), Some(true));
+    }
+
+    #[test]
+    fn stale_cleanup_keeps_newer_registration() {
+        let confirmations = PendingConfirmations::new();
+        let mut older = confirmations.await_decision("check");
+        assert_eq!(older.as_mut().now_or_never(), None);
+        // Resolved but not polled again, so its cleanup has not run yet.
+        assert!(confirmations.resolve("check", true));
+        let mut newer = confirmations.await_decision("check");
+        assert_eq!(newer.as_mut().now_or_never(), None);
+
+        drop(older);
+
+        assert!(confirmations.resolve("check", true));
+        assert_eq!(newer.as_mut().now_or_never(), Some(true));
+    }
 }
