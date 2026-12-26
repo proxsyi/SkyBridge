@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- On-device speech now makes a second pass over the whole utterance before returning a command. The helper keeps the audio in memory only.
+
 - The on-device speech helper can send revisable transcripts while you speak. Only the final transcript can trigger a command. This changes the private helper protocol, not the Skydive connection.
 
 - The local admin API can now save on/off preferences for three AI checks: decision, guardian and verifier. **These are saved preferences only: turning one on does not download, start or activate a check.** Existing Guardian, permission and routing behavior is unchanged. `GET /admin/v1/ai-checks` returns all three, and `POST` changes one, for example `{"role":"guardian","enabled":true}`. All are off until changed. They are stored in `ai-checks.json` beside the bridge config. If that file is damaged, requests fail and it is left untouched. Requests with a browser `Origin` header are refused.

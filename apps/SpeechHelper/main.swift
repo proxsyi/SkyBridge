@@ -91,46 +91,68 @@ func readExactly(_ count: Int) -> Data? {
 
 /// Reads on its own thread so audio is never held up by recognition.
 func frames() -> AsyncStream<Frame> {
-  let (stream, continuation) = AsyncStream.makeStream(of: Frame.self)
+  let (stream, continuation) = AsyncStream.makeStream(of: Frame.self, bufferingPolicy: .bufferingOldest(512))
   Thread.detachNewThread {
     while let header = readExactly(9) {
       let bytes = [UInt8](header)
       let number = { (at: Int) in (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[at + $1]) << (8 * $1) } }
       let length = Int(number(5))
       guard length <= 1 << 20, let audio = readExactly(length) else { break }
-      continuation.yield(Frame(tag: bytes[0], id: number(1), audio: audio))
+      let frame = Frame(tag: bytes[0], id: number(1), audio: audio)
+      // Never splice speech across a dropped frame while a final is being analyzed.
+      guard case .enqueued = continuation.yield(frame) else { fail("speech input backlog") }
     }
     continuation.finish()
   }
   return stream
 }
 
+enum SpeechFailure: LocalizedError {
+  case tooLong
+  case noBuffer
+
+  var errorDescription: String? {
+    switch self {
+    case .tooLong: "speech is longer than the allowed limit"
+    case .noBuffer: "could not prepare speech audio"
+    }
+  }
+}
+
+/// Shows previews while speech arrives. The final text comes from a second pass over all the audio.
 @available(macOS 26.0, *)
 final class Utterance {
+  /// 3000 frames of speech and 15 from before it, each 20 ms of 16 kHz mono Int16.
+  private static let maxAudioBytes = (3000 + 15) * 320 * 2
+
   let id: UInt32
+  private let locale: Locale
+  // Held in memory only, and freed with this utterance.
+  private var audio = Data()
   private let analyzer: SpeechAnalyzer
   private let input: AsyncStream<AnalyzerInput>.Continuation
-  private let text: Task<String, Error>
+  private let previews: Task<Void, Error>
 
   static let format = AVAudioFormat(
     commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
 
-  static func transcriber(_ locale: Locale) -> SpeechTranscriber {
+  static func transcriber(_ locale: Locale, previews: Bool) -> SpeechTranscriber {
     SpeechTranscriber(
-      locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults],
-      attributeOptions: [])
+      locale: locale, transcriptionOptions: [],
+      reportingOptions: previews ? [.volatileResults] : [], attributeOptions: [])
   }
 
   init(id: UInt32, locale: Locale) async throws {
     self.id = id
-    let transcriber = Self.transcriber(locale)
+    self.locale = locale
+    let transcriber = Self.transcriber(locale, previews: true)
     analyzer = SpeechAnalyzer(
       modules: [transcriber],
       options: .init(priority: .userInitiated, modelRetention: .processLifetime))
     let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
     input = continuation
     Output.shared.begin(id)
-    text = Task {
+    previews = Task {
       var whole = ""
       var shown = ""
       for try await result in transcriber.results {
@@ -144,36 +166,68 @@ final class Utterance {
           Output.shared.preview(id, preview)
         }
       }
-      try Task.checkCancellation()
-      return whole
     }
     try await analyzer.prepareToAnalyze(in: Self.format)
     try await analyzer.start(inputSequence: stream)
   }
 
-  func append(_ audio: Data) {
-    let count = audio.count / 2
-    guard count > 0,
-      let buffer = AVAudioPCMBuffer(
-        pcmFormat: Self.format, frameCapacity: AVAudioFrameCount(count))
-    else { return }
-    buffer.frameLength = AVAudioFrameCount(count)
-    audio.copyBytes(
-      to: UnsafeMutableRawBufferPointer(start: buffer.int16ChannelData![0], count: count * 2))
-    input.yield(AnalyzerInput(buffer: buffer))
+  /// Fails on speech over the limit, because cutting it short would change what was said.
+  func append(_ frame: Data) throws {
+    let samples = frame.prefix(frame.count / 2 * 2)
+    guard !samples.isEmpty else { return }
+    guard audio.count + samples.count <= Self.maxAudioBytes else { throw SpeechFailure.tooLong }
+    audio.append(samples)
+    input.yield(try Self.analyzerInput(samples))
   }
 
+  /// Stops the first pass and returns only what the second pass hears.
   func finish() async throws -> String {
-    input.finish()
-    try await analyzer.finalizeAndFinishThroughEndOfInput()
-    return try await text.value
+    await discard()
+    return audio.isEmpty ? "" : try await Self.secondPass(audio, locale)
   }
 
   func discard() async {
     Output.shared.close()
-    text.cancel()
+    previews.cancel()
     input.finish()
     await analyzer.cancelAndFinishNow()
+  }
+
+  private static func analyzerInput(_ samples: Data) throws -> AnalyzerInput {
+    let count = samples.count / 2
+    guard
+      let buffer = AVAudioPCMBuffer(
+        pcmFormat: format, frameCapacity: AVAudioFrameCount(count))
+    else { throw SpeechFailure.noBuffer }
+    buffer.frameLength = AVAudioFrameCount(count)
+    samples.copyBytes(
+      to: UnsafeMutableRawBufferPointer(start: buffer.int16ChannelData![0], count: count * 2))
+    return AnalyzerInput(buffer: buffer)
+  }
+
+  /// Hears all the audio at once with a new analyzer. Any error is thrown, never replaced by a guess.
+  private static func secondPass(_ audio: Data, _ locale: Locale) async throws -> String {
+    let whole = try analyzerInput(audio)
+    let transcriber = Self.transcriber(locale, previews: false)
+    let analyzer = SpeechAnalyzer(
+      modules: [transcriber],
+      options: .init(priority: .userInitiated, modelRetention: .processLifetime))
+    let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
+    continuation.yield(whole)
+    continuation.finish()
+    let text = Task {
+      var heard = ""
+      for try await result in transcriber.results where result.isFinal {
+        heard += String(result.text.characters)
+      }
+      try Task.checkCancellation()
+      return heard
+    }
+    defer { text.cancel() }
+    try await analyzer.prepareToAnalyze(in: format)
+    try await analyzer.start(inputSequence: stream)
+    try await analyzer.finalizeAndFinishThroughEndOfInput()
+    return try await text.value
   }
 }
 
@@ -185,7 +239,7 @@ func run() async throws {
     fail("on-device speech does not support \(requested.identifier)")
   }
   let incoming = frames()
-  let module = Utterance.transcriber(locale)
+  let module = Utterance.transcriber(locale, previews: true)
   if let request = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
     try await request.downloadAndInstall()
   }
@@ -202,7 +256,7 @@ func run() async throws {
     switch frame.tag {
     case UInt8(ascii: "a"):
       if current == nil { current = try await Utterance(id: frame.id, locale: locale) }
-      current?.append(frame.audio)
+      try current?.append(frame.audio)
     case UInt8(ascii: "e"):
       let text = try await current?.finish() ?? ""
       current = nil
