@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Model replies now have size limits: 4 MiB of action text per turn, 4 MiB for a reply sent as one JSON body, and 64 KiB for an HTTP error body. An oversized response fails the turn with a fixed message. The text that crosses the limit is not run, and nothing is truncated, replayed or retried. Compatibility: a 408, 429 or 5xx error with a body over 64 KiB is no longer retried, and an oversized OpenRouter 400 no longer triggers the reasoning fallback. No wire change.
+
 - Both streaming model clients now wait for the complete event before forwarding actions. A trailing error field prevents delivery. Invalid UTF-8 and lines or joined event data over 4 MiB now fail the stream.
 
 - Drawing commands written as `ink TOOL` now land in the right place with models that use normalized 0–1000 coordinates. Pen strokes, eraser, selection and `text1` map the same way as their direct forms, and label text is kept exactly. `ink bg` stays in screenshot pixels. The tool reference now states that pen strokes and shapes are visual overlays, while `note`, `text1` and `label` render literal words.
