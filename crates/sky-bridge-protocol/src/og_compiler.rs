@@ -70,6 +70,7 @@ pub struct OgTurnStreamer {
     pending_receipt: Option<(u64, String)>,
     next_local_idx: u64,
     turn_prefix: String,
+    task_id: Option<u64>,
     command_times: Arc<TurnCommandTimes>,
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
@@ -81,6 +82,14 @@ pub struct OgTurnStreamer {
     scroll_fence: Option<crate::named_app::ScrollFence>,
     paced: bool,
     sealed: bool,
+}
+
+// A standalone Ready allocates new IDs; a typing Ready reuses its Begin ID.
+enum Dispatch {
+    Ready,
+    BeginTyping,
+    PartialTyping,
+    FinishTyping,
 }
 
 impl OgTurnStreamer {
@@ -107,6 +116,7 @@ impl OgTurnStreamer {
             pending_receipt: None,
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
+            task_id: None,
             command_times: Arc::default(),
         }
     }
@@ -133,6 +143,13 @@ impl OgTurnStreamer {
             guardian,
             ..Self::new(handle, capture_ntp_ms)
         }
+    }
+
+    /// Bind the session-allocated owner, not the active task at send time.
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: u64) -> Self {
+        self.task_id = Some(task_id);
+        self
     }
 
     fn requires_complete_lines(&self) -> bool {
@@ -210,11 +227,12 @@ impl OgTurnStreamer {
     async fn send_updates(
         &mut self,
         updates: Vec<CommandUpdate>,
-        wait: bool,
-        timed: bool,
+        dispatch: Dispatch,
     ) -> Result<usize> {
         let n = updates.len();
-        let times = timed.then(|| self.command_times());
+        let wait = matches!(dispatch, Dispatch::Ready | Dispatch::FinishTyping);
+        let times = (!matches!(dispatch, Dispatch::PartialTyping)).then(|| self.command_times());
+        let continuation = matches!(dispatch, Dispatch::PartialTyping | Dispatch::FinishTyping);
         let submission = self
             .target
             .as_ref()
@@ -249,7 +267,11 @@ impl OgTurnStreamer {
                 updates,
                 wait,
                 times,
-                Some(self.abort_epoch),
+                Some(crate::webrtc_peer::TurnScope {
+                    epoch: self.abort_epoch,
+                    task_id: self.task_id,
+                    continuation,
+                }),
                 submission,
                 self.scroll_fence.as_ref().filter(|_| self.paced),
             )
@@ -271,7 +293,7 @@ impl OgTurnStreamer {
     }
 
     async fn send_partial(&mut self, update: CommandUpdate) -> Result<usize> {
-        self.send_updates(vec![update], false, false).await
+        self.send_updates(vec![update], Dispatch::PartialTyping).await
     }
 
     fn alloc_command_id(&mut self) -> String {
@@ -352,8 +374,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         preview: None,
                     }],
-                    false,
-                    true,
+                    Dispatch::BeginTyping,
                 )
                 .await?;
             new_id
@@ -409,8 +430,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: CommandPayload::Text { text: full_text },
                     }],
-                    true,
-                    true,
+                    Dispatch::FinishTyping,
                 )
                 .await?;
             return Ok(sent);
@@ -506,7 +526,7 @@ impl OgTurnStreamer {
                 command: payload,
             });
         }
-        self.send_updates(updates, true, true).await
+        self.send_updates(updates, Dispatch::Ready).await
     }
 
     fn check_scroll_fence(&self) -> Result<()> {
@@ -539,8 +559,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: payload,
                     }],
-                    true,
-                    true,
+                    Dispatch::Ready,
                 )
                 .await?;
             if idx != last && !interval.is_zero() {

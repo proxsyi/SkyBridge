@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A delayed rejection tied only to a previous task’s command no longer revokes the replacement task’s submission permission or enters its feedback. Unknown or ambiguous rejections still revoke permission.
+
 - Add optional scroll speed on the bundled Mac route. `scroll 0,600,8` sends 600 vertical pixels in paced ticks; compact `scroll600,0,8` uses the legacy reversed argument order. Explicit speeds require observed app focus and stop on focus loss, physical input or cancellation. Omitting speed keeps the original single command.
 
 - Route “Kindly, focus Hermes” through direct bundle activation. The bundled guard rejects Command-Tab chords for recognized named destinations rather than switching to an unverified app. Compound requests may now require manually focusing the destination first.

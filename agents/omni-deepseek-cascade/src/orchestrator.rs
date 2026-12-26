@@ -958,7 +958,8 @@ impl SessionOrchestrator {
                 .as_ref()
                 .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
             let mut streamer =
-                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer);
+                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer)
+                    .with_task_id(task_id);
             if let Some(request) = &local {
                 streamer = streamer.with_local_request(request, prev_turn_ntp_ms);
             }
@@ -2023,13 +2024,15 @@ impl SessionOrchestrator {
                     (Some(cid), None) => format!("{code} ({cid})"),
                     (None, None) => code,
                 };
-                let mut st = self.state.lock().await;
-                if let Some(task) = &st.current_task {
-                    task.input_policy.revoke_submission();
-                }
-                if st.turn_peer_errors.len() < 8 && !st.turn_peer_errors.contains(&detail) {
-                    st.turn_peer_errors.push(detail);
-                }
+                let st = &mut *self.state.lock().await;
+                self.handle.record_peer_error(
+                    st.current_task
+                        .as_ref()
+                        .map(|task| (task.task_id, &task.input_policy)),
+                    command_id.as_deref(),
+                    detail,
+                    &mut st.turn_peer_errors,
+                );
             }
         }
         Ok(())

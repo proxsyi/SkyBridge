@@ -58,6 +58,18 @@ pub(crate) struct PendingBatchWaiter {
     pub(crate) times: Option<Arc<TurnCommandTimes>>,
 }
 
+pub(crate) struct TurnScope {
+    pub(crate) epoch: u64,
+    pub(crate) task_id: Option<u64>,
+    pub(crate) continuation: bool,
+}
+
+enum CommandOwner {
+    Writing,
+    Issued(u64),
+    Ambiguous,
+}
+
 pub(crate) struct SessionInner {
     pub(crate) session_id: String,
     pub(crate) frames: FrameBuffer,
@@ -71,6 +83,7 @@ pub(crate) struct SessionInner {
     #[cfg(test)]
     capture_writes: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub(crate) next_batch_seq: AtomicU64,
+    command_owners: StdMutex<HashMap<String, CommandOwner>>,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
     abort_epoch: AtomicU64,
@@ -280,18 +293,52 @@ impl SessionInner {
         self.input_epoch.load(Ordering::Acquire)
     }
 
+    pub(crate) fn issued_by_prior_task(&self, id: &str, current: u64) -> bool {
+        matches!(
+            self.command_owners.lock().unwrap().get(id),
+            Some(CommandOwner::Issued(task_id)) if *task_id < current
+        )
+    }
+
+    // Never evict: forgetting an earlier use could make a collision look unique.
+    // After saturation new IDs stay unknown, but existing IDs can still be invalidated.
+    fn reserve_command_ids(&self, updates: &[CommandUpdate], turn: Option<&TurnScope>) {
+        const MAX_IDS: usize = 4096;
+        const MAX_ID_BYTES: usize = 64;
+        let owner = turn.and_then(|scope| scope.task_id);
+        let continuation = turn.is_some_and(|scope| scope.continuation);
+        let mut owners = self.command_owners.lock().unwrap();
+        for update in updates {
+            let id = update.command_id();
+            if let Some(entry) = owners.get_mut(id) {
+                if !continuation || !matches!(entry, CommandOwner::Issued(id) if Some(*id) == owner)
+                {
+                    *entry = CommandOwner::Ambiguous;
+                }
+            } else if owners.len() < MAX_IDS && !id.is_empty() && id.len() <= MAX_ID_BYTES {
+                let entry = if owner.is_some() && !continuation {
+                    CommandOwner::Writing
+                } else {
+                    CommandOwner::Ambiguous
+                };
+                owners.insert(id.to_owned(), entry);
+            }
+        }
+    }
+
     pub(crate) async fn send_for_turn(
         &self,
         updates: Vec<CommandUpdate>,
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
-        turn_epoch: Option<u64>,
+        turn: Option<TurnScope>,
         submission: Option<(&crate::named_app::LocalInput, &crate::named_app::Target)>,
         scroll: Option<&crate::named_app::ScrollFence>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
         }
+        let turn_epoch = turn.as_ref().map(|scope| scope.epoch);
         let epoch = turn_epoch.unwrap_or_else(|| self.abort_epoch());
         self.wait_dc_open().await?;
 
@@ -447,12 +494,26 @@ impl SessionInner {
             "Outbound skydive-events computer.commands"
         );
         dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        // dc_send_lock serializes reservations through publication. Invalidate a
+        // reused ID before the peer can see it; a failed or dropped write proves nothing.
+        let ServerWireEvent::ComputerCommands { updates, .. } = &wire else {
+            unreachable!()
+        };
+        self.reserve_command_ids(updates, turn.as_ref());
         let sent_at = Instant::now();
         if let Err(e) = self.write_text(json).await {
             if has_terminal && wait_for_results {
                 self.pending_batches.lock().await.remove(&batch_seq);
             }
             bail!("failed sending computer.commands batch_seq={batch_seq}: {e}");
+        }
+        if let Some(task_id) = turn.and_then(|scope| scope.task_id) {
+            let mut owners = self.command_owners.lock().unwrap();
+            for update in updates {
+                if let Some(entry @ CommandOwner::Writing) = owners.get_mut(update.command_id()) {
+                    *entry = CommandOwner::Issued(task_id);
+                }
+            }
         }
         if let Some(times) = times {
             let _ = times.sent.set(sent_at);
@@ -1088,6 +1149,7 @@ pub async fn accept_webrtc_session(
         #[cfg(test)]
         capture_writes: None,
         next_batch_seq: AtomicU64::new(1), // 1-indexed
+        command_owners: StdMutex::default(),
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
         abort_epoch: AtomicU64::new(0),
@@ -1969,6 +2031,7 @@ mod session_end_tests {
             stall_write: false,
             capture_writes: None,
             next_batch_seq: AtomicU64::new(2),
+            command_owners: StdMutex::default(),
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
             abort_epoch: AtomicU64::new(0),
@@ -1983,6 +2046,47 @@ mod session_end_tests {
             closed: AtomicBool::new(false),
         });
         inner
+    }
+
+    #[tokio::test]
+    async fn peer_error_only_spares_a_replacement_for_a_known_prior_command() {
+        use crate::guardian::TaskInputPolicy;
+
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner };
+        let first = handle.allocate_task_id().await;
+        let policy = TaskInputPolicy::default();
+        let mut turn = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None)
+            .with_task_id(first);
+        turn.push_delta("press down\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let id = packet["updates"][0]["command_id"].as_str().unwrap();
+        let mut feedback = Vec::new();
+        handle.record_peer_error(
+            Some((first, &policy)),
+            Some(id),
+            "current".into(),
+            &mut feedback,
+        );
+        assert!(policy.local_input.revoked());
+        assert_eq!(feedback, ["current"]);
+        turn.abort().await.unwrap();
+
+        let next = handle.allocate_task_id().await;
+        let replacement = TaskInputPolicy::default();
+        feedback.clear();
+        let current = Some((next, &replacement));
+        handle.record_peer_error(current, Some(id), "delayed".into(), &mut feedback);
+        assert!(!replacement.local_input.revoked());
+        assert!(feedback.is_empty());
+
+        let unknown = format!("{id}0");
+        handle.record_peer_error(current, Some(&unknown), "unknown".into(), &mut feedback);
+        assert!(replacement.local_input.revoked());
+        assert_eq!(feedback, ["unknown"]);
+        handle.inner.close_connection().await;
     }
 
     async fn counted_turns(goal: &str, first: &str, retry: &str, excess: &str, expected: &[usize]) {
