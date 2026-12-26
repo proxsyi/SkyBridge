@@ -281,15 +281,22 @@ pub fn format_execution_outcome(results: &[CommandResultItem], had_stale_context
         return "dispatched".to_owned();
     }
     let total = results.len();
-    let succeeded = results.iter().filter(|r| r.status == "succeeded").count();
+    // A stale_context code contradicts a succeeded status, so it is not evidence of success.
+    let is_success = |r: &CommandResultItem| {
+        r.status == "succeeded" && r.code.as_deref() != Some("stale_context")
+    };
+    let succeeded = results.iter().filter(|r| is_success(r)).count();
     if had_stale_context {
-        format!("skipped stale_context ({succeeded}/{total} succeeded; retry on fresh frame)")
+        format!(
+            "skipped stale_context ({succeeded}/{total} succeeded; observe a fresh frame before acting; \
+             do not replay confirmed or uncertain effects)"
+        )
     } else if succeeded == total {
         format!("completed ({succeeded}/{total} succeeded)")
     } else {
         let codes = results
             .iter()
-            .filter(|r| r.status != "succeeded")
+            .filter(|r| !is_success(r))
             .map(|r| {
                 if let Some(c) = r.code.as_deref() {
                     format!("{}:{c}", r.status)
@@ -468,5 +475,28 @@ impl SkyBridgeSessionHandler for KitSessionDemuxer {
     async fn on_closed(&self, reason: String) -> Result<()> {
         let _ = self.tx.send(AgentInputEvent::SessionClosed { reason });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_receipt_is_not_success_or_batch_retry() {
+        let item = |id: &str, code: Option<&str>| CommandResultItem {
+            command_id: id.to_owned(),
+            status: "succeeded".to_owned(),
+            timestamp: 0.0,
+            code: code.map(str::to_owned),
+            output: None,
+        };
+        let results = [item("a", None), item("b", Some("stale_context"))];
+
+        assert_eq!(
+            format_execution_outcome(&results, true),
+            "skipped stale_context (1/2 succeeded; observe a fresh frame before acting; \
+             do not replay confirmed or uncertain effects)"
+        );
     }
 }

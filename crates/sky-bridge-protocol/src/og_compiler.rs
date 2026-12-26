@@ -36,12 +36,13 @@ pub struct OgTurnSummary {
     pub model_signaled_finish: bool,
     pub had_stale_context: bool,
     pub was_interrupted: bool,
-    /// The client ran at least one command that acts on the goal. Skipped, interrupted and
+    /// The client ran at least one command that acts on the goal. Skipped, stale, interrupted and
     /// unreported commands do not count, and neither does one that only waits or cleans up.
     pub ran_action: bool,
-    /// The client explicitly reported `skipped` or `failed` for a command this turn sent that
-    /// acts on the goal. Waits, cleanup, unknown IDs, and missing or interrupted results do not
-    /// count. Independent of `ran_action`: a turn with mixed results sets both.
+    /// The client reported `skipped`, `failed`, or code `stale_context` (with any or no status)
+    /// for a command this turn sent that acts on the goal. Waits, cleanup, unknown IDs, missing
+    /// results, and interrupted results without that code do not count. Independent of
+    /// `ran_action`: a turn with mixed results sets both.
     pub skipped_or_failed_action: bool,
 }
 
@@ -663,21 +664,21 @@ impl OgTurnStreamer {
                 }
                 summary.held_modifiers = outcome.held_modifiers;
                 for item in outcome.results {
-                    if item.code.as_deref() == Some("stale_context") {
-                        summary.had_stale_context = true;
-                    }
+                    let stale = item.code.as_deref() == Some("stale_context");
+                    summary.had_stale_context |= stale;
                     if item.status == "interrupted" {
                         summary.was_interrupted = true;
                     }
                     let own_action = outcome.batch_seq == seq && action_ids.contains(&item.command_id);
                     // Legacy peers may omit status, but a protected draft needs its exact receipt.
-                    summary.ran_action |= own_action && if self.pending_receipt.is_some() {
+                    // A stale command was skipped, whatever status came with it.
+                    summary.ran_action |= own_action && !stale && if self.pending_receipt.is_some() {
                         receipt_succeeded
                     } else {
                         matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
                     };
                     summary.skipped_or_failed_action |= own_action
-                        && matches!(item.status.as_str(), "skipped" | "failed");
+                        && (stale || matches!(item.status.as_str(), "skipped" | "failed"));
                     summary.results.push(item);
                 }
             }
