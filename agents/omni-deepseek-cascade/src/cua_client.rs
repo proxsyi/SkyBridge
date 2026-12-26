@@ -130,7 +130,7 @@ confirm duration_ms X,Y [label] | confirm.cancel
 task.activate ID | task.dismiss ID | task.finish ID
 stop (batch) | hangup (session) | finish (goal)
 
-Skydive overlays never edit app content. To draw or write inside an app, use its controls. For a visible answer use note. Overlay receipts can confirm display even when the screenshot omits ink. annotations.clear removes ALL overlays; only use when requested.
+Pen strokes and shapes create visual overlays; note/text1/label render literal words. Skydive overlays never edit app content. To draw or write inside an app, use its controls. For a visible answer use note. Overlay receipts can confirm display even when the screenshot omits ink. annotations.clear removes ALL overlays; only use when requested.
 bg on [COLOR] | bg off | bg down [COLOR] [SIZE] X,Y | bg move POINTS | bg lift
 text1 [COLOR] [SIZE] X,Y:TEXT | note [BG_COLOR] [SIZE] X,Y:TEXT
 pen through pen7: TOOL [stroke|hold|lift] [COLOR] [SIZE] [@SPEED] POINTS
@@ -780,12 +780,20 @@ pub fn rescale_og_line_norm1000(line: &str, width: u32, height: u32) -> String {
         return line.to_owned();
     }
 
+    let mut words = trimmed.split_whitespace();
+    let mut first_kw = words.next().unwrap_or("").to_ascii_lowercase();
+    // `ink TOOL ...` maps like `TOOL ...`. `bg` stays in pixels; other tools are left untouched.
+    if first_kw == "ink" {
+        let tool = words.next().unwrap_or("").to_ascii_lowercase();
+        if matches!(
+            tool.as_str(),
+            "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" | "erase" | "selection" | "text1"
+        ) {
+            first_kw = tool;
+        }
+    }
+
     // 4. `text1 ... X,Y:TEXT` / `note ... X,Y:TEXT`
-    let first_kw = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if matches!(first_kw.as_str(), "text1" | "note") {
         if let Some((head, body)) = trimmed.split_once(':') {
             let mut tokens: Vec<String> = head.split_whitespace().map(str::to_owned).collect();
@@ -1268,6 +1276,14 @@ mod tests {
         assert_eq!(
             rescale_og_line_norm1000("text1 14 500,250:Hello 100,200", 1000, 800),
             "text1 14 500,200:Hello 100,200"
+        );
+        assert_eq!(
+            rescale_og_line_norm1000("ink pen2 stroke red 4 @2 100,250 900,750", 1200, 800),
+            "ink pen2 stroke red 4 @2 120,200 1080,600"
+        );
+        assert_eq!(
+            rescale_og_line_norm1000("ink text1 14 500,250:Hello  100,200: ok", 1200, 800),
+            "ink text1 14 600,200:Hello  100,200: ok"
         );
     }
 }

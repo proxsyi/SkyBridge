@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Drawing commands written as `ink TOOL` now land in the right place with models that use normalized 0–1000 coordinates. Pen strokes, eraser, selection and `text1` map the same way as their direct forms, and label text is kept exactly. `ink bg` stays in screenshot pixels. The tool reference now states that pen strokes and shapes are visual overlays, while `note`, `text1` and `label` render literal words.
+
 - `with_outcome_verifier` now affects planner completion. Explicitly attached verifiers must confirm the result, including after an action followed by empty replies. Uncertainty, a skipped check, stale evidence or timeout now reports failure without replay. The default remains off. No wire change.
 
 - A task no longer reports success when the model repeats `finish` after the client skipped or failed its commands and no action ran. The model still gets one second look; then the task fails with a clear reason and nothing is replayed. Goals that were already done without any attempt, and tasks where a later action ran, still complete. Traces now record `finish` as the model's own report, not as verification. Rust callers constructing `OgTurnSummary` with exhaustive literals must include `skipped_or_failed_action`; the wire format is unchanged.
