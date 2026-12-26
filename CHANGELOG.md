@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A task no longer reports success when the model repeats `finish` after the client skipped or failed its commands and no action ran. The model still gets one second look; then the task fails with a clear reason and nothing is replayed. Goals that were already done without any attempt, and tasks where a later action ran, still complete. Traces now record `finish` as the model's own report, not as verification. Rust callers constructing `OgTurnSummary` with exhaustive literals must include `skipped_or_failed_action`; the wire format is unchanged.
+
 - `PendingConfirmations` now removes its entry when a waiting confirmation is dropped, such as on timeout or cancellation. A duplicate concurrent wait for the same check id is denied instead of replacing the original.
 
 - An absent outcome verifier now reports `Skipped` instead of falsely reporting `Verified`, including for failed tasks. This adds a public `VerificationOutcome::Skipped` variant, so downstream exhaustive `match` expressions need a new arm. Task completion is unchanged; nothing calls the verifier yet.

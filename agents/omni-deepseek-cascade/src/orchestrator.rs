@@ -239,6 +239,9 @@ struct TrackedTask {
     last_turn_ntp_ms: Option<i64>,
     /// The client ran an action for this task. Kept across interrupted turns.
     commands_ran: bool,
+    /// The client reported skipping or failing an action for this task. Missing results do not
+    /// count. Kept across turns.
+    commands_not_run: bool,
     lifecycle: TrackedTaskLifecycle,
     extracted_note_lines: Vec<String>,
     /// The newest turn that started.
@@ -677,6 +680,7 @@ impl SessionOrchestrator {
                 origin_event_id,
                 last_turn_ntp_ms: None,
                 commands_ran: false,
+                commands_not_run: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 extracted_note_lines: Vec::new(),
                 last_turn: None,
@@ -1168,16 +1172,23 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_ran) = {
+            let (mut turn_peer_errors, commands_ran, only_unrun_commands) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let commands_ran = st.current_task.as_mut().is_some_and(|task| {
-                    task.commands_ran |= summary.ran_action;
-                    task.commands_ran
-                });
-                (std::mem::take(&mut st.turn_peer_errors), commands_ran)
+                let Some(task) = st.current_task.as_mut() else {
+                    return Ok(());
+                };
+                task.commands_ran |= summary.ran_action;
+                task.commands_not_run |= summary.skipped_or_failed_action;
+                let commands_ran = task.commands_ran;
+                let only_unrun_commands = !commands_ran && task.commands_not_run;
+                (
+                    std::mem::take(&mut st.turn_peer_errors),
+                    commands_ran,
+                    only_unrun_commands,
+                )
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -1332,7 +1343,8 @@ impl SessionOrchestrator {
                 continue;
             }
 
-            // Goal visually verified on post-action (or already-complete) screenshot!
+            // The model reports the goal done. That is its own claim, not independent verification,
+            // so it cannot stand in for actions the client explicitly did not run.
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
@@ -1353,9 +1365,23 @@ impl SessionOrchestrator {
                         status: "completed".to_owned(),
                         raw_response_content: raw_content.clone(),
                         telemetry: Some(telemetry.clone()),
-                        client_execution_outcome: "subgoal verified (finish)".to_owned(),
+                        client_execution_outcome: if only_unrun_commands {
+                            "finish rejected: an action was skipped or failed and no successful action was confirmed"
+                        } else {
+                            "model reported finish (not independently verified)"
+                        }
+                        .to_owned(),
                         peer_errors: turn_peer_errors,
                     });
+                }
+                if only_unrun_commands {
+                    // A command without a result may still hold a key or button.
+                    self.clean_up_failed_turn(cleanup).await;
+                    // A replacement must not start midway and have its status label cleared.
+                    let _start = self.run_start.lock().await;
+                    self.fail_task_if_current(epoch, "actions_not_run", ACTIONS_NOT_RUN_REASON)
+                        .await;
+                    return Ok(());
                 }
                 return self.complete_task_if_current(epoch, "model_finished").await;
             }
@@ -2124,6 +2150,8 @@ enum OgLineSanitizeMode {
 }
 
 const NOTHING_RAN_REASON: &str = "no command ran for this goal";
+const ACTIONS_NOT_RUN_REASON: &str =
+    "The app reported an action failure or skip. No successful action was confirmed.";
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
