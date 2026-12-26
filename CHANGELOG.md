@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The on-device speech helper can send revisable transcripts while you speak. Only the final transcript can trigger a command. This changes the private helper protocol, not the Skydive connection.
+
 - The local admin API can now save on/off preferences for three AI checks: decision, guardian and verifier. **These are saved preferences only: turning one on does not download, start or activate a check.** Existing Guardian, permission and routing behavior is unchanged. `GET /admin/v1/ai-checks` returns all three, and `POST` changes one, for example `{"role":"guardian","enabled":true}`. All are off until changed. They are stored in `ai-checks.json` beside the bridge config. If that file is damaged, requests fail and it is left untouched. Requests with a browser `Origin` header are refused.
 
 - Spoken work can now be paused, continued, queued or cleared, if you supply a classifier that decides this. **No such model ships yet**, and the default classifier never returns the queue and continue intents. Pausing holds the goal and up to four queued items. Continuing resumes the goal from a fresh screen without resending earlier commands, and is refused if the session or the front app changed. A failed task holds the queue. [Details](docs/local-speech.md#pause-continue-and-queue)

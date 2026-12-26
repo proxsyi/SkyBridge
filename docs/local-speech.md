@@ -21,7 +21,10 @@ Set the language as an environment variable; it is not read from a `.env` file. 
 
 ## Helper replies
 
-Each stdout line must contain one JSON object: `{"ready":true}`, `{"error":"message"}`, or `{"id":7,"text":"final transcript"}`. Only the last form can trigger a command, once, for a recent pending utterance. Custom helpers must reserve this exact shape for final text. Extra fields are rejected, even `"final":true`. Preview output is not supported yet.
+Each stdout line contains one JSON object. The helper reports readiness with `{"ready":true}` and errors with `{"error":"message"}`.
+
+- `{"id":7,"preview":"current words"}` replaces the preceding preview for that utterance. This optional local update cannot start, steer, or queue a task. It is not sent to the planner.
+- `{"id":7,"text":"final transcript"}` is the only executable form. The bridge accepts it once, after speech ends, for a recent pending utterance. Extra fields are rejected, even `"final":true`. Existing final-only helpers remain compatible.
 
 Rust callers can use `CascadeOrchestratorBackend::with_spoken_intent_classifier` to supply an `Arc<dyn SpokenIntentClassifier>` for that backend's sessions. Only accepted final transcripts reach the classifier. The default `StopPhraseClassifier` recognizes whole stop requests such as “please stop” locally. `SpokenIntent::Stop` stops the current task without sending the phrase to the model. `SpokenIntent::Instruction` starts or replaces a task with the original text. Typed input bypasses classification.
 
