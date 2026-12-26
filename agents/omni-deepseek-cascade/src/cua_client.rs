@@ -6,7 +6,7 @@ use crate::anthropic_client::AnthropicCuaClient;
 use crate::config::AgentServerConfig;
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::providers::{CuaWireProtocol, ResolvedCoordSpace};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -303,6 +303,66 @@ pub(crate) async fn read_error_body(
         biased;
         _ = cancel.cancelled() => Ok(None),
         body = window.wait(response.text()) => Ok(Some(body?.unwrap_or_default())),
+    }
+}
+
+/// Largest accepted SSE line, and largest joined event data, in bytes.
+const MAX_SSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Splits a provider byte stream into SSE events, reusing its buffers between events.
+/// At clean EOF, push `\r\r` to finish a trailing line and event. Never do so after a read
+/// failure or cancellation. Drop the decoder after an error.
+#[derive(Default)]
+pub(crate) struct SseDecoder {
+    line: Vec<u8>,
+    event_data: String,
+    previous_cr: bool,
+    event_ended: bool,
+}
+
+impl SseDecoder {
+    /// Returns the trimmed, nonempty data of an event once its blank line arrives.
+    pub(crate) fn push(&mut self, byte: u8) -> Result<Option<&str>> {
+        if self.event_ended {
+            self.event_data.clear();
+            self.event_ended = false;
+        }
+        let after_cr = std::mem::replace(&mut self.previous_cr, byte == b'\r');
+        if after_cr && byte == b'\n' {
+            return Ok(None);
+        }
+        if !matches!(byte, b'\r' | b'\n') {
+            if self.line.len() >= MAX_SSE_BYTES {
+                anyhow::bail!("CUA SSE line is too large");
+            }
+            self.line.push(byte);
+            return Ok(None);
+        }
+        if !self.line.is_empty() {
+            let line = std::str::from_utf8(&self.line)
+                .context("invalid UTF-8 in CUA SSE field")?
+                .trim_start_matches('\u{feff}')
+                .trim_start();
+            if line.strip_prefix("event:").map(str::trim) == Some("error") {
+                anyhow::bail!("CUA SSE provider error event");
+            }
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.strip_prefix(' ').unwrap_or(data);
+                let separator = if self.event_data.is_empty() { "" } else { "\n" };
+                if self.event_data.len() + separator.len() + data.len() > MAX_SSE_BYTES {
+                    anyhow::bail!("CUA SSE event is too large");
+                }
+                self.event_data.push_str(separator);
+                self.event_data.push_str(data);
+            }
+            self.line.clear();
+            return Ok(None);
+        }
+
+        // Only an empty line ends an event. Its type may follow the data fields.
+        self.event_ended = true;
+        let data = self.event_data.trim();
+        Ok((!data.is_empty()).then_some(data))
     }
 }
 

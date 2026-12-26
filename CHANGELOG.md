@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Both streaming model clients now wait for the complete event before forwarding actions. A trailing error field prevents delivery. Invalid UTF-8 and lines or joined event data over 4 MiB now fail the stream.
+
 - Drawing commands written as `ink TOOL` now land in the right place with models that use normalized 0–1000 coordinates. Pen strokes, eraser, selection and `text1` map the same way as their direct forms, and label text is kept exactly. `ink bg` stays in screenshot pixels. The tool reference now states that pen strokes and shapes are visual overlays, while `note`, `text1` and `label` render literal words.
 
 - `with_outcome_verifier` now affects planner completion. Explicitly attached verifiers must confirm the result, including after an action followed by empty replies. Uncertainty, a skipped check, stale evidence or timeout now reports failure without replay. The default remains off. No wire change.
