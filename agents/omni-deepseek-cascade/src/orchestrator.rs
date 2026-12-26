@@ -8,10 +8,7 @@ use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
-use crate::spoken_intent::{
-    classify_deterministic_control, DeterministicControl, SpokenIntent, SpokenIntentClassifier,
-    StopPhraseClassifier,
-};
+use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, StopPhraseClassifier};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -26,7 +23,7 @@ use sky_bridge_protocol::outcome_verifier::{
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -39,67 +36,6 @@ mod activation;
 pub use activation::{AppActivation, AppTarget};
 
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
-
-/// Bounded FIFO depth for spoken utterances held behind an active run. Stop
-/// and Pause both leave this queue untouched; only StopEverything clears
-/// it.
-const MAX_QUEUED_SPOKEN_UTTERANCES: usize = 4;
-
-/// One spoken utterance buffered while a run is Executing/Paused, applied
-/// later through the unmodified `start_or_replace_cua_task` path -- either
-/// by natural task completion or by a fresh Continue.
-struct QueuedUtterance {
-    utterance: u32,
-    text: String,
-}
-
-/// Push `item` onto `queue` unless it is already at
-/// `MAX_QUEUED_SPOKEN_UTTERANCES`. Pure and synchronous so the bound is
-/// testable without any session/runtime machinery. Returns whether the item
-/// was accepted.
-fn try_enqueue(queue: &mut VecDeque<QueuedUtterance>, item: QueuedUtterance) -> bool {
-    if queue.len() >= MAX_QUEUED_SPOKEN_UTTERANCES {
-        return false;
-    }
-    queue.push_back(item);
-    true
-}
-
-/// Whether a deterministic control command must clear the held queue. Only
-/// StopEverything does; ordinary Stop (and Pause, which is Stop under the
-/// hood) must hold the queue untouched -- this is the exact distinction
-/// that a prior design (PR #64) got wrong by draining the queue on every
-/// Stop. Continue never clears the queue itself; a successful Continue
-/// drains it by resuming, a failed-closed one leaves it held.
-fn clears_queue(control: DeterministicControl) -> bool {
-    matches!(control, DeterministicControl::StopEverything)
-}
-
-/// Context captured the moment Stop/Pause/StopEverything holds (or clears)
-/// the queue, so a later Continue can recheck freshness before resuming.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HeldContext {
-    epoch: u64,
-    frontmost: Option<(String, String)>,
-}
-
-/// Decide whether Continue may safely resume held/queued work. Fails closed
-/// (returns `false`) when the frontmost app changed, the generation epoch
-/// moved (something else interrupted or replaced state since the hold), or
-/// the session is no longer ready -- Continue must never blindly resume on
-/// stale context. Pure and synchronous: exercised directly in tests without
-/// a live session. When no frontmost observer is configured, `frontmost` is
-/// always `None` on both sides and that part of the check is necessarily
-/// approximate (an app-level change cannot be detected without a local
-/// observer attached).
-fn continue_is_safe(
-    held: &HeldContext,
-    current_epoch: u64,
-    current_frontmost: Option<(String, String)>,
-    session_ready: bool,
-) -> bool {
-    session_ready && held.epoch == current_epoch && held.frontmost == current_frontmost
-}
 
 #[derive(Clone)]
 struct LocalChecks {
@@ -342,13 +278,6 @@ struct OrchestratorState {
     generation_epoch: u64,
     active_run: Option<ActiveCuaRun>,
     current_task: Option<TrackedTask>,
-    /// Spoken utterances buffered while the current task is Executing/Paused, or held behind
-    /// Stop/Pause. Stop holds this untouched; only StopEverything clears it. A brand-new
-    /// (non-queued) instruction that supersedes the run also discards it with a warning.
-    queue: VecDeque<QueuedUtterance>,
-    /// Set the moment Stop/Pause holds the queue; Continue rechecks this for staleness
-    /// (frontmost app changed, epoch moved) before resuming. `None` when nothing is held.
-    held_context: Option<HeldContext>,
     /// Persistent conversation history shared across all tasks within the same WebRTC session so
     /// visual context is never lost.
     cua_history: Option<CuaConversationHistory>,
@@ -492,8 +421,6 @@ impl SessionOrchestrator {
                 generation_epoch: 0,
                 active_run: None,
                 current_task: None,
-                queue: VecDeque::new(),
-                held_context: None,
                 cua_history: None,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
@@ -1823,7 +1750,7 @@ impl SessionOrchestrator {
     }
 
     async fn complete_task_if_current(
-        self: &Arc<Self>,
+        &self,
         epoch: u64,
         reason: &'static str,
     ) -> std::result::Result<(), RunFailure> {
@@ -1904,10 +1831,6 @@ impl SessionOrchestrator {
                 );
             }
         }
-        // Natural completion drains the next queued utterance through the same unmodified
-        // instruction path a fresh instruction would use. This is distinct from Stop/Pause,
-        // which hold the queue instead -- see `handle_deterministic_control`.
-        self.drain_next_queued().await;
         Ok(())
     }
 
@@ -2014,206 +1937,22 @@ impl SessionOrchestrator {
         text: String,
     ) -> Result<()> {
         let arrived = Instant::now();
-        // Deterministic Rust, checked directly before any classifier is consulted, on every
-        // code path that reaches spoken-instruction handling. No classifier -- local or
-        // remote -- can ever produce, suppress, or intercept Stop/StopEverything/Continue:
-        // `SpokenIntent` has no variant for any of them.
-        if let Some(control) = classify_deterministic_control(&text) {
-            return self.handle_deterministic_control(control).await;
-        }
         match self.spoken_intent.classify(&text) {
+            SpokenIntent::Stop => {
+                self.cancel_current_task().await;
+                return Ok(());
+            }
             SpokenIntent::Steer => {
                 if self.steer_active_run(epoch, utterance, &text).await {
                     return Ok(());
                 }
             }
-            SpokenIntent::Queue => {
-                if self.enqueue_if_running(utterance, text.clone()).await {
-                    return Ok(());
-                }
-            }
-            SpokenIntent::Ignore => {
-                info!(
-                    stage = "spoken_instruction_ignored",
-                    unix_ms = unix_now_ms(),
-                    session_id = %self.session_id,
-                    utterance,
-                    "ignored spoken utterance"
-                );
-                return Ok(());
-            }
             SpokenIntent::Instruction => {}
         }
-        // A brand-new, non-queued instruction supersedes whatever the queue was waiting
-        // behind; that queue is now stale and must not silently apply later.
-        self.discard_queue_with_warning("superseding_instruction").await;
         self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
             .await;
         self.start_or_replace_cua_task(text, None, None, "spoken", Some(utterance), arrived)
             .await
-    }
-
-    /// Stop, StopEverything and Continue, checked deterministically before any classifier
-    /// call. Stop and Pause have the same effect under the hood: cancel the active task and
-    /// hold the queue untouched. StopEverything additionally clears the held queue. Continue
-    /// never blindly resumes; it rechecks fresh context first (see `continue_if_fresh`).
-    async fn handle_deterministic_control(self: &Arc<Self>, control: DeterministicControl) -> Result<()> {
-        match control {
-            DeterministicControl::Continue => {
-                self.continue_if_fresh().await;
-            }
-            DeterministicControl::Stop | DeterministicControl::StopEverything => {
-                if clears_queue(control) {
-                    self.discard_queue_with_warning("stop_everything").await;
-                } else {
-                    self.capture_held_context().await;
-                }
-                self.cancel_current_task().await;
-            }
-        }
-        Ok(())
-    }
-
-    /// Record the frontmost app and generation epoch at the moment Stop/Pause holds the
-    /// queue, so a later Continue can detect staleness before resuming.
-    async fn capture_held_context(&self) {
-        let frontmost = self.local_checks.as_ref().and_then(|checks| (checks.frontmost)());
-        let mut st = self.state.lock().await;
-        st.held_context = Some(HeldContext {
-            epoch: st.generation_epoch,
-            frontmost,
-        });
-    }
-
-    /// Buffer `utterance`/`text` only while a run is actively Executing/Paused. Returns
-    /// `false` when nothing is running, so the caller falls through to ordinary instruction
-    /// handling (there is no run to queue behind).
-    async fn enqueue_if_running(&self, utterance: u32, text: String) -> bool {
-        let mut st = self.state.lock().await;
-        let running = matches!(
-            st.current_task.as_ref().map(|t| t.lifecycle),
-            Some(TrackedTaskLifecycle::Executing) | Some(TrackedTaskLifecycle::Paused)
-        );
-        if !running {
-            return false;
-        }
-        let accepted = try_enqueue(&mut st.queue, QueuedUtterance { utterance, text });
-        if accepted {
-            info!(
-                stage = "spoken_instruction_queued",
-                unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
-                utterance,
-                queue_depth = st.queue.len(),
-                "buffered spoken utterance behind the active run"
-            );
-        } else {
-            warn!(
-                stage = "spoken_queue_overflow",
-                unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
-                utterance,
-                queue_depth = st.queue.len(),
-                "spoken instruction queue is full; dropping the newest utterance"
-            );
-        }
-        true
-    }
-
-    /// A superseding instruction or StopEverything invalidates any buffered utterances.
-    /// Never drop them silently.
-    async fn discard_queue_with_warning(&self, reason: &'static str) {
-        let discarded = {
-            let mut st = self.state.lock().await;
-            st.held_context = None;
-            std::mem::take(&mut st.queue)
-        };
-        if discarded.is_empty() {
-            return;
-        }
-        warn!(
-            stage = "spoken_queue_discarded",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            reason,
-            count = discarded.len(),
-            "discarded queued spoken instructions"
-        );
-    }
-
-    /// Continue rechecks fresh context before resuming anything; it never blindly resumes a
-    /// held task. Fails closed (leaves the queue held, logs a clear outcome) when the
-    /// frontmost app changed, the generation epoch moved, or the session is no longer ready.
-    async fn continue_if_fresh(self: &Arc<Self>) {
-        let current_frontmost = self.local_checks.as_ref().and_then(|checks| (checks.frontmost)());
-        let outcome = {
-            let st = self.state.lock().await;
-            let Some(held) = st.held_context.as_ref() else {
-                // Nothing was stopped/paused; there is nothing to continue.
-                return;
-            };
-            if st.queue.is_empty() {
-                "nothing_queued"
-            } else if continue_is_safe(held, st.generation_epoch, current_frontmost, st.session_ready)
-            {
-                "fresh"
-            } else {
-                "stale"
-            }
-        };
-        match outcome {
-            "fresh" => {
-                self.state.lock().await.held_context = None;
-                self.drain_next_queued().await;
-            }
-            "stale" => {
-                warn!(
-                    stage = "spoken_continue_failed_closed",
-                    unix_ms = unix_now_ms(),
-                    session_id = %self.session_id,
-                    "refusing to resume held work: context looks stale (frontmost app changed, epoch moved, or session not ready)"
-                );
-            }
-            _ => {
-                // Nothing queued: clear the stale hold marker, there is nothing left to protect.
-                self.state.lock().await.held_context = None;
-            }
-        }
-    }
-
-    /// Both natural task completion and a fresh Continue drain the next queued utterance,
-    /// through the same unmodified `start_or_replace_cua_task` path a fresh instruction
-    /// would use.
-    async fn drain_next_queued(self: &Arc<Self>) {
-        let next = self.state.lock().await.queue.pop_front();
-        let Some(item) = next else {
-            return;
-        };
-        info!(
-            stage = "spoken_queue_drained",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            utterance = item.utterance,
-            "applying the next queued spoken instruction"
-        );
-        if let Err(err) = self
-            .start_or_replace_cua_task(
-                item.text,
-                None,
-                None,
-                "queued",
-                Some(item.utterance),
-                Instant::now(),
-            )
-            .await
-        {
-            warn!(
-                session_id = %self.session_id,
-                utterance = item.utterance,
-                %err,
-                "could not start the next queued spoken instruction"
-            );
-        }
     }
 
     /// Consume stale or idle corrections without starting anything. Only a different
