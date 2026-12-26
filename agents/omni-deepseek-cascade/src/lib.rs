@@ -2512,6 +2512,152 @@ mod tests {
         server_task.abort();
     }
 
+    /// An attached verifier that cannot confirm the result turns the model's `finish` into a
+    /// failure, even though an action ran and newer frames arrived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_injected_verifier_rejects_finish() {
+        use sky_bridge_protocol::outcome_verifier::{
+            OutcomeVerifier, VerificationInput, VerificationOutcome,
+        };
+
+        const GOAL: &str = "Click the center once";
+        const NOT_VERIFIED: &str = "The result could not be verified.";
+
+        #[derive(Default)]
+        struct RejectingVerifier(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl OutcomeVerifier for RejectingVerifier {
+            async fn verify(&self, input: VerificationInput<'_>) -> VerificationOutcome {
+                self.0.lock().unwrap().push(input.request.to_owned());
+                VerificationOutcome::Unverified
+            }
+        }
+
+        capture_logs();
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let content = match seen.fetch_add(1, Ordering::SeqCst) {
+                    0 => "move320,180\nclick left\n",
+                    _ => "finish\n",
+                };
+                async move {
+                    let event = serde_json::json!({"choices": [{
+                        "delta": {"content": content}, "finish_reason": "stop"
+                    }]});
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                }
+            }),
+        );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::None,
+            speech_helper: None,
+            coordinate_space: CoordinateSpace::Pixels,
+            dashscope_api_key: SecretApiKey::default(),
+            dashscope_http_url: format!("http://{mock_addr}/v1/chat/completions"),
+            cua_model: "fixture".to_owned(),
+            guardian: None,
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: DEFAULT_MAX_CUA_TURNS,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gateway = build_gateway_config(&cfg);
+        let verifier = Arc::new(RejectingVerifier::default());
+        let backend = CascadeOrchestratorBackend::new(cfg)
+            .unwrap()
+            .with_outcome_verifier(verifier.clone());
+        let router = axum_router(Arc::new(backend), gateway);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{addr}"),
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let camera = sim.clone();
+        let video = tokio::spawn(async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+
+        sim.send_text_prompt(GOAL).await.unwrap();
+        // Errors the app received before the task ended, and the reason it ended with.
+        let mut errors = Vec::new();
+        let done_reason = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut events = sim.server_events_rx.lock().await;
+            loop {
+                match events.recv().await.expect("event stream closed") {
+                    ServerWireEvent::Error { error } => errors.push(error.message),
+                    ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                        let done = update
+                            .upsert_tasks
+                            .into_iter()
+                            .find(|task| task.request == GOAL && task.state == TaskState::Done);
+                        if let Some(task) = done {
+                            break task.reason;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the task never ended");
+        // Leave time for a wrong replay or a second verification to show up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let captures: Vec<_> = lifecycle_events(sim.session_id())
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_start")
+            .map(|event| event["capture_ntp_ms"].as_i64().unwrap())
+            .collect();
+        video.abort();
+        let _ = sim.close().await;
+        server_task.abort();
+        mock_task.abort();
+
+        assert_eq!(executor.clicks.lock().unwrap().len(), 1, "one click, no replay");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "one action turn, one finish turn");
+        assert_eq!(captures.len(), 2);
+        assert!(captures[1] > captures[0], "finish must be based on a newer frame");
+        assert_eq!(
+            (errors, done_reason),
+            (vec![NOT_VERIFIED.to_owned()], Some(NOT_VERIFIED.to_owned())),
+            "an unverified finish must fail publicly before Done"
+        );
+        assert_eq!(*verifier.0.lock().unwrap(), [GOAL], "verified once with the original request");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
         assert_spoken_stop("Stop.", |backend| backend).await;
