@@ -2807,7 +2807,30 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
-        assert_spoken_stop("Stop.", |backend| backend).await;
+        const SUSPEND: &str = "Suspend what you are doing for the moment.";
+        let routed = assert_spoken_stop(SUSPEND, |backend| backend).await;
+        assert_eq!(routed, ["Click the center", SUSPEND], "one routing request each");
+    }
+
+    /// The transcript in a speech routing request, or `None` for any other request.
+    fn routed_transcript(body: &serde_json::Value) -> Option<String> {
+        let messages = body["messages"].as_array()?;
+        if messages.first()?["content"] != crate::spoken_intent::ROUTING_PROMPT {
+            return None;
+        }
+        let facts = messages[1]["content"].as_str().expect("text only");
+        let facts: serde_json::Value = serde_json::from_str(facts).unwrap();
+        Some(facts["transcript"].as_str().unwrap().to_owned())
+    }
+
+    fn routing_reply(label: &str) -> Response<Body> {
+        let event = serde_json::json!({"choices": [{
+            "delta": {"content": label}, "finish_reason": "stop"
+        }]});
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
+            .unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2825,10 +2848,11 @@ mod tests {
             }
         }
 
-        assert_spoken_stop("Click again", |backend| {
+        let routed = assert_spoken_stop("Click again", |backend| {
             backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
         })
         .await;
+        assert!(routed.is_empty(), "an injected classifier replaces the routing request");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2843,6 +2867,7 @@ mod tests {
             "Open TextEdit, create a new document and type SkyBridge voice test. Do not save it.";
         const METHOD: &str = "search for TextEdit a different way";
         const NEXT: &str = "Open Calendar";
+        const LATE: &str = "try a different way";
         // Return the second utterance late, after the third has replaced the task.
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
         std::fs::write(
@@ -2854,9 +2879,10 @@ while (read(STDIN, my $head, 9) == 9) {
     read(STDIN, my $audio, $len) if $len;
     next unless $tag eq "e";
     print qq({"id":1,"text":"METHOD"}\n) if $id == 1;
-    print qq({"id":3,"text":"NEXT"}\n{"id":2,"text":"try a different way"}\n) if $id == 3;
+    print qq({"id":3,"text":"NEXT"}\n{"id":2,"text":"LATE"}\n) if $id == 3;
 }
 "#
+            .replace("LATE", LATE)
             .replace("METHOD", METHOD)
             .replace("NEXT", NEXT),
         )
@@ -2868,14 +2894,28 @@ while (read(STDIN, my $head, 9) == 9) {
         let cancelled = CancellationToken::new();
         let old = cancelled.clone();
         let turns = Arc::new(AtomicUsize::new(0));
+        let routed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let routes = routed.clone();
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move |axum::Json(body): axum::Json<Value>| {
                 let review = body["model"] == "reviewer";
-                let turn = (!review).then(|| turns.fetch_add(1, Ordering::SeqCst));
+                let label = routed_transcript(&body).map(|transcript| {
+                    assert_eq!(body["model"], "planner");
+                    let label = if transcript == NEXT { "instruction" } else { "steer" };
+                    routes.lock().unwrap().push(transcript);
+                    label
+                });
+                let turn = (!review && label.is_none())
+                    .then(|| turns.fetch_add(1, Ordering::SeqCst));
                 let old = old.clone();
-                let _ = tx.send(body);
+                if label.is_none() {
+                    let _ = tx.send(body);
+                }
                 async move {
+                    if let Some(label) = label {
+                        return routing_reply(label);
+                    }
                     if review {
                         let reply = json!({
                             "model": "reviewer",
@@ -2981,6 +3021,11 @@ while (read(STDIN, my $head, 9) == 9) {
             sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
             let replacement = prompt(rx.recv().await.unwrap());
             let next_request = authorization(rx.recv().await.unwrap());
+            while routed.lock().unwrap().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            // Leave time for the late correction to be applied by mistake.
+            tokio::time::sleep(Duration::from_millis(300)).await;
             (
                 corrected,
                 request,
@@ -3006,6 +3051,9 @@ while (read(STDIN, my $head, 9) == 9) {
             format!("{GOAL}\nMethod only (keep all constraints): {METHOD}")
         );
         assert_eq!(clicks, 1, "the old click was not replayed");
+        assert_eq!(*routed.lock().unwrap(), [METHOD, NEXT, LATE]);
+        let steered = events.iter().filter(|e| e["stage"] == "cua_task_steered");
+        assert_eq!(steered.count(), 1, "the late correction changes nothing");
         let mut resumed = events.iter().skip_while(|e| e["stage"] != "cua_task_steered");
         let steering = resumed.next().unwrap();
         assert_eq!(steering["task_id"], 1);
@@ -3416,10 +3464,11 @@ while (read(STDIN, my $head, 9) == 9) {
             .collect()
     }
 
+    /// Returns the transcripts that the model was asked to route, oldest first.
     async fn assert_spoken_stop(
         second: &str,
         configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
-    ) {
+    ) -> Vec<String> {
         capture_logs();
         use std::os::unix::fs::PermissionsExt;
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
@@ -3441,15 +3490,27 @@ while (read(STDIN, my $head, 9) == 9) {
 
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = mock.local_addr().unwrap();
+        // Action requests only. Routing requests are kept apart.
         let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = bodies.clone();
+        let routed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let routes = routed.clone();
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(move |body: axum::body::Bytes| {
-                seen.lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&body).into_owned());
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                assert_eq!(body["model"], "test");
+                let label = routed_transcript(&body).map(|transcript| {
+                    let first = transcript == "Click the center";
+                    routes.lock().unwrap().push(transcript);
+                    if first { "instruction" } else { "pause" }
+                });
+                if label.is_none() {
+                    seen.lock().unwrap().push(body.to_string());
+                }
                 async move {
+                    if let Some(label) = label {
+                        return routing_reply(label);
+                    }
                     let items = vec![
                         (30, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\nclick left\\n\"}}]}\n\n"),
                         (0, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
@@ -3563,6 +3624,8 @@ while (read(STDIN, my $head, 9) == 9) {
         let _ = sim.close().await;
         server_task.abort();
         let _ = std::fs::remove_file(helper);
+        let routed = routed.lock().unwrap().clone();
+        routed
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
