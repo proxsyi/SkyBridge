@@ -211,6 +211,25 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Apply a rejection while the caller holds its task replacement lock.
+    pub fn record_peer_error(
+        &self,
+        current: Option<(u64, &guardian::TaskInputPolicy)>,
+        command_id: Option<&str>,
+        detail: String,
+        feedback: &mut Vec<String>,
+    ) {
+        if let Some((task_id, policy)) = current {
+            if command_id.is_some_and(|id| self.inner.issued_by_prior_task(id, task_id)) {
+                return;
+            }
+            policy.revoke_submission();
+        }
+        if feedback.len() < 8 && !feedback.contains(&detail) {
+            feedback.push(detail);
+        }
+    }
+
     /// Allocate a monotonically increasing task ID from `TaskStateStore`.
     pub async fn allocate_task_id(&self) -> u64 {
         self.inner.tasks.lock().await.allocate_task_id()

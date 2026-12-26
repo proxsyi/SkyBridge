@@ -6,7 +6,7 @@ use crate::anthropic_client::AnthropicCuaClient;
 use crate::config::AgentServerConfig;
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::providers::{CuaWireProtocol, ResolvedCoordSpace};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,7 @@ confirm duration_ms X,Y [label] | confirm.cancel
 task.activate ID | task.dismiss ID | task.finish ID
 stop (batch) | hangup (session) | finish (goal)
 
-Skydive overlays never edit app content. To draw or write inside an app, use its controls. For a visible answer use note. Overlay receipts can confirm display even when the screenshot omits ink. annotations.clear removes ALL overlays; only use when requested.
+Pen strokes and shapes create visual overlays; note/text1/label render literal words. Skydive overlays never edit app content. To draw or write inside an app, use its controls. For a visible answer use note. Overlay receipts can confirm display even when the screenshot omits ink. annotations.clear removes ALL overlays; only use when requested.
 bg on [COLOR] | bg off | bg down [COLOR] [SIZE] X,Y | bg move POINTS | bg lift
 text1 [COLOR] [SIZE] X,Y:TEXT | note [BG_COLOR] [SIZE] X,Y:TEXT
 pen through pen7: TOOL [stroke|hold|lift] [COLOR] [SIZE] [@SPEED] POINTS
@@ -291,18 +291,114 @@ impl InferenceWindow {
     }
 }
 
+/// Largest action text accepted in one turn, and largest single JSON reply body, in bytes.
+pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest accepted HTTP error body, in bytes.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// Never retry an oversized response: a stream may already have dispatched actions.
+/// The fixed message holds no provider text.
+#[derive(Debug, thiserror::Error)]
+#[error("CUA provider response is too large")]
+pub(crate) struct ResponseTooLarge;
+
+/// Call before appending `added` bytes to a buffer that already holds `held`.
+pub(crate) fn check_growth(
+    held: usize,
+    added: usize,
+    limit: usize,
+) -> std::result::Result<(), ResponseTooLarge> {
+    if added > limit.saturating_sub(held) {
+        return Err(ResponseTooLarge);
+    }
+    Ok(())
+}
+
 /// Only cancellation returns None; unreadable error bodies still use the HTTP status.
+/// An oversized body fails with `ResponseTooLarge`, whatever the status.
 pub(crate) async fn read_error_body(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     cancel: &CancellationToken,
     window: &InferenceWindow,
 ) -> Result<Option<String>> {
     #[cfg(test)]
     let _ = READING_ERROR_BODY.try_with(|signal| signal.notify_one());
-    tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Ok(None),
-        body = window.wait(response.text()) => Ok(Some(body?.unwrap_or_default())),
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            chunk = window.wait(response.chunk()) => chunk?,
+        };
+        match chunk {
+            Ok(Some(bytes)) => {
+                check_growth(body.len(), bytes.len(), MAX_ERROR_BODY_BYTES)?;
+                body.extend_from_slice(&bytes);
+            }
+            Ok(None) => return Ok(Some(String::from_utf8_lossy(&body).into_owned())),
+            Err(_) => return Ok(Some(String::new())),
+        }
+    }
+}
+
+/// Largest accepted SSE line, and largest joined event data, in bytes.
+const MAX_SSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Splits a provider byte stream into SSE events, reusing its buffers between events.
+/// At clean EOF, push `\r\r` to finish a trailing line and event. Never do so after a read
+/// failure or cancellation. Drop the decoder after an error.
+#[derive(Default)]
+pub(crate) struct SseDecoder {
+    line: Vec<u8>,
+    event_data: String,
+    previous_cr: bool,
+    event_ended: bool,
+}
+
+impl SseDecoder {
+    /// Returns the trimmed, nonempty data of an event once its blank line arrives.
+    pub(crate) fn push(&mut self, byte: u8) -> Result<Option<&str>> {
+        if self.event_ended {
+            self.event_data.clear();
+            self.event_ended = false;
+        }
+        let after_cr = std::mem::replace(&mut self.previous_cr, byte == b'\r');
+        if after_cr && byte == b'\n' {
+            return Ok(None);
+        }
+        if !matches!(byte, b'\r' | b'\n') {
+            if self.line.len() >= MAX_SSE_BYTES {
+                anyhow::bail!("CUA SSE line is too large");
+            }
+            self.line.push(byte);
+            return Ok(None);
+        }
+        if !self.line.is_empty() {
+            let line = std::str::from_utf8(&self.line)
+                .context("invalid UTF-8 in CUA SSE field")?
+                .trim_start_matches('\u{feff}')
+                .trim_start();
+            if line.strip_prefix("event:").map(str::trim) == Some("error") {
+                anyhow::bail!("CUA SSE provider error event");
+            }
+            if let Some(data) = line.strip_prefix("data:") {
+                let data = data.strip_prefix(' ').unwrap_or(data);
+                let separator = if self.event_data.is_empty() { "" } else { "\n" };
+                if self.event_data.len() + separator.len() + data.len() > MAX_SSE_BYTES {
+                    anyhow::bail!("CUA SSE event is too large");
+                }
+                self.event_data.push_str(separator);
+                self.event_data.push_str(data);
+            }
+            self.line.clear();
+            return Ok(None);
+        }
+
+        // Only an empty line ends an event. Its type may follow the data fields.
+        self.event_ended = true;
+        let data = self.event_data.trim();
+        Ok((!data.is_empty()).then_some(data))
     }
 }
 
@@ -780,12 +876,20 @@ pub fn rescale_og_line_norm1000(line: &str, width: u32, height: u32) -> String {
         return line.to_owned();
     }
 
+    let mut words = trimmed.split_whitespace();
+    let mut first_kw = words.next().unwrap_or("").to_ascii_lowercase();
+    // `ink TOOL ...` maps like `TOOL ...`. `bg` stays in pixels; other tools are left untouched.
+    if first_kw == "ink" {
+        let tool = words.next().unwrap_or("").to_ascii_lowercase();
+        if matches!(
+            tool.as_str(),
+            "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" | "erase" | "selection" | "text1"
+        ) {
+            first_kw = tool;
+        }
+    }
+
     // 4. `text1 ... X,Y:TEXT` / `note ... X,Y:TEXT`
-    let first_kw = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
     if matches!(first_kw.as_str(), "text1" | "note") {
         if let Some((head, body)) = trimmed.split_once(':') {
             let mut tokens: Vec<String> = head.split_whitespace().map(str::to_owned).collect();
@@ -1051,6 +1155,49 @@ mod tests {
         assert!(telemetry.total_ms > 0.0);
     }
 
+    #[tokio::test]
+    async fn reply_bound_makes_oversized_http_error_terminal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            let body = "x".repeat(64 * 1024 + 1);
+            let reply = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The client may hang up as soon as the limit is crossed.
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+        let client = CuaClient::OpenAiCompat(
+            DeepSeekCuaClient::with_params(url, Default::default(), "fixture".into()).unwrap(),
+        );
+        let frame = CuaFrameInput {
+            width: 640,
+            height: 360,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![],
+        };
+        let mut sink = FnDeltaSink(|_: &str| panic!("unexpected delta"));
+        let messages = vec![json!({"role": "user", "content": "click"})];
+        let err = client
+            .stream_turn_with_thinking(1, &frame, messages, false, CancellationToken::new(), &mut sink)
+            .await
+            .unwrap_err();
+        // A 429 with a body of accepted size is retryable.
+        assert!(!err.is::<RetryableRequestError>());
+        assert_eq!(err.to_string(), "CUA provider response is too large");
+    }
+
     fn count_images_in_messages(messages: &[Value]) -> usize {
         messages
             .iter()
@@ -1268,6 +1415,14 @@ mod tests {
         assert_eq!(
             rescale_og_line_norm1000("text1 14 500,250:Hello 100,200", 1000, 800),
             "text1 14 500,200:Hello 100,200"
+        );
+        assert_eq!(
+            rescale_og_line_norm1000("ink pen2 stroke red 4 @2 100,250 900,750", 1200, 800),
+            "ink pen2 stroke red 4 @2 120,200 1080,600"
+        );
+        assert_eq!(
+            rescale_og_line_norm1000("ink text1 14 500,250:Hello  100,200: ok", 1200, 800),
+            "ink text1 14 600,200:Hello  100,200: ok"
         );
     }
 }

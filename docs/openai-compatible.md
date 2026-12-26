@@ -36,13 +36,15 @@ For spoken instructions, use [on-device speech](local-speech.md). There are no s
 
 The primary vision model client (`CuaClient`) is a two-variant enum selected once, at session construction, from `config.provider.cua_wire_protocol()`: `OpenAiCompat` wraps `DeepSeekCuaClient` (used for DashScope, OpenAI, Gemini, OpenRouter, DeepSeek Direct and Local/OpenAI-compatible servers) and `Anthropic` wraps `AnthropicCuaClient` (native `/v1/messages`). Exactly one variant is built per session — `CuaClient::new` never constructs both, and no code path holds or shares state between them. Each client type owns its own `reqwest::Client`, endpoint URL, API key and model name; neither reads the other's fields, and there is no shared provider singleton anywhere in the crate. Selecting Anthropic for the primary model does not require, assume, or touch any OpenAI-compatible configuration, and vice versa. This was already true of the existing architecture and required no code change — only this confirmation.
 
-## Outcome-verification seam (architectural seam only, no verifier shipped)
+## Optional outcome verification
 
-`sky_bridge_protocol::outcome_verifier` defines an `OutcomeVerifier` trait (`async fn verify(input) -> VerificationOutcome`) mirroring the `DraftClassifier`/`SpokenIntentClassifier` pattern: a small typed, async, independently-replaceable role. `CascadeOrchestratorBackend` holds one (`outcome_verifier()`/`with_outcome_verifier(...)`), defaulting to `NoopOutcomeVerifier` — a pure pass-through that always reports `Verified` without inspecting its input.
+`CascadeOrchestratorBackend::with_outcome_verifier` requires confirmation before a new session accepts planner completion. Without an attachment, the session skips this step without calling a model. No verifier model is bundled. Direct focus-only tasks keep their separate foreground check.
 
-**What this is:** the trait, its typed input/output, and the off-by-default no-op implementation, wired into the orchestrator's construction so a future verifier can be attached without changing any caller.
+`verify_with_evidence` receives the original goal, whether the planner reported success, the sampled JPEG and capture timestamp, and task-level action result flags. The default implementation delegates to `verify` and ignores the extra evidence. Override it to inspect the frame.
 
-**What this is not:** no real verifier ships in this change, no model or network call is made by the default, and nothing in this pass calls `verify()` from any dispatch, completion or safety decision. Guardian, the per-task attempt budgets (`TaskInputPolicy`) and draft/submission checks are completely unaffected whether or not a verifier is attached — this seam changes no existing behavior.
+Two empty replies in a row after an action are not a success claim. Without a verifier, the task fails with code `incomplete_response` and the message “The model stopped responding before confirming the task was complete.” With one attached, the task completes only on a fresh `Verified`. Neither path replays the action.
+
+Only `Verified` permits completion. Stale evidence, `Unverified`, `Skipped` from an explicitly attached verifier (including an explicitly attached no-op), or a ten-second timeout produces a task error without replay. Verification grants no permission to dispatch or submit.
 
 ## Consecutive actions
 

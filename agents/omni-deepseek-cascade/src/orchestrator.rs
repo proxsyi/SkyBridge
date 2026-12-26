@@ -19,7 +19,10 @@ use sky_bridge_protocol::{
     SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
 use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
-use sky_bridge_protocol::outcome_verifier::{NoopOutcomeVerifier, OutcomeVerifier};
+use sky_bridge_protocol::outcome_verifier::{
+    NoopOutcomeVerifier, OutcomeVerifier, VerificationEvidence, VerificationInput,
+    VerificationOutcome,
+};
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
@@ -113,10 +116,10 @@ pub struct CascadeOrchestratorBackend {
     sampler: AdaptiveFrameSampler,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
     local_checks: Option<LocalChecks>,
-    /// Architectural seam only (#19): off by default (the no-op pass-through
-    /// below), not invoked by any dispatch/completion/safety path in this
-    /// pass. See `sky_bridge_protocol::outcome_verifier`.
+    /// Off by default (#19). Sessions only call it when `verifier_attached` is set.
+    /// See `sky_bridge_protocol::outcome_verifier`.
     outcome_verifier: Arc<dyn OutcomeVerifier>,
+    verifier_attached: bool,
 }
 
 impl CascadeOrchestratorBackend {
@@ -135,6 +138,7 @@ impl CascadeOrchestratorBackend {
             spoken_intent: Arc::new(StopPhraseClassifier),
             local_checks: None,
             outcome_verifier: Arc::new(NoopOutcomeVerifier),
+            verifier_attached: false,
         })
     }
 
@@ -178,13 +182,12 @@ impl CascadeOrchestratorBackend {
         self
     }
 
-    /// Attach a future outcome-verification role. Replacing the no-op
-    /// pass-through here changes which `OutcomeVerifier` this backend
-    /// holds, but nothing in this pass calls `verify()`, so no behavior
-    /// changes until a real verification call site is added.
+    /// Require confirmation before planner-driven completion in new sessions.
+    /// Any other answer fails the task, including `Skipped` and a timeout.
     #[must_use]
     pub fn with_outcome_verifier(mut self, verifier: Arc<dyn OutcomeVerifier>) -> Self {
         self.outcome_verifier = verifier;
+        self.verifier_attached = true;
         self
     }
 
@@ -192,8 +195,7 @@ impl CascadeOrchestratorBackend {
         &self.config
     }
 
-    /// Exposed so the attached verifier is a real (non-dead) field; not
-    /// called from any dispatch/completion/safety path in this pass.
+    /// The attached verifier, or the no-op default that sessions never call.
     pub fn outcome_verifier(&self) -> &Arc<dyn OutcomeVerifier> {
         &self.outcome_verifier
     }
@@ -219,6 +221,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.sampler.clone(),
             self.spoken_intent.clone(),
             self.local_checks.clone(),
+            self.verifier_attached.then(|| self.outcome_verifier.clone()),
         )?;
         info!(
             stage = "session_initialized",
@@ -301,8 +304,14 @@ struct TrackedTask {
     turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
+    /// Only a frame newer than this can show the result of every command sent so far. Unlike
+    /// `last_turn_ntp_ms`, it is never cleared or moved back.
+    action_fence_ntp_ms: Option<i64>,
     /// The client ran an action for this task. Kept across interrupted turns.
     commands_ran: bool,
+    /// The client reported skipping or failing an action for this task. Missing results do not
+    /// count. Kept across turns.
+    commands_not_run: bool,
     lifecycle: TrackedTaskLifecycle,
     extracted_note_lines: Vec<String>,
     /// The newest turn that started.
@@ -369,6 +378,8 @@ pub struct SessionOrchestrator {
     speech: Option<LocalSpeechClient>,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
     local_checks: Option<LocalChecks>,
+    /// Set only when a verifier was explicitly attached.
+    outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
     // A replacement must not start dispatching while steering stops the prior run.
     run_start: Mutex<()>,
     state: Mutex<OrchestratorState>,
@@ -411,6 +422,7 @@ impl SessionOrchestrator {
             sampler,
             Arc::new(StopPhraseClassifier),
             None,
+            None,
         )
     }
 
@@ -423,6 +435,7 @@ impl SessionOrchestrator {
         sampler: AdaptiveFrameSampler,
         spoken_intent: Arc<dyn SpokenIntentClassifier>,
         local_checks: Option<LocalChecks>,
+        outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -467,6 +480,7 @@ impl SessionOrchestrator {
             tracer,
             spoken_intent,
             local_checks,
+            outcome_verifier,
             speech: speech_helper.map(|helper| {
                 let target = target.clone();
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
@@ -749,7 +763,9 @@ impl SessionOrchestrator {
                 turns_started: 0,
                 origin_event_id,
                 last_turn_ntp_ms: None,
+                action_fence_ntp_ms: None,
                 commands_ran: false,
+                commands_not_run: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 extracted_note_lines: Vec::new(),
                 last_turn: None,
@@ -863,7 +879,7 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
-            let (task_id, prev_turn_ntp_ms, turn_index, policy) = {
+            let (task_id, prev_turn_ntp_ms, action_fence_ntp_ms, turn_index, policy) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -889,6 +905,9 @@ impl SessionOrchestrator {
                 (
                     task.task_id,
                     task.last_turn_ntp_ms,
+                    // A verifier may judge this frame, so it must show the result of every action.
+                    task.action_fence_ntp_ms
+                        .filter(|_| self.outcome_verifier.is_some()),
                     turn_index,
                     task.input_policy.clone(),
                 )
@@ -902,7 +921,9 @@ impl SessionOrchestrator {
                     .sampler
                     .sample_turn_frame(
                         &self.handle,
-                        prev_turn_ntp_ms.max(retry_after_ntp_ms),
+                        prev_turn_ntp_ms
+                            .max(retry_after_ntp_ms)
+                            .max(action_fence_ntp_ms),
                         &cancel,
                     )
                     .await;
@@ -1031,7 +1052,8 @@ impl SessionOrchestrator {
                 .as_ref()
                 .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
             let mut streamer =
-                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer);
+                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer)
+                    .with_task_id(task_id);
             if let Some(request) = &local {
                 streamer = streamer.with_local_request(request, prev_turn_ntp_ms);
             }
@@ -1240,16 +1262,39 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_ran) = {
+            let (mut turn_peer_errors, commands_ran, only_unrun_commands) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
                 }
-                let commands_ran = st.current_task.as_mut().is_some_and(|task| {
-                    task.commands_ran |= summary.ran_action;
-                    task.commands_ran
-                });
-                (std::mem::take(&mut st.turn_peer_errors), commands_ran)
+                let mac_ntp_offset_ms = st.mac_ntp_offset_ms;
+                let Some(task) = st.current_task.as_mut() else {
+                    return Ok(());
+                };
+                if self.outcome_verifier.is_some() && summary.emitted_commands != 0 {
+                    // Recorded here so interrupted turns are covered too.
+                    let latest_ntp_ms = self
+                        .handle
+                        .latest_frame_unfiltered()
+                        .map_or(cua_frame.capture_ntp_ms, |f| f.capture_ntp_ms);
+                    let fence = compute_post_exec_causal_ntp_ms(
+                        cua_frame.capture_ntp_ms,
+                        latest_ntp_ms,
+                        mac_ntp_offset_ms,
+                        unix_now_ms() as i64,
+                        post_action_render_margin_ms(&raw_content),
+                    );
+                    task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(fence));
+                }
+                task.commands_ran |= summary.ran_action;
+                task.commands_not_run |= summary.skipped_or_failed_action;
+                let commands_ran = task.commands_ran;
+                let only_unrun_commands = !commands_ran && task.commands_not_run;
+                (
+                    std::mem::take(&mut st.turn_peer_errors),
+                    commands_ran,
+                    only_unrun_commands,
+                )
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
 
@@ -1404,7 +1449,8 @@ impl SessionOrchestrator {
                 continue;
             }
 
-            // Goal visually verified on post-action (or already-complete) screenshot!
+            // The model reports the goal done. That is its own claim, not independent verification,
+            // so it cannot stand in for actions the client explicitly did not run.
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
@@ -1425,11 +1471,34 @@ impl SessionOrchestrator {
                         status: "completed".to_owned(),
                         raw_response_content: raw_content.clone(),
                         telemetry: Some(telemetry.clone()),
-                        client_execution_outcome: "subgoal verified (finish)".to_owned(),
+                        client_execution_outcome: if only_unrun_commands {
+                            "finish rejected: an action was skipped or failed and no successful action was confirmed"
+                        } else {
+                            "model reported finish (before any independent check)"
+                        }
+                        .to_owned(),
                         peer_errors: turn_peer_errors,
                     });
                 }
-                return self.complete_task_if_current(epoch, "model_finished").await;
+                if only_unrun_commands {
+                    // A command without a result may still hold a key or button.
+                    self.clean_up_failed_turn(cleanup).await;
+                    // A replacement must not start midway and have its status label cleared.
+                    let _start = self.run_start.lock().await;
+                    self.fail_task_if_current(epoch, "actions_not_run", ACTIONS_NOT_RUN_REASON)
+                        .await;
+                    return Ok(());
+                }
+                return self
+                    .complete_verified_task(
+                        epoch,
+                        &cancel,
+                        &cua_frame,
+                        true,
+                        "model_finished",
+                        cleanup,
+                    )
+                    .await;
             }
 
             if summary.emitted_commands == 0 {
@@ -1543,8 +1612,16 @@ impl SessionOrchestrator {
                     continue;
                 }
                 if consecutive_empty_turns >= 2 {
+                    // Silence is not a claim of success, but it must not bypass the verifier.
                     return self
-                        .complete_task_if_current(epoch, "no_more_commands")
+                        .complete_verified_task(
+                            epoch,
+                            &cancel,
+                            &cua_frame,
+                            false,
+                            "no_more_commands",
+                            cleanup,
+                        )
                         .await;
                 }
                 continue;
@@ -1620,6 +1697,9 @@ impl SessionOrchestrator {
                         }
                     }
                     task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
+                    if self.outcome_verifier.is_some() {
+                        task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(post_exec_ntp_ms));
+                    }
                 } else {
                     return Ok(());
                 }
@@ -1642,6 +1722,103 @@ impl SessionOrchestrator {
             "Turn limit reached.",
         )
         .await;
+        Ok(())
+    }
+
+    /// Completes the task, but only after an attached verifier confirms the result. Without one,
+    /// only a reported success completes it; silence fails it. No command is ever resent from here.
+    async fn complete_verified_task(
+        &self,
+        epoch: u64,
+        cancel: &CancellationToken,
+        frame: &CuaFrameInput,
+        reported_success: bool,
+        reason: &'static str,
+        cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) -> std::result::Result<(), RunFailure> {
+        let Some(verifier) = self.outcome_verifier.as_deref() else {
+            if reported_success {
+                return self.complete_task_if_current(epoch, reason).await;
+            }
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            // A command without a result may still hold a key or button.
+            self.clean_up_failed_turn(cleanup).await;
+            // A replacement must not start midway and have its status label cleared.
+            let _start = self.run_start.lock().await;
+            self.fail_task_if_current(epoch, "incomplete_response", INCOMPLETE_RESPONSE_REASON)
+                .await;
+            return Ok(());
+        };
+        let (goal, fence_ntp_ms, ran_action, skipped_or_failed_action) = {
+            let st = self.state.lock().await;
+            if st.generation_epoch != epoch {
+                return Ok(());
+            }
+            let Some(task) = st.current_task.as_ref() else {
+                return Ok(());
+            };
+            (
+                task.goal.clone(),
+                task.action_fence_ntp_ms,
+                task.commands_ran,
+                task.commands_not_run,
+            )
+        };
+        // The sampler can fall back to an older frame, and physical input can retire this one at
+        // any time, including while the verifier runs.
+        let is_fresh = || {
+            // Without a fence, no command was sent and any frame passes.
+            !frame.jpeg_bytes.is_empty()
+                && Some(frame.capture_ntp_ms) > fence_ntp_ms
+                && frame.capture_ntp_ms >= self.handle.min_fresh_ntp_ms()
+        };
+        let outcome = if is_fresh() {
+            let check = verifier.verify_with_evidence(
+                VerificationInput {
+                    request: &goal,
+                    reported_success,
+                },
+                VerificationEvidence {
+                    jpeg_bytes: &frame.jpeg_bytes,
+                    capture_ntp_ms: frame.capture_ntp_ms,
+                    ran_action,
+                    skipped_or_failed_action,
+                },
+            );
+            use futures_util::FutureExt;
+            let check = std::panic::AssertUnwindSafe(check).catch_unwind();
+            let checked = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                checked = tokio::time::timeout(VERIFICATION_TIMEOUT, check) => checked,
+            };
+            match checked {
+                Ok(Ok(VerificationOutcome::Verified)) if is_fresh() => "verified",
+                Ok(Ok(VerificationOutcome::Verified)) => "stale_frame",
+                Ok(Ok(VerificationOutcome::Unverified)) => "unverified",
+                Ok(Ok(VerificationOutcome::Skipped)) => "skipped",
+                Ok(Err(_)) => "verifier_failed",
+                Err(_) => "timed_out",
+            }
+        } else {
+            "stale_frame"
+        };
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        if outcome == "verified" {
+            // Checks the epoch again in the same step that marks the task completed.
+            return self.complete_task_if_current(epoch, reason).await;
+        }
+        warn!(session_id = %self.session_id, epoch, outcome, "task result was not verified");
+        // A command without a result may still hold a key or button.
+        self.clean_up_failed_turn(cleanup).await;
+        // A replacement must not start midway and have its status label cleared.
+        let _start = self.run_start.lock().await;
+        self.fail_task_if_current(epoch, "outcome_not_verified", NOT_VERIFIED_REASON)
+            .await;
         Ok(())
     }
 
@@ -2087,9 +2264,24 @@ impl SessionOrchestrator {
             return true;
         }
         let fence_ntp = self.handle.mark_nack_fence();
-        let st = self.state.lock().await;
+        let mut st = self.state.lock().await;
         if st.generation_epoch != epoch || cancel.is_cancelled() {
             return true;
+        }
+        if self.outcome_verifier.is_some() {
+            // The stopped turn never recorded its own fence, though its commands may have run.
+            let stopped_ntp_ms = compute_post_exec_causal_ntp_ms(
+                0,
+                self.handle
+                    .latest_frame_unfiltered()
+                    .map_or(0, |f| f.capture_ntp_ms),
+                st.mac_ntp_offset_ms,
+                unix_now_ms() as i64,
+                MAX_RENDER_MARGIN_MS,
+            );
+            if let Some(task) = st.current_task.as_mut() {
+                task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(stopped_ntp_ms));
+            }
         }
         info!(
             stage = "cua_task_steered",
@@ -2284,13 +2476,15 @@ impl SessionOrchestrator {
                     (Some(cid), None) => format!("{code} ({cid})"),
                     (None, None) => code,
                 };
-                let mut st = self.state.lock().await;
-                if let Some(task) = &st.current_task {
-                    task.input_policy.revoke_submission();
-                }
-                if st.turn_peer_errors.len() < 8 && !st.turn_peer_errors.contains(&detail) {
-                    st.turn_peer_errors.push(detail);
-                }
+                let st = &mut *self.state.lock().await;
+                self.handle.record_peer_error(
+                    st.current_task
+                        .as_ref()
+                        .map(|task| (task.task_id, &task.input_policy)),
+                    command_id.as_deref(),
+                    detail,
+                    &mut st.turn_peer_errors,
+                );
             }
         }
         Ok(())
@@ -2382,6 +2576,15 @@ enum OgLineSanitizeMode {
 }
 
 const NOTHING_RAN_REASON: &str = "no command ran for this goal";
+const ACTIONS_NOT_RUN_REASON: &str =
+    "The app reported an action failure or skip. No successful action was confirmed.";
+const NOT_VERIFIED_REASON: &str = "The result could not be verified.";
+const INCOMPLETE_RESPONSE_REASON: &str =
+    "The model stopped responding before confirming the task was complete.";
+/// A stalled verifier must not keep a finished task open.
+const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The largest margin `post_action_render_margin_ms` returns, for when the commands are unknown.
+const MAX_RENDER_MARGIN_MS: i64 = 160;
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
 /// fences, `<tool_call>` / `</tool_call>` tags, leading `og ` prefix) BEFORE handing clean `og`
@@ -3026,7 +3229,7 @@ fn post_action_render_margin_ms(raw_og_commands: &str) -> i64 {
         }
     }
     if has_text_or_return {
-        160
+        MAX_RENDER_MARGIN_MS
     } else if has_mutating {
         80
     } else {
@@ -3172,10 +3375,9 @@ mod tests {
         }
     }
 
-    /// #19 seam: unconfigured sessions default to the no-op pass-through
+    /// #19 seam: unconfigured sessions default to the no-op, reporting `Skipped`
     /// (proving "off by default"), and `with_outcome_verifier` can replace
-    /// it (proving the role is independently swappable) -- without any
-    /// production call site invoking `verify()` in this pass.
+    /// it (proving the role is independently swappable).
     #[tokio::test]
     async fn outcome_verifier_defaults_to_noop_and_is_independently_swappable() {
         use sky_bridge_protocol::outcome_verifier::{VerificationInput, VerificationOutcome};
@@ -3187,8 +3389,8 @@ mod tests {
         };
         assert_eq!(
             default_backend.outcome_verifier().verify(default_input).await,
-            VerificationOutcome::Verified,
-            "unconfigured sessions must use the off-by-default no-op pass-through"
+            VerificationOutcome::Skipped,
+            "unconfigured sessions must report skipped verification, not a verdict"
         );
 
         struct AlwaysUnverified;

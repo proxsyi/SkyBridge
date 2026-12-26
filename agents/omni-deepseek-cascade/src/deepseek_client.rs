@@ -6,8 +6,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    InferenceTimeout, InferenceWindow, RetryableRequestError,
+    check_growth, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+    InferenceTimeout, InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
 };
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -337,14 +337,13 @@ impl DeepSeekCuaClient {
         };
 
         let mut byte_stream = response.bytes_stream();
-        let mut sse_buffer = Vec::<u8>::with_capacity(4096);
+        let mut sse_decoder = crate::cua_client::SseDecoder::default();
+        let mut json_buffer = Vec::<u8>::new();
         let mut accumulated = String::with_capacity(256);
         let mut saw_done = false;
         let mut saw_finish_reason = false;
         // Some servers ignore `stream` and send one JSON object. An event never starts with `{`.
         let mut json_reply = None;
-        let mut previous_cr = false;
-        let mut event_data = String::new();
 
         while !saw_done {
             let next_chunk = tokio::select! {
@@ -368,7 +367,8 @@ impl DeepSeekCuaClient {
                     json_reply = bytes.iter().find(|b| !b.is_ascii_whitespace()).map(|&b| b == b'{');
                 }
                 if json_reply == Some(true) {
-                    sse_buffer.extend_from_slice(bytes);
+                    check_growth(json_buffer.len(), bytes.len(), MAX_REPLY_BYTES)?;
+                    json_buffer.extend_from_slice(bytes);
                     continue;
                 }
             } else if json_reply == Some(true) {
@@ -378,32 +378,9 @@ impl DeepSeekCuaClient {
             // At clean EOF, finish a trailing line and event even without a final blank line.
             // A read failure or cancellation never takes this path.
             for &byte in chunk.as_deref().unwrap_or(b"\r\r") {
-                if previous_cr && byte == b'\n' {
-                    previous_cr = false;
+                let Some(data_str) = sse_decoder.push(byte)? else {
                     continue;
-                }
-                previous_cr = byte == b'\r';
-                if !matches!(byte, b'\r' | b'\n') {
-                    sse_buffer.push(byte);
-                    continue;
-                }
-                if !sse_buffer.is_empty() {
-                    let line = std::str::from_utf8(&sse_buffer)
-                        .context("invalid UTF-8 in CUA SSE field")?
-                        .trim_start_matches('\u{feff}')
-                        .trim_start();
-                    if line.trim().strip_prefix("event:").map(str::trim) == Some("error") {
-                        anyhow::bail!("CUA SSE provider error event");
-                    }
-                    if let Some(data) = line.strip_prefix("data:") {
-                        event_data.push_str(data.strip_prefix(' ').unwrap_or(data));
-                        event_data.push('\n');
-                    }
-                    sse_buffer.clear();
-                    continue;
-                }
-
-                // Only an empty line ends an event. Its type may follow the data fields.
+                };
                 if cancel.is_cancelled() {
                     telemetry.total_ms = elapsed_ms(started_at);
                     return Ok(CuaStreamOutcome::Cancelled {
@@ -412,23 +389,19 @@ impl DeepSeekCuaClient {
                     });
                 }
                 window.check()?;
-                let data_str = event_data.trim();
                 if data_str == "[DONE]" {
                     saw_done = true;
                     break;
                 }
-                if !data_str.is_empty() {
-                    let before = accumulated.len();
-                    saw_finish_reason |= process_sse_json_payload(
-                        data_str, started_at, &mut telemetry, &mut accumulated, sink,
-                    )
-                    .await
-                    .map_err(|err| {
-                        anyhow::anyhow!("CUA SSE stream read error: {}", self.redact(&err.to_string()))
-                    })?;
-                    window.delivered(&accumulated[before..]);
-                }
-                event_data.clear();
+                let before = accumulated.len();
+                saw_finish_reason |= process_sse_json_payload(
+                    data_str, started_at, &mut telemetry, &mut accumulated, sink,
+                )
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("CUA SSE stream read error: {}", self.redact(&err.to_string()))
+                })?;
+                window.delivered(&accumulated[before..]);
             }
             if chunk.is_none() {
                 break;
@@ -437,7 +410,7 @@ impl DeepSeekCuaClient {
 
         if json_reply == Some(true) && !cancel.is_cancelled() {
             process_json_reply(
-                &sse_buffer,
+                &json_buffer,
                 started_at,
                 &mut telemetry,
                 &mut accumulated,
@@ -600,6 +573,7 @@ where
 
     if let Some(content_delta) = payload.pointer(content_path).and_then(Value::as_str) {
         if !content_delta.is_empty() {
+            check_growth(accumulated.len(), content_delta.len(), MAX_REPLY_BYTES)?;
             let now_ms = elapsed_ms(started_at);
             if telemetry.ttft_ms.is_none() {
                 telemetry.ttft_ms = Some(now_ms);
@@ -879,6 +853,29 @@ mod tests {
             assert!(err.to_string().contains("finish_reason=error"));
             assert!(sent.is_empty() && accumulated.is_empty(), "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn reply_bound_rejects_openai_delta_before_delivery() {
+        let held = 4 * 1024 * 1024 - 1;
+        let mut accumulated = "a".repeat(held);
+        let mut telemetry = CuaTurnTelemetry::default();
+        let mut deliveries = 0;
+        let mut sink = FnDeltaSink(|_: &str| {
+            deliveries += 1;
+            Ok(())
+        });
+        let result = process_sse_json_payload(
+            r#"{"choices":[{"delta":{"content":"b\n"}}]}"#,
+            Instant::now(),
+            &mut telemetry,
+            &mut accumulated,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(deliveries, 0);
+        assert_eq!(accumulated.len(), held);
+        assert_eq!(result.unwrap_err().to_string(), "CUA provider response is too large");
     }
 
     #[tokio::test]

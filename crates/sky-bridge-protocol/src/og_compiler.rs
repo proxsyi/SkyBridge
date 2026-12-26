@@ -36,9 +36,14 @@ pub struct OgTurnSummary {
     pub model_signaled_finish: bool,
     pub had_stale_context: bool,
     pub was_interrupted: bool,
-    /// The client ran at least one command that acts on the goal. Skipped, interrupted and
+    /// The client ran at least one command that acts on the goal. Skipped, stale, interrupted and
     /// unreported commands do not count, and neither does one that only waits or cleans up.
     pub ran_action: bool,
+    /// The client reported `skipped`, `failed`, or code `stale_context` (with any or no status)
+    /// for a command this turn sent that acts on the goal. Waits, cleanup, unknown IDs, missing
+    /// results, and interrupted results without that code do not count. Independent of
+    /// `ran_action`: a turn with mixed results sets both.
+    pub skipped_or_failed_action: bool,
 }
 
 /// When a turn sent its first command and when its first command result arrived.
@@ -63,13 +68,12 @@ pub struct OgTurnStreamer {
     active_typing_id: Option<String>,
     active_typing_sent_bytes: usize,
     emitted_commands: usize,
-    /// Sent commands that cannot count as acting on the goal.
-    passive_ids: Vec<String>,
     model_signaled_finish: bool,
-    pending_outcomes: Vec<oneshot::Receiver<CommandBatchOutcome>>,
+    pending_outcomes: Vec<(u64, Vec<String>, oneshot::Receiver<CommandBatchOutcome>)>,
     pending_receipt: Option<(u64, String)>,
     next_local_idx: u64,
     turn_prefix: String,
+    task_id: Option<u64>,
     command_times: Arc<TurnCommandTimes>,
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
@@ -81,6 +85,14 @@ pub struct OgTurnStreamer {
     scroll_fence: Option<crate::named_app::ScrollFence>,
     paced: bool,
     sealed: bool,
+}
+
+// A standalone Ready allocates new IDs; a typing Ready reuses its Begin ID.
+enum Dispatch {
+    Ready,
+    BeginTyping,
+    PartialTyping,
+    FinishTyping,
 }
 
 impl OgTurnStreamer {
@@ -101,12 +113,12 @@ impl OgTurnStreamer {
             active_typing_id: None,
             active_typing_sent_bytes: 0,
             emitted_commands: 0,
-            passive_ids: Vec::new(),
             model_signaled_finish: false,
             pending_outcomes: Vec::new(),
             pending_receipt: None,
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
+            task_id: None,
             command_times: Arc::default(),
         }
     }
@@ -133,6 +145,13 @@ impl OgTurnStreamer {
             guardian,
             ..Self::new(handle, capture_ntp_ms)
         }
+    }
+
+    /// Bind the session-allocated owner, not the active task at send time.
+    #[must_use]
+    pub fn with_task_id(mut self, task_id: u64) -> Self {
+        self.task_id = Some(task_id);
+        self
     }
 
     fn requires_complete_lines(&self) -> bool {
@@ -210,11 +229,12 @@ impl OgTurnStreamer {
     async fn send_updates(
         &mut self,
         updates: Vec<CommandUpdate>,
-        wait: bool,
-        timed: bool,
+        dispatch: Dispatch,
     ) -> Result<usize> {
         let n = updates.len();
-        let times = timed.then(|| self.command_times());
+        let wait = matches!(dispatch, Dispatch::Ready | Dispatch::FinishTyping);
+        let times = (!matches!(dispatch, Dispatch::PartialTyping)).then(|| self.command_times());
+        let continuation = matches!(dispatch, Dispatch::PartialTyping | Dispatch::FinishTyping);
         let submission = self
             .target
             .as_ref()
@@ -229,6 +249,16 @@ impl OgTurnStreamer {
                 )
             })
             .map(|target| (self.policy.local_input.as_ref(), target));
+        // Bind evidence to the actual batch, not just a turn prefix or a peer-supplied ID.
+        let action_ids = updates
+            .iter()
+            .filter_map(|update| match update {
+                CommandUpdate::Ready { command_id, command, .. } if !is_passive(command) => {
+                    Some(command_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         let receipt_id = match updates.as_slice() {
             [CommandUpdate::Ready {
                 command_id,
@@ -249,7 +279,11 @@ impl OgTurnStreamer {
                 updates,
                 wait,
                 times,
-                Some(self.abort_epoch),
+                Some(crate::webrtc_peer::TurnScope {
+                    epoch: self.abort_epoch,
+                    task_id: self.task_id,
+                    continuation,
+                }),
                 submission,
                 self.scroll_fence.as_ref().filter(|_| self.paced),
             )
@@ -260,7 +294,7 @@ impl OgTurnStreamer {
                     if let Some(id) = receipt_id {
                         self.pending_receipt = Some((seq, id));
                     }
-                    self.pending_outcomes.push(rx);
+                    self.pending_outcomes.push((seq, action_ids, rx));
                     self.emitted_commands += n;
                 }
                 Ok(n)
@@ -271,7 +305,7 @@ impl OgTurnStreamer {
     }
 
     async fn send_partial(&mut self, update: CommandUpdate) -> Result<usize> {
-        self.send_updates(vec![update], false, false).await
+        self.send_updates(vec![update], Dispatch::PartialTyping).await
     }
 
     fn alloc_command_id(&mut self) -> String {
@@ -352,8 +386,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         preview: None,
                     }],
-                    false,
-                    true,
+                    Dispatch::BeginTyping,
                 )
                 .await?;
             new_id
@@ -409,8 +442,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: CommandPayload::Text { text: full_text },
                     }],
-                    true,
-                    true,
+                    Dispatch::FinishTyping,
                 )
                 .await?;
             return Ok(sent);
@@ -497,16 +529,13 @@ impl OgTurnStreamer {
         let mut updates = Vec::with_capacity(payloads.len());
         for payload in payloads {
             let command_id = self.alloc_command_id();
-            if is_passive(&payload) {
-                self.passive_ids.push(command_id.clone());
-            }
             updates.push(CommandUpdate::Ready {
                 command_id,
                 input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                 command: payload,
             });
         }
-        self.send_updates(updates, true, true).await
+        self.send_updates(updates, Dispatch::Ready).await
     }
 
     fn check_scroll_fence(&self) -> Result<()> {
@@ -539,8 +568,7 @@ impl OgTurnStreamer {
                         input_video_capture_ntp_ms: Some(self.capture_ntp_ms),
                         command: payload,
                     }],
-                    true,
-                    true,
+                    Dispatch::Ready,
                 )
                 .await?;
             if idx != last && !interval.is_zero() {
@@ -619,7 +647,7 @@ impl OgTurnStreamer {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut receipt_succeeded = false;
-        for rx in std::mem::take(&mut self.pending_outcomes) {
+        for (seq, action_ids, rx) in std::mem::take(&mut self.pending_outcomes) {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break;
@@ -636,20 +664,21 @@ impl OgTurnStreamer {
                 }
                 summary.held_modifiers = outcome.held_modifiers;
                 for item in outcome.results {
-                    if item.code.as_deref() == Some("stale_context") {
-                        summary.had_stale_context = true;
-                    }
+                    let stale = item.code.as_deref() == Some("stale_context");
+                    summary.had_stale_context |= stale;
                     if item.status == "interrupted" {
                         summary.was_interrupted = true;
                     }
-                    // Missing status is tolerated by legacy peers but cannot
-                    // establish execution of a draft awaiting submission.
-                    summary.ran_action |= if self.pending_receipt.is_some() {
+                    let own_action = outcome.batch_seq == seq && action_ids.contains(&item.command_id);
+                    // Legacy peers may omit status, but a protected draft needs its exact receipt.
+                    // A stale command was skipped, whatever status came with it.
+                    summary.ran_action |= own_action && !stale && if self.pending_receipt.is_some() {
                         receipt_succeeded
                     } else {
                         matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
-                            && !self.passive_ids.contains(&item.command_id)
                     };
+                    summary.skipped_or_failed_action |= own_action
+                        && (stale || matches!(item.status.as_str(), "skipped" | "failed"));
                     summary.results.push(item);
                 }
             }

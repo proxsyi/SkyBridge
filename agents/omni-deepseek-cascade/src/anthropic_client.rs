@@ -7,8 +7,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry, RefusedRequestError,
-    InferenceTimeout, InferenceWindow, RetryableRequestError,
+    check_growth, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+    InferenceTimeout, InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
 };
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -207,7 +207,7 @@ impl AnthropicCuaClient {
         }
 
         let mut byte_stream = response.bytes_stream();
-        let mut sse_buffer = Vec::<u8>::with_capacity(4096);
+        let mut decoder = crate::cua_client::SseDecoder::default();
         let mut accumulated = String::with_capacity(256);
         let mut saw_done = false;
         let mut saw_stop_reason = false;
@@ -224,29 +224,15 @@ impl AnthropicCuaClient {
                 }
                 item = window.wait(byte_stream.next()) => item?,
             };
-            let Some(chunk_res) = next_chunk else {
-                break;
-            };
-            let chunk = chunk_res.map_err(|err| {
+            let chunk = next_chunk.transpose().map_err(|err| {
                 let scrubbed = self.redact(&err.without_url().to_string());
                 anyhow::anyhow!("Anthropic CUA SSE stream read error: {scrubbed}")
             })?;
-            sse_buffer.extend_from_slice(&chunk);
 
-            while let Some(newline_pos) = sse_buffer.iter().position(|&b| b == b'\n') {
-                let mut line_bytes = sse_buffer.drain(..=newline_pos).collect::<Vec<u8>>();
-                while matches!(line_bytes.last(), Some(b'\n' | b'\r')) {
-                    line_bytes.pop();
-                }
-                if line_bytes.is_empty() {
-                    continue;
-                }
-                let line = String::from_utf8_lossy(&line_bytes);
-                let trimmed = line.trim();
-                let Some(data_str) = trimmed.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data_str.is_empty() {
+            // A clean end of stream terminates a final event that lacks its blank line.
+            for &byte in chunk.as_deref().unwrap_or(b"\r\r") {
+                let event = decoder.push(byte);
+                if matches!(event, Ok(None)) {
                     continue;
                 }
                 // One network chunk can hold several events, so check before each of them.
@@ -258,6 +244,9 @@ impl AnthropicCuaClient {
                     });
                 }
                 window.check()?;
+                let Some(data_str) = event.map_err(|err| self.redact_error(err))? else {
+                    continue;
+                };
                 let before = accumulated.len();
                 match process_anthropic_sse_payload(
                     data_str,
@@ -276,6 +265,9 @@ impl AnthropicCuaClient {
                         break;
                     }
                 }
+            }
+            if chunk.is_none() {
+                break;
             }
         }
 
@@ -401,6 +393,7 @@ where
             if payload.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
                 if let Some(text) = payload.pointer("/delta/text").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        check_growth(accumulated.len(), text.len(), MAX_REPLY_BYTES)?;
                         let now_ms = elapsed_ms(started_at);
                         if telemetry.ttft_ms.is_none() {
                             telemetry.ttft_ms = Some(now_ms);
@@ -504,6 +497,8 @@ mod tests {
             (format!("{A}{LIMIT}{STOP}"), false, "limit:a"),
             (A.to_owned(), false, "error"),
             (format!("{A}{B}{STOP}"), true, "cancelled:a"),
+            // A trailing error field invalidates the entire event before any delta reaches the sink.
+            (format!("{}\nevent: error\n\n{STOP}", A.trim_end()), true, "error"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -553,6 +548,30 @@ mod tests {
             };
             assert_eq!(outcome, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn reply_bound_rejects_anthropic_delta_before_delivery() {
+        let held = 4 * 1024 * 1024 - 1;
+        let mut accumulated = "a".repeat(held);
+        let mut telemetry = CuaTurnTelemetry::default();
+        let mut deliveries = 0;
+        let mut sink = FnDeltaSink(|_: &str| {
+            deliveries += 1;
+            Ok(())
+        });
+        let result = process_anthropic_sse_payload(
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"b\n"}}"#,
+            Instant::now(),
+            &mut telemetry,
+            &mut accumulated,
+            &mut sink,
+        )
+        .await;
+        assert_eq!(deliveries, 0);
+        assert_eq!(accumulated.len(), held);
+        let err = result.err().expect("oversized reply was accepted");
+        assert_eq!(err.to_string(), "CUA provider response is too large");
     }
 
     #[tokio::test]
