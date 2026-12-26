@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A late recognition result can no longer replace a newer spoken instruction when the recognizer replies out of order.
+
 - Shortened the shared action reference and removed fixed app-switching and tab-closing shortcuts from model instructions.
 
 - High and extra-high session effort now request thinking on compatible routes that already support the switch. Default effort stays off. Higher effort can increase latency and token use.

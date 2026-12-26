@@ -384,7 +384,27 @@ impl StartSource {
     }
 }
 
+/// Final replies arrive serially, but a recognizer may complete them out of order.
+#[derive(Default)]
+struct SpeechOrder(u32);
+
+impl SpeechOrder {
+    fn accept(&mut self, id: u32, intent: SpokenIntent) -> bool {
+        if id > self.0 {
+            // A pending addition or an ignored correction does not replace work.
+            // Commit steering and queued starts only when they actually take effect.
+            if matches!(intent, SpokenIntent::Instruction | SpokenIntent::Stop
+                | SpokenIntent::Pause | SpokenIntent::StopEverything) {
+                self.0 = id;
+            }
+            return true;
+        }
+        matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything)
+    }
+}
+
 struct OrchestratorState {
+    speech_order: SpeechOrder,
     session_ready: bool,
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
@@ -577,6 +597,7 @@ impl SessionOrchestrator {
             }),
             run_start: Mutex::new(()),
             state: Mutex::new(OrchestratorState {
+                speech_order: SpeechOrder::default(),
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
@@ -865,6 +886,9 @@ impl SessionOrchestrator {
                     refusal = Some(reason);
                     break 'commit None;
                 }
+            }
+            if let Some(id) = source.utterance() {
+                st.speech_order.0 = st.speech_order.0.max(id);
             }
             // A new objective always ends a hold. Other queued items stay.
             st.hold = None;
@@ -2218,6 +2242,10 @@ impl SessionOrchestrator {
         let Some((intent, decided)) = self.decide(utterance, &text).await else {
             return Ok(());
         };
+        if !self.state.lock().await.speech_order.accept(utterance, intent) {
+            warn!(utterance, "ignored overtaken speech instruction");
+            return Ok(());
+        }
         match intent {
             SpokenIntent::Stop | SpokenIntent::Pause => {
                 self.stop_work(decided, TrackedTaskLifecycle::Suspended)
@@ -2257,7 +2285,12 @@ impl SessionOrchestrator {
     /// Returns false when there is nothing to wait for, so the caller starts it right away.
     async fn queue_instruction(&self, decided: DecisionFence, utterance: u32, text: &str) -> bool {
         let queued = {
+            // Do not reorder the front while a queued start is publishing it.
+            let _start = self.run_start.lock().await;
             let mut st = self.state.lock().await;
+            if utterance <= st.speech_order.0 {
+                return true;
+            }
             if !decided.still_applies(&st, false) {
                 return true;
             }
@@ -2265,7 +2298,8 @@ impl SessionOrchestrator {
                 return false;
             }
             if st.queue.len() < MAX_QUEUED_INSTRUCTIONS {
-                st.queue.push_back(QueuedInstruction {
+                let index = st.queue.partition_point(|item| item.utterance < utterance);
+                st.queue.insert(index, QueuedInstruction {
                     text: text.to_owned(),
                     utterance,
                 });
@@ -2479,6 +2513,7 @@ impl SessionOrchestrator {
             let active = st.active_run.as_mut().expect("checked active run");
             active.cancel.cancel();
             active.cancel = cancel.clone();
+            st.speech_order.0 = st.speech_order.0.max(utterance);
             st.generation_epoch += 1;
             st.turn_peer_errors.clear();
             (st.generation_epoch, task_id)
@@ -3489,6 +3524,16 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_order_speech_cannot_redirect_new_work_but_can_stop_it() {
+        let mut order = SpeechOrder::default();
+        assert!(order.accept(5, SpokenIntent::Ignore));
+        assert!(order.accept(3, SpokenIntent::Instruction));
+        assert!(!order.accept(1, SpokenIntent::Instruction));
+        assert!(order.accept(2, SpokenIntent::Stop));
+        assert!(order.accept(4, SpokenIntent::Instruction));
+    }
 
     #[test]
     fn spoken_stop_does_not_claim_a_pending_failure() {
