@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Local speech keeps the next utterance when it starts in the same audio packet that ends the previous one.
+
 - On-device speech now makes a second pass over the whole utterance before returning a command. The helper keeps the audio in memory only.
 
 - The on-device speech helper can send revisable transcripts while you speak. Only the final transcript can trigger a command. This changes the private helper protocol, not the Skydive connection.

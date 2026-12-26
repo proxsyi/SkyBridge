@@ -330,11 +330,14 @@ impl Segmenter {
         self.pending.extend_from_slice(samples);
         let whole = self.pending.len() / FRAME * FRAME;
         let ready: Vec<i16> = self.pending.drain(..whole).collect();
+        // These samples follow every whole frame, so a reset in the loop must not drop them.
+        let rest = std::mem::take(&mut self.pending);
         let mut out = Vec::new();
-        self.pending_epoch = if whole == 0 { first_epoch } else { epoch };
         for (i, frame) in ready.chunks_exact(FRAME).enumerate() {
             self.push_frame(frame, if i == 0 { first_epoch } else { epoch }, &mut out);
         }
+        self.pending = rest;
+        self.pending_epoch = if whole == 0 { first_epoch } else { epoch };
         out
     }
 
@@ -623,10 +626,11 @@ impl LocalSpeech {
 
     async fn audio(&mut self, samples: &[i16], queued: Instant, epoch: u64) {
         if queued.saturating_duration_since(self.last_audio) >= AUDIO_GAP {
-            if self.segmenter.speaking {
+            let speaking = self.segmenter.speaking;
+            self.segmenter.reset();
+            if speaking {
                 self.end_speech().await;
             }
-            self.segmenter.reset();
         }
         self.last_audio = queued;
         if let (Some(helper), Some(oldest)) = (&self.helper, self.waiting.front()) {
@@ -680,8 +684,9 @@ impl LocalSpeech {
         );
     }
 
+    /// Asks for the text of the current speech. The segmenter may already hold the start of the
+    /// next speech from the same packet, so only callers that saw an audio gap reset it.
     async fn end_speech(&mut self) {
-        self.segmenter.reset();
         let Some((_, at, epoch)) = self.started.take() else {
             return;
         };
@@ -721,8 +726,7 @@ impl LocalSpeech {
             self.id += 1;
         }
         self.segmenter.drop_sentence();
-        // End and a new onset can share a packet. Keep the discarded tail muted
-        // even if handling the earlier end reset the segmenter's speaking flag.
+        // Keep the tail of discarded speech muted even if the segmenter is not speaking.
         self.segmenter.muted |= active;
     }
 
@@ -855,6 +859,7 @@ async fn run_local_speech(
                 None => speech.helper_failed("the helper exited"),
             },
             _ = tokio::time::sleep_until(gap), if speaking => {
+                speech.segmenter.reset();
                 speech.end_speech().await;
             }
         }
@@ -1100,7 +1105,7 @@ mod tests {
     async fn helper_previews_stop_after_discard_or_expiry() {
         let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
         speech.speech_started(9);
-        // A previous end in the same packet may have reset the segmenter.
+        // Started without audio, so only the started entry marks the speech as active.
         assert!(!speech.segmenter.speaking);
         let first = r#"{"id":1,"preview":"send"}"#;
         assert_eq!(receive(&mut speech, first), preview(1, "send"));
@@ -1122,6 +1127,78 @@ mod tests {
         speech.waiting[0].ended -= MAX_RESULT_AGE + Duration::from_secs(1);
         assert_eq!(receive(&mut speech, second), SpeechOutcome::None);
         assert_eq!(speech.waiting.len(), 1, "a preview never consumes speech");
+    }
+
+    /// Records what reaches the recognizer as `(tag, utterance id, samples)`.
+    struct RecordingRecognizer(Arc<std::sync::Mutex<Vec<(char, u32, usize)>>>);
+
+    #[async_trait]
+    impl SpeechRecognizer for RecordingRecognizer {
+        async fn send_audio(&mut self, id: u32, samples: &[i16]) -> Result<()> {
+            self.0.lock().unwrap().push(('a', id, samples.len()));
+            Ok(())
+        }
+        async fn end_utterance(&mut self, id: u32) -> Result<()> {
+            self.0.lock().unwrap().push(('e', id, 0));
+            Ok(())
+        }
+        async fn discard_utterance(&mut self, id: u32) -> Result<()> {
+            self.0.lock().unwrap().push(('x', id, 0));
+            Ok(())
+        }
+        async fn next_event(&mut self) -> Option<RecognizerEvent> {
+            std::future::pending().await
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn speech_starting_in_the_packet_that_ends_the_last_one_is_kept() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.helper = Some(Box::new(RecordingRecognizer(sent.clone())));
+        let sound = |level: i16, samples: usize| vec![level; samples];
+
+        let first = [
+            sound(6_000, 20 * FRAME),
+            sound(0, (END_FRAMES - 1) * FRAME),
+        ]
+        .concat();
+        speech.audio(&first, Instant::now(), 7).await;
+        // The last quiet frame ends the first speech. The next onset is still one
+        // frame short, and half of that frame arrives with the following packet.
+        let shared = [
+            sound(0, FRAME),
+            sound(6_000, (START_FRAMES - 1) * FRAME + FRAME / 2),
+        ]
+        .concat();
+        speech.audio(&shared, Instant::now(), 8).await;
+        let last = [sound(6_000, FRAME / 2), sound(0, END_FRAMES * FRAME)].concat();
+        speech.audio(&last, Instant::now(), 9).await;
+
+        let sent = sent.lock().unwrap().clone();
+        let ends: Vec<u32> = sent.iter().filter(|s| s.0 == 'e').map(|s| s.1).collect();
+        assert_eq!(ends, [1, 2]);
+        let samples = |id: u32| -> usize {
+            sent.iter().filter(|s| s.0 == 'a' && s.1 == id).map(|s| s.2).sum()
+        };
+        assert_eq!(samples(1), (20 + END_FRAMES) * FRAME);
+        assert_eq!(samples(2), (START_FRAMES + END_FRAMES) * FRAME);
+        for (id, epoch, text) in [(1, 7, "first"), (2, 8, "second")] {
+            assert_eq!(
+                speech.accept_event(RecognizerEvent::Final {
+                    id,
+                    text: text.into(),
+                }),
+                SpeechOutcome::Instruction {
+                    utterance: id,
+                    epoch,
+                    text: text.into(),
+                }
+            );
+        }
     }
 
     #[tokio::test]
