@@ -141,13 +141,13 @@ impl DeepSeekCuaClient {
         )
     }
 
-    /// Keep thinking disabled by default for sub-second CUA execution across desktop screenshots.
+    /// Only explicit high effort requests thinking. Task text never changes the setting.
     pub fn select_adaptive_thinking(
-        _session_reasoning_effort: &str,
+        session_reasoning_effort: &str,
         _subgoal_text: &str,
         _is_post_action_verification: bool,
     ) -> bool {
-        false
+        Self::reasoning_effort_enables_thinking(session_reasoning_effort)
     }
 
     /// Build the vendor-appropriate JSON request body (`stream: true`).
@@ -161,7 +161,12 @@ impl DeepSeekCuaClient {
         messages: Vec<Value>,
         enable_thinking: bool,
     ) -> Value {
-        let max_tokens = if enable_thinking { 2048 } else { 512 };
+        let supports_thinking = matches!(
+            self.vendor,
+            OpenAiCompatVendor::DashScope | OpenAiCompatVendor::DeepSeek
+                | OpenAiCompatVendor::OpenRouter | OpenAiCompatVendor::Ollama
+        );
+        let max_tokens = if enable_thinking && supports_thinking { 2048 } else { 512 };
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -634,6 +639,10 @@ mod tests {
         .unwrap();
         let oai_body = openai.build_request_body(vec![json!({"role": "user", "content": "hi"})]);
         assert!(oai_body.get("enable_thinking").is_none());
+        let high = openai.build_request_body_with_thinking(
+            vec![json!({"role": "user", "content": "hi"})], true,
+        );
+        assert_eq!(high, oai_body, "unsupported controls must not raise the token budget");
 
         let deepseek_direct = DeepSeekCuaClient::with_vendor(
             "https://api.deepseek.com/chat/completions".into(),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- High and extra-high session effort now request thinking on compatible routes that already support the switch. Default effort stays off. Higher effort can increase latency and token use.
+
 - Local speech keeps the next utterance when it starts in the same audio packet that ends the previous one.
 
 - On-device speech now makes a second pass over the whole utterance before returning a command. The helper keeps the audio in memory only.

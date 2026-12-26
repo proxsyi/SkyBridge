@@ -847,10 +847,16 @@ mod tests {
         let llm_addr = mock_llm.local_addr().unwrap();
         let turn_counter = Arc::new(AtomicUsize::new(0));
         let server_turns = turn_counter.clone();
+        let thinking = Arc::new(AtomicUsize::new(0));
+        let observed = thinking.clone();
 
         let llm_app = Router::new().route(
             "/compatible-mode/v1/chat/completions",
-            post(move |_body: axum::body::Bytes| {
+            post(move |body: axum::body::Bytes| {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if request["enable_thinking"] == true {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
                 let server_turns = server_turns.clone();
                 async move {
                     let turn = server_turns.fetch_add(1, Ordering::SeqCst) + 1;
@@ -907,6 +913,7 @@ mod tests {
         let sim = SkyBridgeSimClient::connect(
             SimConnectOptions {
                 base_url: format!("http://{server_addr}"),
+                reasoning_effort: "high".into(),
                 ..SimConnectOptions::default()
             },
             executor.clone(),
@@ -978,6 +985,7 @@ mod tests {
             }
         }
 
+        assert_eq!(thinking.load(Ordering::SeqCst), turn_counter.load(Ordering::SeqCst));
         assert!(saw_input_accepted, "expected input.accepted receipt");
         assert!(saw_task_active, "expected active TaskRecord in memory.update");
         assert!(saw_task_done, "expected done TaskRecord in memory.update");

@@ -170,8 +170,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             cua_model = %self.config.cua_model,
             coord_space = ?self.config.resolved_coord_space(),
             reasoning_effort = %reasoning_effort,
-            adaptive_thinking_enabled = true,
-            static_thinking_hint = static_thinking,
+            session_thinking_requested = static_thinking,
             "Skydive multi-provider agent session initialized"
         );
         Ok(Arc::new(ArcSessionHandler(orchestrator)))
