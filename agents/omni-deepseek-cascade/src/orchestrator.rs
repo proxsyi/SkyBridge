@@ -8,7 +8,10 @@ use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
-use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, StopPhraseClassifier};
+use crate::spoken_intent::{
+    is_stop_instruction, LocalDecisionRules, SpokenIntent, SpokenIntentClassifier,
+    SpokenIntentInput,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -23,7 +26,7 @@ use sky_bridge_protocol::outcome_verifier::{
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -36,6 +39,16 @@ mod activation;
 pub use activation::{AppActivation, AppTarget};
 
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
+
+/// Bounded FIFO depth for spoken utterances queued behind an active run.
+const MAX_QUEUED_SPOKEN_UTTERANCES: usize = 4;
+
+/// One spoken utterance buffered while a run is Executing/Paused, to be
+/// applied later through the unmodified `start_or_replace_cua_task` path.
+struct QueuedUtterance {
+    utterance: u32,
+    text: String,
+}
 
 #[derive(Clone)]
 struct LocalChecks {
@@ -71,7 +84,7 @@ impl CascadeOrchestratorBackend {
             config: Arc::new(config),
             cua,
             sampler,
-            spoken_intent: Arc::new(StopPhraseClassifier),
+            spoken_intent: Arc::new(LocalDecisionRules),
             local_checks: None,
             outcome_verifier: Arc::new(NoopOutcomeVerifier),
             verifier_attached: false,
@@ -278,6 +291,11 @@ struct OrchestratorState {
     generation_epoch: u64,
     active_run: Option<ActiveCuaRun>,
     current_task: Option<TrackedTask>,
+    /// Spoken utterances buffered while the current task is Executing/Paused.
+    /// Stop cancels the run but does not clear this; a brand-new
+    /// (non-queued) instruction that supersedes the run discards it with a
+    /// warning instead.
+    queue: VecDeque<QueuedUtterance>,
     /// Persistent conversation history shared across all tasks within the same WebRTC session so
     /// visual context is never lost.
     cua_history: Option<CuaConversationHistory>,
@@ -349,7 +367,7 @@ impl SessionOrchestrator {
             config,
             cua,
             sampler,
-            Arc::new(StopPhraseClassifier),
+            Arc::new(LocalDecisionRules),
             None,
             None,
         )
@@ -421,6 +439,7 @@ impl SessionOrchestrator {
                 generation_epoch: 0,
                 active_run: None,
                 current_task: None,
+                queue: VecDeque::new(),
                 cua_history: None,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
@@ -1738,7 +1757,7 @@ impl SessionOrchestrator {
     }
 
     async fn complete_task_if_current(
-        &self,
+        self: &Arc<Self>,
         epoch: u64,
         reason: &'static str,
     ) -> std::result::Result<(), RunFailure> {
@@ -1819,6 +1838,9 @@ impl SessionOrchestrator {
                 );
             }
         }
+        // Natural completion drains the next queued utterance through the same
+        // unmodified instruction path a fresh instruction would use.
+        self.drain_next_queued().await;
         Ok(())
     }
 
@@ -1925,22 +1947,137 @@ impl SessionOrchestrator {
         text: String,
     ) -> Result<()> {
         let arrived = Instant::now();
-        match self.spoken_intent.classify(&text) {
-            SpokenIntent::Stop => {
-                self.cancel_current_task().await;
-                return Ok(());
-            }
+        // Deterministic Rust, checked directly before any classifier is consulted, on every
+        // code path that reaches spoken-instruction handling. No classifier -- local or
+        // remote -- can ever produce, suppress, or intercept a stop.
+        if is_stop_instruction(&text) {
+            self.cancel_current_task().await;
+            self.drain_next_queued().await;
+            return Ok(());
+        }
+        match self
+            .spoken_intent
+            .classify(SpokenIntentInput { text: &text })
+            .await
+        {
             SpokenIntent::Steer => {
                 if self.steer_active_run(epoch, utterance, &text).await {
                     return Ok(());
                 }
             }
+            SpokenIntent::Queue => {
+                if self.enqueue_if_running(utterance, text.clone()).await {
+                    return Ok(());
+                }
+            }
+            SpokenIntent::Ignore => {
+                info!(
+                    stage = "spoken_instruction_ignored",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    utterance,
+                    "ignored spoken utterance"
+                );
+                return Ok(());
+            }
             SpokenIntent::Instruction => {}
         }
+        // A brand-new, non-queued instruction supersedes the run its queue was waiting
+        // behind; that queue is now stale and must not silently apply later.
+        self.discard_queue_with_warning("superseding_instruction").await;
         self.preempt_immediately(PreemptReason::SpokenInstruction, false, None)
             .await;
         self.start_or_replace_cua_task(text, None, None, "spoken", Some(utterance), arrived)
             .await
+    }
+
+    /// Buffer `utterance`/`text` only while a run is actively Executing/Paused. Returns
+    /// `false` when nothing is running, so the caller falls through to ordinary instruction
+    /// handling (there is no run to queue behind).
+    async fn enqueue_if_running(&self, utterance: u32, text: String) -> bool {
+        let mut st = self.state.lock().await;
+        let running = matches!(
+            st.current_task.as_ref().map(|t| t.lifecycle),
+            Some(TrackedTaskLifecycle::Executing) | Some(TrackedTaskLifecycle::Paused)
+        );
+        if !running {
+            return false;
+        }
+        if st.queue.len() >= MAX_QUEUED_SPOKEN_UTTERANCES {
+            warn!(
+                stage = "spoken_queue_overflow",
+                unix_ms = unix_now_ms(),
+                session_id = %self.session_id,
+                utterance,
+                queue_depth = st.queue.len(),
+                "spoken instruction queue is full; dropping the newest utterance"
+            );
+            return true;
+        }
+        st.queue.push_back(QueuedUtterance { utterance, text });
+        info!(
+            stage = "spoken_instruction_queued",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance,
+            queue_depth = st.queue.len(),
+            "buffered spoken utterance behind the active run"
+        );
+        true
+    }
+
+    /// A superseding (non-queued) instruction invalidates any buffered utterances. Never
+    /// drop them silently.
+    async fn discard_queue_with_warning(&self, reason: &'static str) {
+        let discarded = {
+            let mut st = self.state.lock().await;
+            std::mem::take(&mut st.queue)
+        };
+        if discarded.is_empty() {
+            return;
+        }
+        warn!(
+            stage = "spoken_queue_discarded",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            reason,
+            count = discarded.len(),
+            "discarded queued spoken instructions superseded by a new instruction"
+        );
+    }
+
+    /// Both natural task completion and Stop drain the next queued utterance, through the
+    /// same unmodified `start_or_replace_cua_task` path a fresh instruction would use.
+    async fn drain_next_queued(self: &Arc<Self>) {
+        let next = self.state.lock().await.queue.pop_front();
+        let Some(item) = next else {
+            return;
+        };
+        info!(
+            stage = "spoken_queue_drained",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance = item.utterance,
+            "applying the next queued spoken instruction"
+        );
+        if let Err(err) = self
+            .start_or_replace_cua_task(
+                item.text,
+                None,
+                None,
+                "queued",
+                Some(item.utterance),
+                Instant::now(),
+            )
+            .await
+        {
+            warn!(
+                session_id = %self.session_id,
+                utterance = item.utterance,
+                %err,
+                "could not start the next queued spoken instruction"
+            );
+        }
     }
 
     /// Consume stale or idle corrections without starting anything. Only a different

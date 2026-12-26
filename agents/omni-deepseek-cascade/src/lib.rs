@@ -2664,23 +2664,217 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn injected_spoken_intent_stops_instead_of_replacing_the_task() {
-        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier};
+    async fn injected_adversarial_classifier_never_blocks_the_deterministic_stop() {
+        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
 
-        struct TestClassifier;
-        impl SpokenIntentClassifier for TestClassifier {
-            fn classify(&self, text: &str) -> SpokenIntent {
-                match text {
-                    "Click again" => SpokenIntent::Stop,
-                    _ => SpokenIntent::Instruction,
+        /// The `SpokenIntent` enum has no Stop variant, so this adversarial classifier
+        /// cannot express a stop even if it wanted to: it always returns Instruction,
+        /// for every input, including an actual stop phrase. Emergency stop must still
+        /// fire, because the orchestrator checks `is_stop_instruction` deterministically
+        /// before this classifier is ever consulted.
+        struct AlwaysInstruction;
+        #[async_trait::async_trait]
+        impl SpokenIntentClassifier for AlwaysInstruction {
+            async fn classify(&self, _input: SpokenIntentInput<'_>) -> SpokenIntent {
+                SpokenIntent::Instruction
+            }
+        }
+
+        assert_spoken_stop("Stop.", |backend| {
+            backend.with_spoken_intent_classifier(Arc::new(AlwaysInstruction))
+        })
+        .await;
+    }
+
+    /// Queue buffers utterances only while a run is Executing, bounded to a FIFO depth of
+    /// 4 with overflow signaled by a warn-level log; Ignore discards an utterance without
+    /// starting, steering or queuing anything; and a brand-new (non-queued) instruction
+    /// that supersedes the run discards the stale queue with a signaled warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_queue_buffers_behind_a_run_and_discards_on_supersede() {
+        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
+        use std::os::unix::fs::PermissionsExt;
+
+        capture_logs();
+
+        /// Routes by a fixed prefix convention so the test controls intent without
+        /// depending on `LocalDecisionRules`' heuristics.
+        struct QueueOrIgnoreOrInstruction;
+        #[async_trait::async_trait]
+        impl SpokenIntentClassifier for QueueOrIgnoreOrInstruction {
+            async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
+                if input.text.starts_with("ignore") {
+                    SpokenIntent::Ignore
+                } else if input.text.starts_with("queue") {
+                    SpokenIntent::Queue
+                } else {
+                    SpokenIntent::Instruction
                 }
             }
         }
 
-        assert_spoken_stop("Click again", |backend| {
-            backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
-        })
-        .await;
+        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
+        std::fs::write(
+            &helper,
+            r#"#!/usr/bin/perl
+$| = 1;
+my @say = (
+    "Click the center",
+    "ignore this one please",
+    "queue item a",
+    "queue item b",
+    "queue item c",
+    "queue item d",
+    "queue item e",
+    "brand new different goal",
+);
+while (read(STDIN, my $head, 9) == 9) {
+    my ($tag, $id, $len) = unpack("a V V", $head);
+    read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
+}
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = mock.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: axum::body::Bytes| async move {
+                let items = vec![
+                    (
+                        30,
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\nclick left\\n\"}}]}\n\n",
+                    ),
+                    (
+                        0,
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                ];
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(async_stream_chunks(items)))
+                    .unwrap()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
+        });
+
+        let cfg = AgentServerConfig {
+            host: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            tls_cert: None,
+            tls_key: None,
+            provider: ProviderId::Local,
+            voice_protocol: VoiceProtocol::LocalSpeech,
+            speech_helper: Some(helper.clone()),
+            coordinate_space: CoordinateSpace::Pixels,
+            dashscope_api_key: SecretApiKey::new(""),
+            dashscope_http_url: format!("http://{addr}/v1/chat/completions"),
+            cua_model: "test".to_owned(),
+            guardian: None,
+            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
+            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
+            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
+            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            max_cua_turns: 500,
+            json_logs: false,
+            trace_dir: None,
+            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
+        };
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let gateway = build_gateway_config(&cfg);
+        let backend = CascadeOrchestratorBackend::new(cfg)
+            .unwrap()
+            .with_spoken_intent_classifier(Arc::new(QueueOrIgnoreOrInstruction));
+        let router = axum_router(Arc::new(backend), gateway);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server_task =
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = Arc::new(
+            SkyBridgeSimClient::connect(
+                SimConnectOptions {
+                    base_url: format!("http://{server_addr}"),
+                    ..SimConnectOptions::default()
+                },
+                executor.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let camera = sim.clone();
+        let video = tokio::spawn(async move {
+            for i in 0u32.. {
+                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+        let speech = speech_sample();
+
+        async fn wait_for(
+            sim: &SkyBridgeSimClient,
+            predicate: impl Fn(&serde_json::Value) -> bool,
+        ) -> Vec<serde_json::Value> {
+            for i in 0..300 {
+                let events = lifecycle_events(sim.session_id());
+                if events.iter().any(&predicate) {
+                    return events;
+                }
+                let rgb = vec![(80 + (i % 10)) as u8; 640 * 360 * 3];
+                let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            panic!("expected lifecycle event never appeared");
+        }
+
+        // Utterance 1: "Click the center" starts task 1.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        wait_for(&sim, |e| e["stage"] == "cua_task_started" && e["task_id"] == 1).await;
+
+        // Utterance 2: Ignore -- consumed silently, task 1 keeps running.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        wait_for(&sim, |e| e["stage"] == "spoken_instruction_ignored" && e["utterance"] == 2).await;
+
+        // Utterances 3-6: Queue, all four fit within the bounded depth.
+        for utterance in 3u32..=6 {
+            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            wait_for(&sim, move |e| {
+                e["stage"] == "spoken_instruction_queued" && e["utterance"] == utterance
+            })
+            .await;
+        }
+
+        // Utterance 7: Queue, the 5th -- overflow, signaled by a warn-level log, not
+        // silently dropped.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        wait_for(&sim, |e| e["stage"] == "spoken_queue_overflow" && e["utterance"] == 7).await;
+
+        // Utterance 8: a brand-new instruction supersedes task 1. The stale queue of 4
+        // buffered utterances must be discarded with a signaled warning, never silently.
+        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        let events = wait_for(&sim, |e| e["stage"] == "cua_task_started" && e["task_id"] == 2).await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| e["stage"] == "spoken_queue_discarded" && e["count"] == 4),
+            "the stale queue was not discarded with a warning on the superseding instruction"
+        );
+        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
+        assert!(task_ends(&events, 2).is_empty());
+
+        video.abort();
+        let _ = sim.close().await;
+        server_task.abort();
+        let _ = std::fs::remove_file(helper);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
