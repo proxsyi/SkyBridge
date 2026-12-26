@@ -49,8 +49,8 @@ pub struct CascadeOrchestratorBackend {
     sampler: AdaptiveFrameSampler,
     spoken_intent: Arc<dyn SpokenIntentClassifier>,
     local_checks: Option<LocalChecks>,
-    /// Architectural seam only (#19): off by default (the no-op pass-through
-    /// below), not invoked by any dispatch/completion/safety path in this
+    /// Architectural seam only (#19): off by default (the no-op reports
+    /// `Skipped`), not invoked by any dispatch/completion/safety path in this
     /// pass. See `sky_bridge_protocol::outcome_verifier`.
     outcome_verifier: Arc<dyn OutcomeVerifier>,
 }
@@ -115,7 +115,7 @@ impl CascadeOrchestratorBackend {
     }
 
     /// Attach a future outcome-verification role. Replacing the no-op
-    /// pass-through here changes which `OutcomeVerifier` this backend
+    /// (`Skipped`) default here changes which `OutcomeVerifier` this backend
     /// holds, but nothing in this pass calls `verify()`, so no behavior
     /// changes until a real verification call site is added.
     #[must_use]
@@ -2914,7 +2914,7 @@ mod tests {
         }
     }
 
-    /// #19 seam: unconfigured sessions default to the no-op pass-through
+    /// #19 seam: unconfigured sessions default to the no-op, reporting `Skipped`
     /// (proving "off by default"), and `with_outcome_verifier` can replace
     /// it (proving the role is independently swappable) -- without any
     /// production call site invoking `verify()` in this pass.
@@ -2929,8 +2929,8 @@ mod tests {
         };
         assert_eq!(
             default_backend.outcome_verifier().verify(default_input).await,
-            VerificationOutcome::Verified,
-            "unconfigured sessions must use the off-by-default no-op pass-through"
+            VerificationOutcome::Skipped,
+            "unconfigured sessions must report skipped verification, not a verdict"
         );
 
         struct AlwaysUnverified;

@@ -38,7 +38,7 @@ The primary vision model client (`CuaClient`) is a two-variant enum selected onc
 
 ## Outcome-verification seam (architectural seam only, no verifier shipped)
 
-`sky_bridge_protocol::outcome_verifier` defines an `OutcomeVerifier` trait (`async fn verify(input) -> VerificationOutcome`) mirroring the `DraftClassifier`/`SpokenIntentClassifier` pattern: a small typed, async, independently-replaceable role. `CascadeOrchestratorBackend` holds one (`outcome_verifier()`/`with_outcome_verifier(...)`), defaulting to `NoopOutcomeVerifier` — a pure pass-through that always reports `Verified` without inspecting its input.
+`sky_bridge_protocol::outcome_verifier` defines an `OutcomeVerifier` trait (`async fn verify(input) -> VerificationOutcome`) mirroring the `DraftClassifier`/`SpokenIntentClassifier` pattern: a small typed, async, independently-replaceable role. `CascadeOrchestratorBackend` holds one (`outcome_verifier()`/`with_outcome_verifier(...)`), defaulting to `NoopOutcomeVerifier` — a no-op that returns `Skipped` without inspecting its input. This is neither a positive verification nor an unsuccessful check.
 
 **What this is:** the trait, its typed input/output, and the off-by-default no-op implementation, wired into the orchestrator's construction so a future verifier can be attached without changing any caller.
 

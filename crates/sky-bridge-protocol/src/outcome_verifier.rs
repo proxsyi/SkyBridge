@@ -4,8 +4,8 @@
 //! `DraftClassifier` (`named_app.rs`, #56) and `SpokenIntentClassifier`
 //! (the agent crate's `spoken_intent.rs`, #10): a small typed trait that
 //! lets a future, independent outcome-verification role be swapped in
-//! later without touching any caller, defaulting to a no-op pass-through
-//! so existing behavior is completely unchanged while unconfigured.
+//! later without touching any caller, defaulting to a no-op that reports
+//! verification as `Skipped` while unconfigured.
 //!
 //! **What this is:** the architectural seam only — a trait, typed
 //! input/output, and a no-op default implementation.
@@ -31,12 +31,17 @@ pub struct VerificationInput<'a> {
 }
 
 /// A verifier's judgment of whether the reported outcome actually
-/// satisfied the request. `Unverified` is not itself a failure signal —
-/// a caller that attaches a real verifier decides what to do with it.
+/// satisfied the request, or `Skipped` when nothing judged it.
+/// `Unverified` is not itself a failure signal — a caller that attaches a
+/// real verifier decides what to do with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerificationOutcome {
+    /// A verifier checked the outcome and found the request satisfied.
     Verified,
+    /// A verifier ran but could not confirm the request was satisfied.
     Unverified,
+    /// No verification was performed; says nothing about success or failure.
+    Skipped,
 }
 
 /// Implementations must not block the runtime and must fail safe: return
@@ -47,14 +52,14 @@ pub trait OutcomeVerifier: Send + Sync {
 }
 
 /// The default when no outcome verifier is configured. Always reports
-/// `Verified` without inspecting `input` or making any call — a pure
-/// pass-through that leaves existing behavior completely unchanged.
+/// `Skipped` without inspecting `input` or making any call, so an absent
+/// verifier is never mistaken for a successful verification.
 pub struct NoopOutcomeVerifier;
 
 #[async_trait]
 impl OutcomeVerifier for NoopOutcomeVerifier {
     async fn verify(&self, _input: VerificationInput<'_>) -> VerificationOutcome {
-        VerificationOutcome::Verified
+        VerificationOutcome::Skipped
     }
 }
 
@@ -62,11 +67,10 @@ impl OutcomeVerifier for NoopOutcomeVerifier {
 mod tests {
     use super::*;
 
-    /// The off-by-default pass-through must report `Verified` regardless of
-    /// what the input says, proving it never actually judges anything --
-    /// this is the "no real verification logic" contract, not a feature.
+    /// The off-by-default no-op must report `Skipped` regardless of what the
+    /// input says: it never judges anything, so it must not claim a verdict.
     #[tokio::test]
-    async fn noop_verifier_always_reports_verified_regardless_of_input() {
+    async fn noop_verifier_always_reports_skipped_regardless_of_input() {
         let verifier = NoopOutcomeVerifier;
 
         let reported_failure = VerificationInput {
@@ -75,7 +79,7 @@ mod tests {
         };
         assert_eq!(
             verifier.verify(reported_failure).await,
-            VerificationOutcome::Verified
+            VerificationOutcome::Skipped
         );
 
         let reported_success = VerificationInput {
@@ -84,7 +88,7 @@ mod tests {
         };
         assert_eq!(
             verifier.verify(reported_success).await,
-            VerificationOutcome::Verified
+            VerificationOutcome::Skipped
         );
     }
 }
