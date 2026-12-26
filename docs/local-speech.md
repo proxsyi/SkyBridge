@@ -19,6 +19,8 @@ cargo build --release -p omni-deepseek-cascade
 
 Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
 
+The bundled helper uses the first pass for previews only. At the end of speech it reprocesses the whole utterance once with the same on-device recognizer, without provisional results. Only this second pass supplies the final text. It keeps at most 60 seconds plus 300 ms of pre-roll per utterance in memory, never writes audio to disk, and skips the second pass for discarded speech. If input backs up beyond 512 queued frames the helper fails rather than skipping audio inside a command. Custom helpers need not make two passes.
+
 ## Helper replies
 
 Each stdout line contains one JSON object. The helper reports readiness with `{"ready":true}` and errors with `{"error":"message"}`.
