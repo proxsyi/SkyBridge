@@ -9,7 +9,7 @@ use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use crate::spoken_intent::{
-    SpokenIntent, SpokenIntentClassifier, SpokenIntentInput, StopPhraseClassifier,
+    route_with_primary_model, SpokenIntent, SpokenIntentClassifier, SpokenIntentInput,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -52,7 +52,8 @@ pub struct CascadeOrchestratorBackend {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
-    spoken_intent: Arc<dyn SpokenIntentClassifier>,
+    /// `None` asks the session's own model.
+    spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
     local_checks: Option<LocalChecks>,
     /// Off by default (#19). Sessions only call it when `verifier_attached` is set.
     /// See `sky_bridge_protocol::outcome_verifier`.
@@ -73,7 +74,7 @@ impl CascadeOrchestratorBackend {
             config: Arc::new(config),
             cua,
             sampler,
-            spoken_intent: Arc::new(StopPhraseClassifier),
+            spoken_intent: None,
             local_checks: None,
             outcome_verifier: Arc::new(NoopOutcomeVerifier),
             verifier_attached: false,
@@ -116,7 +117,7 @@ impl CascadeOrchestratorBackend {
         mut self,
         classifier: Arc<dyn SpokenIntentClassifier>,
     ) -> Self {
-        self.spoken_intent = classifier;
+        self.spoken_intent = Some(classifier);
         self
     }
 
@@ -303,9 +304,18 @@ const CONTINUE_APP_CHANGED: Refusal = (
     "Could not continue: the front app changed or could not be checked.",
 );
 
+const SPEECH_NOT_ROUTED: Refusal = (
+    "speech_not_routed",
+    "Could not interpret the spoken request. It was not applied.",
+);
+
 const MAX_QUEUED_INSTRUCTIONS: usize = 4;
-/// Shorter than the two seconds of audio that can wait while an utterance is being decided.
-const DECISION_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Utterances that may wait while an earlier one is being decided.
+const MAX_UNDECIDED_SPEECH: usize = 4;
+/// Time for one decision, which is usually one short model request.
+const DECISION_TIMEOUT: Duration = Duration::from_secs(4);
+/// An utterance that waited longer than this for its turn may no longer match the screen.
+const MAX_DECISION_WAIT: Duration = Duration::from_secs(5);
 /// Method hint for a resumed goal that has no spoken correction.
 const RESUMED_METHOD: &str = "keep the current method";
 
@@ -329,17 +339,17 @@ struct WorkHold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DecisionFence {
     epoch: u64,
-    auto_starts: u64,
+    stop_safe_transitions: u64,
 }
 
 impl DecisionFence {
-    /// Newer input voids the decision. A queued item that merely started does not void a stop,
-    /// which then applies to that item. Check in the same lock as the action.
+    /// Only stops may cross a queue start or physical interruption. A typed replacement,
+    /// clear or other invalidation always wins. Check under the same lock as the action.
     fn still_applies(self, st: &OrchestratorState, stops_work: bool) -> bool {
-        let auto_starts = st.auto_starts - self.auto_starts;
+        let stop_safe_transitions = st.stop_safe_transitions - self.stop_safe_transitions;
         !st.closed
-            && st.generation_epoch == self.epoch + auto_starts
-            && (auto_starts == 0 || stops_work)
+            && st.generation_epoch == self.epoch + stop_safe_transitions
+            && (stop_safe_transitions == 0 || stops_work)
     }
 }
 
@@ -405,6 +415,9 @@ impl SpeechOrder {
 
 struct OrchestratorState {
     speech_order: SpeechOrder,
+    /// Cancelled and replaced whenever speech that is not an instruction yet must be dropped.
+    undecided_speech: CancellationToken,
+    speech_epoch_floor: u64,
     session_ready: bool,
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
@@ -417,8 +430,8 @@ struct OrchestratorState {
     queue: VecDeque<QueuedInstruction>,
     /// Set while work waits for `SpokenIntent::Continue`. Never set during an active run.
     hold: Option<WorkHold>,
-    /// How many times `generation_epoch` advanced only because a queued item started.
-    auto_starts: u64,
+    /// Epoch advances due only to queue starts or a physical interruption of live typing.
+    stop_safe_transitions: u64,
     closed: bool,
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
@@ -486,7 +499,8 @@ pub struct SessionOrchestrator {
     guardian: Option<Arc<crate::guardian::Reviewer>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
-    spoken_intent: Arc<dyn SpokenIntentClassifier>,
+    /// `None` asks `cua`.
+    spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
     local_checks: Option<LocalChecks>,
     /// Set only when a verifier was explicitly attached.
     outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
@@ -495,21 +509,69 @@ pub struct SessionOrchestrator {
     state: Mutex<OrchestratorState>,
 }
 
+/// One accepted final transcript that still needs a decision.
+struct HeardInstruction {
+    utterance: u32,
+    /// The run that was active when the speech started.
+    epoch: u64,
+    text: String,
+    arrived: Instant,
+    /// Cancelled once this utterance must no longer take effect.
+    superseded: CancellationToken,
+}
+
+/// Hands transcripts to a task that decides and applies them one at a time, in order. The speech
+/// worker must stay free to handle a cancellation while a decision is pending.
 struct WeakSpeechHandler {
     target: Weak<SessionOrchestrator>,
+    undecided: tokio::sync::mpsc::Sender<HeardInstruction>,
+}
+
+impl WeakSpeechHandler {
+    fn spawn(target: Weak<SessionOrchestrator>) -> Self {
+        let (undecided, mut heard) =
+            tokio::sync::mpsc::channel::<HeardInstruction>(MAX_UNDECIDED_SPEECH);
+        let session = target.clone();
+        // Ends with the speech worker, which owns the only sender.
+        tokio::spawn(async move {
+            while let Some(heard) = heard.recv().await {
+                let Some(orch) = session.upgrade() else {
+                    break;
+                };
+                let utterance = heard.utterance;
+                if orch.handle_spoken_instruction(heard).await.is_err() {
+                    warn!(session_id = %orch.session_id, utterance, "error processing spoken instruction");
+                }
+            }
+        });
+        Self { target, undecided }
+    }
 }
 
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String) {
-        if let Some(orch) = self.target.upgrade() {
-            if orch
-                .handle_spoken_instruction(utterance, epoch, text)
-                .await
-                .is_err()
-            {
-                warn!(session_id = %orch.session_id, utterance, "error processing spoken instruction");
+        let Some(orch) = self.target.upgrade() else {
+            return;
+        };
+        let superseded = {
+            let st = orch.state.lock().await;
+            // A final can race the discard sent to the recognizer.
+            if st.closed || epoch < st.speech_epoch_floor {
+                return;
             }
+            st.undecided_speech.clone()
+        };
+        let heard = HeardInstruction {
+            utterance,
+            epoch,
+            text,
+            arrived: Instant::now(),
+            superseded,
+        };
+        if self.undecided.try_send(heard).is_err() {
+            warn!(session_id = %orch.session_id, utterance, "too much undecided speech; utterance dropped");
+            tokio::spawn(async move { orch.report_refusal(SPEECH_NOT_ROUTED).await });
         }
     }
 }
@@ -530,7 +592,7 @@ impl SessionOrchestrator {
             config,
             cua,
             sampler,
-            Arc::new(StopPhraseClassifier),
+            None,
             None,
             None,
         )
@@ -543,7 +605,7 @@ impl SessionOrchestrator {
         config: Arc<AgentServerConfig>,
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
-        spoken_intent: Arc<dyn SpokenIntentClassifier>,
+        spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
         local_checks: Option<LocalChecks>,
         outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
     ) -> Result<Arc<Self>> {
@@ -592,12 +654,14 @@ impl SessionOrchestrator {
             local_checks,
             outcome_verifier,
             speech: speech_helper.map(|helper| {
-                let target = target.clone();
-                LocalSpeechClient::spawn(session_id, helper, Arc::new(WeakSpeechHandler { target }))
+                let handler = WeakSpeechHandler::spawn(target.clone());
+                LocalSpeechClient::spawn(session_id, helper, Arc::new(handler))
             }),
             run_start: Mutex::new(()),
             state: Mutex::new(OrchestratorState {
                 speech_order: SpeechOrder::default(),
+                undecided_speech: CancellationToken::new(),
+                speech_epoch_floor: 0,
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
@@ -606,7 +670,7 @@ impl SessionOrchestrator {
                 cua_history: None,
                 queue: VecDeque::new(),
                 hold: None,
-                auto_starts: 0,
+                stop_safe_transitions: 0,
                 closed: false,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
@@ -623,7 +687,7 @@ impl SessionOrchestrator {
     /// Execute instant preemption on explicit cancellation/interruption sources:
     /// 1. Cancel in-flight DeepSeek HTTP/2 SSE stream (`CancellationToken`).
     /// 2. Emit `op: "cancelled"` for any `begin`'d-but-unfinalized commands (`abort_in_flight()`).
-    /// 3. Drop speech that has not become an instruction yet (`discard()`).
+    /// 3. Drop speech that has not become an instruction yet (`undecided_speech`, `discard()`).
     /// 4. Advance post-interruption frame fence (`mark_nack_fence()` -> `+51 ms`) whenever an active
     ///    execution or physical client `nack` / `audio_clear` is preempted.
     async fn preempt_immediately(
@@ -633,6 +697,13 @@ impl SessionOrchestrator {
         next_lifecycle: Option<TrackedTaskLifecycle>,
     ) -> Preempted {
         let started = Instant::now();
+        // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz whenever
+        // the user moves their physical mouse/trackpad, so it must not drop a sentence. A spoken
+        // instruction must not drop the next one either.
+        let drops_speech = !matches!(
+            reason,
+            PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
+        );
         let (was_running, should_fence, task_id, stopped, ended, epoch) = {
             let mut st = self.state.lock().await;
             let out_of_date = match reason {
@@ -653,6 +724,9 @@ impl SessionOrchestrator {
                     epoch: None,
                 };
             }
+            if drops_speech {
+                std::mem::take(&mut st.undecided_speech).cancel();
+            }
             if let Some(task) = &st.current_task {
                 task.input_policy.revoke_submission();
             }
@@ -664,6 +738,12 @@ impl SessionOrchestrator {
             };
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
+                if matches!(reason, PreemptReason::InputNack) {
+                    st.stop_safe_transitions += 1;
+                }
+            }
+            if drops_speech {
+                st.speech_epoch_floor = st.generation_epoch;
             }
             let transitioned = st.current_task.as_mut().and_then(|task| {
                 task.lifecycle.preempt(next_lifecycle?).then_some(task.task_id)
@@ -706,13 +786,7 @@ impl SessionOrchestrator {
         };
         self.log_task_end(ended, "cua_task_cancelled", end_reason);
 
-        // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz whenever
-        // the user moves their physical mouse/trackpad, so it must not drop a sentence. A spoken
-        // instruction must not drop the next one either.
-        if !matches!(
-            reason,
-            PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
-        ) {
+        if drops_speech {
             if let Some(speech) = self.speech.as_ref() {
                 speech.discard();
             }
@@ -894,7 +968,7 @@ impl SessionOrchestrator {
             st.hold = None;
             if matches!(source, StartSource::Queued { .. }) {
                 st.queue.pop_front();
-                st.auto_starts += 1;
+                st.stop_safe_transitions += 1;
             }
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
@@ -2234,15 +2308,22 @@ impl SessionOrchestrator {
 
     async fn handle_spoken_instruction(
         self: &Arc<Self>,
-        utterance: u32,
-        epoch: u64,
-        text: String,
+        heard: HeardInstruction,
     ) -> Result<()> {
-        let arrived = Instant::now();
-        let Some((intent, decided)) = self.decide(utterance, &text).await else {
+        let Some((intent, decided)) = self.decide(&heard).await else {
             return Ok(());
         };
+        let HeardInstruction {
+            utterance,
+            epoch,
+            text,
+            arrived,
+            ..
+        } = heard;
         if !self.state.lock().await.speech_order.accept(utterance, intent) {
+            if intent != SpokenIntent::Ignore {
+                self.report_refusal(SPEECH_NOT_ROUTED).await;
+            }
             warn!(utterance, "ignored overtaken speech instruction");
             return Ok(());
         }
@@ -2265,9 +2346,8 @@ impl SessionOrchestrator {
                 }
             }
             SpokenIntent::Steer => {
-                if self.steer_active_run(epoch, utterance, &text).await {
-                    return Ok(());
-                }
+                self.steer_active_run(epoch, utterance, &text).await;
+                return Ok(());
             }
             SpokenIntent::Instruction => {}
         }
@@ -2275,6 +2355,7 @@ impl SessionOrchestrator {
             .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, None)
             .await;
         let Some(epoch) = stopped.epoch else {
+            self.report_refusal(SPEECH_NOT_ROUTED).await;
             return Ok(());
         };
         let source = StartSource::Spoken { utterance, epoch };
@@ -2288,10 +2369,10 @@ impl SessionOrchestrator {
             // Do not reorder the front while a queued start is publishing it.
             let _start = self.run_start.lock().await;
             let mut st = self.state.lock().await;
-            if utterance <= st.speech_order.0 {
-                return true;
-            }
-            if !decided.still_applies(&st, false) {
+            if utterance <= st.speech_order.0 || !decided.still_applies(&st, false) {
+                drop(st);
+                drop(_start);
+                self.report_refusal(SPEECH_NOT_ROUTED).await;
                 return true;
             }
             if st.active_run.is_none() && st.hold.is_none() && st.queue.is_empty() {
@@ -2342,6 +2423,9 @@ impl SessionOrchestrator {
         let checked = {
             let st = self.state.lock().await;
             if !decided.still_applies(&st, false) || st.hold.is_none() {
+                drop(st);
+                drop(_start);
+                self.report_refusal(CONTINUE_NOT_READY).await;
                 return Ok(());
             }
             st.check_hold(observer).map(|()| {
@@ -2449,12 +2533,17 @@ impl SessionOrchestrator {
         }
     }
 
-    /// Asks the classifier without holding any lock, so typed input and cancellation go ahead.
-    /// `None` means the utterance must be dropped.
-    async fn decide(&self, utterance: u32, text: &str) -> Option<(SpokenIntent, DecisionFence)> {
+    /// Asks for a decision without holding any lock, so typed input and cancellation go ahead.
+    /// `None` means the utterance must be dropped. The user is told, unless newer input
+    /// overtook it. Running and held work stays as it is.
+    async fn decide(&self, heard: &HeardInstruction) -> Option<(SpokenIntent, DecisionFence)> {
         use futures_util::FutureExt;
         let (decided, goal, held, queued) = {
             let st = self.state.lock().await;
+            // From here on, the fence taken in this same lock also catches newer input.
+            if heard.superseded.is_cancelled() {
+                return None;
+            }
             let goal = st
                 .current_task
                 .as_ref()
@@ -2463,50 +2552,67 @@ impl SessionOrchestrator {
                 .map(|task| task.goal.clone());
             let decided = DecisionFence {
                 epoch: st.generation_epoch,
-                auto_starts: st.auto_starts,
+                stop_safe_transitions: st.stop_safe_transitions,
             };
             (decided, goal, st.hold.is_some(), st.queue.len())
         };
         let input = SpokenIntentInput {
-            transcript: text,
+            transcript: &heard.text,
             active_goal: goal.as_deref(),
             held,
             queued,
         };
-        let decision = async move { self.spoken_intent.classify(input).await };
-        let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
-        let failure = match tokio::time::timeout(DECISION_TIMEOUT, decision).await {
-            Ok(Ok(intent)) => return Some((intent, decided)),
-            Ok(Err(_)) => "panicked",
-            Err(_) => "timed_out",
+        let decision = async move {
+            match &self.spoken_intent {
+                Some(classifier) => Ok(classifier.classify(input).await),
+                None => {
+                    route_with_primary_model(&self.cua, input, heard.superseded.clone()).await
+                }
+            }
         };
-        warn!(session_id = %self.session_id, utterance, failure, "no spoken decision; utterance dropped");
+        let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
+        let failure = if heard.arrived.elapsed() > MAX_DECISION_WAIT {
+            "waited_too_long"
+        } else {
+            tokio::select! {
+                biased;
+                _ = heard.superseded.cancelled() => return None,
+                decision = tokio::time::timeout(DECISION_TIMEOUT, decision) => match decision {
+                    Ok(Ok(Ok(intent))) => return Some((intent, decided)),
+                    Ok(Ok(Err(failure))) => failure,
+                    Ok(Err(_)) => "panicked",
+                    Err(_) => "timed_out",
+                },
+            }
+        };
+        warn!(session_id = %self.session_id, utterance = heard.utterance, failure, "no spoken decision; utterance dropped");
+        self.report_refusal(SPEECH_NOT_ROUTED).await;
         None
     }
 
-    /// Consume stale or idle corrections without starting anything. Only a different
-    /// named target falls through to ordinary instruction replacement.
-    async fn steer_active_run(self: &Arc<Self>, heard: u64, utterance: u32, method: &str) -> bool {
+    /// Changes the method of the run that heard the correction. A stale or idle correction is
+    /// consumed without starting anything.
+    async fn steer_active_run(self: &Arc<Self>, heard: u64, utterance: u32, method: &str) {
         let _start = self.run_start.lock().await;
         let cancel = CancellationToken::new();
         let (epoch, task_id) = {
             let mut st = self.state.lock().await;
-            if st.generation_epoch != heard || st.active_run.is_none() {
-                return true;
-            }
-            let Some(task) = st.current_task.as_mut() else {
-                return true;
+            let can_steer = st.generation_epoch == heard && st.active_run.is_some();
+            let Some(task) = st.current_task.as_mut().filter(|task| {
+                can_steer && task.lifecycle == TrackedTaskLifecycle::Executing && !task.end_claimed
+            }) else {
+                drop(st);
+                drop(_start);
+                self.report_refusal(SPEECH_NOT_ROUTED).await;
+                return;
             };
-            if task.lifecycle != TrackedTaskLifecycle::Executing || task.end_claimed {
-                return true;
-            }
-            if !crate::spoken_intent::same_target(method, &task.goal) {
-                return false;
-            }
             task.input_policy.revoke_submission();
             // Keep just the latest correction. Never truncate a user constraint.
             if method.len() > 256 || method.contains(char::is_control) {
-                return true;
+                drop(st);
+                drop(_start);
+                self.report_refusal(SPEECH_NOT_ROUTED).await;
+                return;
             }
             task.method = Some(method.to_owned());
             let task_id = task.task_id;
@@ -2530,12 +2636,12 @@ impl SessionOrchestrator {
                 "Could not stop previous actions.",
             )
             .await;
-            return true;
+            return;
         }
         let fence_ntp = self.handle.mark_nack_fence();
         let mut st = self.state.lock().await;
         if st.generation_epoch != epoch || cancel.is_cancelled() {
-            return true;
+            return;
         }
         self.fence_stopped_commands(&mut st);
         info!(
@@ -2546,7 +2652,6 @@ impl SessionOrchestrator {
             "continuing task with a corrected method"
         );
         self.spawn_run(epoch, cancel);
-        true
     }
 
     /// `Suspended` holds the goal and the queue. `Cancelled` clears both.

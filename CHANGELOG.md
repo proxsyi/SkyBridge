@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Speech routing change:** the selected primary model now receives final transcripts including stop requests for a separate text-only routing call. This can add cost and delay. Use native controls for immediate cancellation. The public `StopPhraseClassifier` was removed; custom classifiers remain supported.
+
 - A late recognition result can no longer replace a newer spoken instruction when the recognizer replies out of order.
 
 - Shortened the shared action reference and removed fixed app-switching and tab-closing shortcuts from model instructions.
@@ -16,9 +18,9 @@
 
 - Settings now saves only the Guardian preference. This does not enable review. The local `/admin/v1/ai-checks` endpoint preserves legacy fields for readers but rejects writes to the retired Decision and Verifier preferences (HTTP 400).
 
-- Spoken work can now be paused, continued, queued or cleared, if you supply a classifier that decides this. **No such model ships yet**, and the default classifier never returns the queue and continue intents. Pausing holds the goal and up to four queued items. Continuing resumes the goal from a fresh screen without resending earlier commands, and is refused if the session or the front app changed. A failed task holds the queue. [Details](docs/local-speech.md#pause-continue-and-queue)
+- The selected model can now route requests to pause, continue, queue or clear spoken work. Pausing holds the goal and up to four queued items. Continuing resumes the goal from a fresh screen without resending earlier commands, and is refused if the session or the front app changed. A failed task holds the queue. [Details](docs/local-speech.md#pause-continue-and-queue)
 
-  **Breaking for Rust implementers of `SpokenIntentClassifier`:** `classify` is now async and takes a `SpokenIntentInput` instead of `&str`. Exhaustive matches on `SpokenIntent` must handle `Pause`, `Continue`, `StopEverything`, `Queue` and `Ignore`. `Stop` now means the same as `Pause`. A decision that takes over 1.5 seconds, panics or is overtaken by newer input drops the utterance. No wire change.
+  **Breaking for Rust implementers of `SpokenIntentClassifier`:** `classify` is now async and takes a `SpokenIntentInput` instead of `&str`. Exhaustive matches on `SpokenIntent` must handle `Pause`, `Continue`, `StopEverything`, `Queue` and `Ignore`. `Stop` now means the same as `Pause`. Routing times out after four seconds. Invalid replies, timeouts and panics do not start tasks. No wire change.
 
 - A task no longer reports success when the model sends two empty replies in a row after an action ran. Without an outcome verifier, it now fails with `incomplete_response` and the message “The model stopped responding before confirming the task was complete.” With a verifier attached, it completes only on a fresh `Verified` result. Earlier actions are not replayed or undone. No protocol change.
 
