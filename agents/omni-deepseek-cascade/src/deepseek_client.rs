@@ -6,8 +6,8 @@
 
 use crate::config::{loggable_url, redact_endpoint_secrets, AgentServerConfig, SecretApiKey};
 use crate::cua_client::{
-    check_growth, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
-    InferenceTimeout, InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
+    check_growth, model_send_error, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome, CuaTurnTelemetry,
+    InferenceWindow, RefusedRequestError, RetryableRequestError, MAX_REPLY_BYTES,
 };
 use crate::providers::ProviderId;
 use anyhow::{Context, Result};
@@ -289,15 +289,11 @@ impl DeepSeekCuaClient {
                 res = window.wait(send_fut) => res?,
             };
 
-            if send_res.as_ref().is_err_and(reqwest::Error::is_timeout) {
-                return Err(InferenceTimeout::First.into());
-            }
             let resp = send_res.map_err(|err| {
-                let scrubbed = self.redact(&err.without_url().to_string());
-                RetryableRequestError(format!(
-                    "CUA HTTP request to {} failed: {scrubbed}",
-                    loggable_url(&self.endpoint_url)
-                ))
+                model_send_error(err, |detail| {
+                    let scrubbed = self.redact(detail);
+                    format!("CUA HTTP request to {} failed: {scrubbed}", loggable_url(&self.endpoint_url))
+                })
             })?;
             let status = resp.status();
             if openrouter_reasoning_fallback_used && !enable_thinking {

@@ -666,7 +666,7 @@ mod tests {
         server_task.abort();
     }
 
-    /// The model server drops every connection. A new instruction and then a stop arrive while
+    /// The model server returns HTTP 503. A new instruction and then a stop arrive while
     /// the loop waits to try again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_ending_a_task_during_a_retry_wait_sends_no_further_request() {
@@ -675,11 +675,15 @@ mod tests {
         let mock_addr = mock.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
-        tokio::spawn(async move {
-            while let Ok((socket, _)) = mock.accept().await {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |_: axum::body::Bytes| {
                 seen.fetch_add(1, Ordering::SeqCst);
-                drop(socket);
-            }
+                async { axum::http::StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
             host: "127.0.0.1".parse().unwrap(),
