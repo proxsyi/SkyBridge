@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject a model finish based on a pre-action screen, even without an attached verifier. A stalled video feed can now produce an unverified result instead of success.
+
 - Discard only the matching speech preview when the recognizer returns an empty or stale final transcript.
 
 - Keep early speech routing for a newer utterance when a delayed partial arrives for an older one.
