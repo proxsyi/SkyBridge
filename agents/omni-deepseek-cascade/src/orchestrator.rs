@@ -25,7 +25,7 @@ use sky_bridge_protocol::outcome_verifier::{
 };
 use sky_bridge_server_kit::frame_sampler::SessionJpeg;
 use sky_bridge_server_kit::{
-    format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
+    format_turn_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -1778,7 +1778,7 @@ impl SessionOrchestrator {
             if delta_sink.filter.rejected || !og_parse_errors.is_empty() {
                 policy.revoke_submission();
             }
-            let summary = match streamer.finish_with_timeout(Duration::from_secs(10)).await {
+            let summary = match streamer.finish().await {
                 Ok(summary) => summary,
                 Err(err) => {
                     turn_log.outcome = "failed";
@@ -1798,7 +1798,7 @@ impl SessionOrchestrator {
                                 user_prompt,
                                 data_url,
                                 "# uncertain action".to_owned(),
-                                format_execution_outcome(&summary.results, summary.had_stale_context),
+                                format_turn_outcome(&summary),
                             );
                         }
                     }
@@ -2194,8 +2194,7 @@ impl SessionOrchestrator {
             consecutive_empty_turns = 0;
             consecutive_parse_error_turns = 0;
 
-            let mut outcome_desc =
-                format_execution_outcome(&summary.results, summary.had_stale_context);
+            let mut outcome_desc = format_turn_outcome(&summary);
             if !turn_peer_errors.is_empty() {
                 outcome_desc.push_str(&format!(
                     " [Client PeerError: {}]",
@@ -2499,7 +2498,9 @@ impl SessionOrchestrator {
     async fn fail_task_if_current(&self, epoch: u64, code: &'static str, reason: &'static str) {
         let (task_id, origin, ended) = {
             let mut st = self.state.lock().await;
-            if st.generation_epoch != epoch {
+            // Teardown drops pending receipt waiters before on_closed claims
+            // cancellation. Do not let that wakeup steal the terminal event.
+            if st.generation_epoch != epoch || self.handle.is_closed() {
                 return;
             }
             st.active_run = None;

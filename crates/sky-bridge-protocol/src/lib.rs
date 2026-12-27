@@ -126,6 +126,11 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// True from the moment transport teardown starts, before receipt waiters are dropped.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn session_id(&self) -> &str {
         &self.inner.session_id
     }

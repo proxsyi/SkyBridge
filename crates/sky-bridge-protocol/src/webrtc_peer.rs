@@ -50,6 +50,9 @@ use crate::og_compiler::TurnCommandTimes;
 use crate::task_store::TaskStateStore;
 use crate::{GatewayConfig, SessionHandle, SkyBridgeAgentBackend, SkyBridgeSessionHandler};
 
+pub(crate) const ICE_DISCONNECT: Duration = Duration::from_secs(10);
+pub(crate) const ICE_KEEPALIVE: Duration = Duration::from_secs(2);
+
 pub(crate) struct PendingBatchWaiter {
     pub(crate) expected_ids: Vec<String>,
     strict_text: bool,
@@ -1051,9 +1054,9 @@ fn build_webrtc_api_inner(
         Duration::from_secs(120)
     };
     setting_engine.set_ice_timeouts(
-        Some(Duration::from_secs(10)),
+        Some(ICE_DISCONNECT),
         Some(failed_timeout),
-        Some(Duration::from_secs(2)),
+        Some(ICE_KEEPALIVE),
     );
 
     Ok(APIBuilder::new()
@@ -2760,6 +2763,32 @@ mod session_end_tests {
         let (inner, mut writes, turn) = local_task("Click the Mail icon").await;
         assert_eq!(turn(10).push_delta("click left\n").await.unwrap(), 1);
         assert!(writes.try_recv().is_ok());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn missing_action_receipt_stops_even_if_an_unrelated_command_succeeded() {
+        let (inner, mut writes, turn) = local_task("Move the pointer").await;
+        let mut step = turn(10);
+        assert_eq!(step.push_delta("move 100,200\n").await.unwrap(), 1);
+        let packet = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        text_result(&inner, &packet, "unrelated").await;
+        let summary = step.finish().await.unwrap();
+        assert_eq!(summary.results.len(), 1);
+        assert!(!summary.ran_action && !summary.skipped_or_failed_action);
+        assert!(summary.uncertain_action);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn missing_action_receipt_at_deadline_is_uncertain() {
+        let (inner, mut writes, turn) = local_task("Move the pointer").await;
+        let mut step = turn(10);
+        assert_eq!(step.push_delta("move 100,200\n").await.unwrap(), 1);
+        assert!(writes.try_recv().is_ok());
+        let summary = step.finish_with_timeout(Duration::ZERO).await.unwrap();
+        assert!(summary.results.is_empty());
+        assert!(summary.uncertain_action);
         inner.close_connection().await;
     }
 
