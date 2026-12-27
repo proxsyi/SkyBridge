@@ -580,8 +580,10 @@ mod tests {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move || {
-                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
-                let event = serde_json::json!({"choices": [{"delta": {"content": "finish\n"}}]});
+                let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                let first = attempt == 0;
+                let content = if attempt == 1 { "press f1\n" } else { "finish\n" };
+                let event = serde_json::json!({"choices": [{"delta": {"content": content}}]});
                 async move {
                     Response::builder()
                         .status(if first { 503 } else { 200 })
@@ -631,7 +633,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        sim.send_text_prompt("Check the page").await.unwrap();
+        sim.send_text_prompt("Press F1").await.unwrap();
         while requests.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -2199,11 +2201,25 @@ mod tests {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ServerWireEvent::Error { error } => {
-                        assert_eq!(error.code.as_deref(), Some("model_turn_failed"));
+                        let expected = if replace { "outcome_not_verified" } else { "model_turn_failed" };
+                        assert_eq!(error.code.as_deref(), Some(expected));
                         errors.push(error.message);
                     }
                     ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
-                        done |= update.upsert_tasks.iter().any(|t| t.state == TaskState::Done);
+                        for task in update.upsert_tasks {
+                            if task.state != TaskState::Done {
+                                continue;
+                            }
+                            if replace {
+                                if task.request != "Check the current screen" {
+                                    continue;
+                                }
+                                let reason = "The result could not be verified.";
+                                assert_eq!(errors, [reason]);
+                                assert_eq!(task.reason.as_deref(), Some(reason));
+                            }
+                            done = true;
+                        }
                         if stall && !replace && done {
                             assert_eq!(errors, ["Model output stalled. Actions may have taken effect."]);
                         }
@@ -2226,7 +2242,9 @@ mod tests {
             }
         }
         if replace {
-            assert!(replaced && errors.is_empty());
+            assert!(replaced && done);
+            assert_eq!(errors, ["The result could not be verified."]);
+            assert_eq!(requests.load(Ordering::SeqCst), 3, "original and two finish replies");
         } else {
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert!(done);
@@ -2504,7 +2522,7 @@ mod tests {
         };
         let presses_before = presses().await;
 
-        // An already finished goal is accepted on the second look, and then silence fails.
+        // A repeated finish without evidence must fail, as must silence.
         // Repeating `finish` after the client skipped the only action fails too.
         const SKIPPED: &str = "Skipped action";
         let mut seen_events = Vec::new();
@@ -2563,17 +2581,26 @@ mod tests {
         }
         drop(events);
         let mut failed = false;
+        const UNKNOWN: &str = "The result could not be verified.";
+        let mut unknown_errors = 0;
+        let mut unverified_done = 0;
         let mut not_run_errors = 0;
         let mut last_done = None;
         for event in seen_events {
             failed |= format!("{event:?}").contains("no command ran for this goal");
             match event {
                 ServerWireEvent::Error { error } => {
+                    unknown_errors += usize::from(error.message == UNKNOWN);
                     not_run_errors += usize::from(error.message == NOT_RUN);
                 }
                 ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
                     for task in update.upsert_tasks {
                         if task.state == TaskState::Done {
+                            if task.request == "Already done" {
+                                assert_eq!(unknown_errors, 1, "repeated finish is not evidence");
+                                assert_eq!(task.reason.as_deref(), Some(UNKNOWN));
+                                unverified_done += 1;
+                            }
                             if task.request == SKIPPED {
                                 assert_eq!(not_run_errors, 1, "one error must precede Done");
                             }
@@ -2584,6 +2611,7 @@ mod tests {
                 _ => {}
             }
         }
+        assert_eq!((unknown_errors, unverified_done), (1, 1));
         assert!(failed, "silence must fail the task");
         assert_eq!(not_run_errors, 1, "skipped actions must report one failure");
         assert_eq!(last_done, Some((SKIPPED.to_owned(), Some(NOT_RUN.to_owned()))));

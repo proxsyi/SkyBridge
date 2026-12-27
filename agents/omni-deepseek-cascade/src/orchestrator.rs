@@ -1937,8 +1937,8 @@ impl SessionOrchestrator {
             }
             consecutive_interrupted_turns = 0;
 
-            // Models sometimes answer `finish` before doing anything. Ask once for a second look
-            // before accepting a goal that no command has worked on.
+            // Give the planner one opportunity to recover from a premature finish.
+            // Repeating the claim does not establish that the goal was already satisfied.
             if summary.model_signaled_finish
                 && summary.emitted_commands == 0
                 && og_parse_errors.is_empty()
@@ -2011,6 +2011,8 @@ impl SessionOrchestrator {
                         telemetry: Some(telemetry.clone()),
                         client_execution_outcome: if only_unrun_commands {
                             "finish rejected: an action was skipped or failed and no successful action was confirmed"
+                        } else if !commands_ran && self.outcome_verifier.is_none() {
+                            NOT_VERIFIED_REASON
                         } else {
                             "model reported finish (before any independent check)"
                         }
@@ -2018,13 +2020,17 @@ impl SessionOrchestrator {
                         peer_errors: turn_peer_errors,
                     });
                 }
-                if only_unrun_commands {
+                if only_unrun_commands || (!commands_ran && self.outcome_verifier.is_none()) {
                     // A command without a result may still hold a key or button.
                     self.clean_up_failed_turn(cleanup).await;
                     // A replacement must not start midway and have its status label cleared.
                     let _start = self.run_start.lock().await;
-                    self.fail_task_if_current(epoch, "actions_not_run", ACTIONS_NOT_RUN_REASON)
-                        .await;
+                    let (code, reason) = if only_unrun_commands {
+                        ("actions_not_run", ACTIONS_NOT_RUN_REASON)
+                    } else {
+                        ("outcome_not_verified", NOT_VERIFIED_REASON)
+                    };
+                    self.fail_task_if_current(epoch, code, reason).await;
                     return Ok(());
                 }
                 return self
