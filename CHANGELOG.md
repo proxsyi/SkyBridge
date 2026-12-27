@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep a new task from appearing done during session startup and prevent a stale initial prompt from replacing newer input.
+
 - Bound session history to recent turns and a short digest. Older details may be omitted; reported command outcomes are not proof of visible success.
 
 - Add opt-in early speech routing. Tentative words may reach the selected provider when enabled; only an exact accepted final can reuse a ready label.
