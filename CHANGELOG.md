@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move prepared history into each Realtime request instead of cloning prior screenshots for a retry cache that Realtime does not use.
+
 - Encode the current JPEG directly into its data URL buffer without first building a separate Base64 string.
 
 - Add `prep_bench` for offline measurement of HTTP message assembly, request wrapping and serialization with cold and warm local history caches.

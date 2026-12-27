@@ -748,10 +748,31 @@ impl CuaConversationHistory {
         self.build_messages_with_method(frame, None)
     }
 
+    /// Same messages as `build_messages_with_method`, but moves a current prepared prefix into
+    /// this one request instead of copying its images. Never fills the retry cache, so a later
+    /// call for the same turn renders the prefix again.
+    pub(crate) fn build_realtime_messages(
+        &self,
+        frame: &CuaFrameInput,
+        method: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
+        self.assemble_live_turn(frame, method, self.take_prefix_messages())
+    }
+
     pub(crate) fn build_messages_with_method(
         &self,
         frame: &CuaFrameInput,
         method: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
+        self.assemble_live_turn(frame, method, self.cached_prefix_messages())
+    }
+
+    /// Append the live user message, built from the current prompt and frame, to `messages`.
+    fn assemble_live_turn(
+        &self,
+        frame: &CuaFrameInput,
+        method: Option<&str>,
+        mut messages: Vec<Value>,
     ) -> (String, String, Vec<Value>) {
         // Save the plain prompt in history. Only the current request gets the latest
         // correction, so repeated steering cannot accumulate conflicting directives.
@@ -766,7 +787,6 @@ impl CuaConversationHistory {
         let mut current_data_url = String::new();
         write_jpeg_url(&frame.jpeg_bytes, &mut current_data_url);
 
-        let mut messages = self.cached_prefix_messages();
         messages.push(json!({
             "role": "user",
             "content": [
@@ -798,6 +818,18 @@ impl CuaConversationHistory {
             messages: messages.clone(),
         });
         messages
+    }
+
+    /// Moves the current cached prefix out, or renders one without caching it.
+    fn take_prefix_messages(&self) -> Vec<Value> {
+        if self.has_current_prefix() {
+            if let Some(cache) = self.prefix_cache.borrow_mut().take() {
+                return cache.messages;
+            }
+        }
+        #[cfg(test)]
+        self.prefix_rebuild_count.set(self.prefix_rebuild_count.get() + 1);
+        self.build_prefix_messages_uncached()
     }
 
     fn has_current_prefix(&self) -> bool {
@@ -1468,6 +1500,32 @@ mod tests {
         let (_, saved, messages) = history.build_messages(&frame);
         assert_eq!(saved, expected);
         assert_eq!(messages.last().unwrap()["content"][1]["image_url"]["url"], expected);
+    }
+
+    #[test]
+    fn realtime_prefix_moves_history_and_rebuilds_only_the_live_message_on_hit() {
+        let mut history = CuaConversationHistory::new("inspect", 2);
+        let mut frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1],
+        };
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
+        frame.jpeg_bytes = vec![2];
+        let expected = history.build_messages_with_method(&frame, Some("updated"));
+        let pointer = |messages: &[Value]| {
+            messages[1]["content"][1]["image_url"]["url"].as_str().unwrap().as_ptr()
+        };
+        let original = pointer(&history.prefix_cache.borrow().as_ref().unwrap().messages);
+        let actual = history.build_realtime_messages(&frame, Some("updated"));
+        assert_eq!(actual, expected);
+        assert_eq!(pointer(&actual.2), original);
+        assert!(!history.has_current_prefix());
+        frame.jpeg_bytes = vec![3];
+        let fresh = history.build_realtime_messages(&frame, None);
+        assert_ne!(fresh.1, actual.1);
+        assert!(!history.has_current_prefix());
+        assert_eq!(fresh, history.build_messages(&frame));
+        assert!(history.has_current_prefix());
     }
 
     #[test]

@@ -1503,7 +1503,11 @@ impl SessionOrchestrator {
                 // Measured narrowly around just assembling this turn's messages, not
                 // the state-lock wait: the "request build" telemetry stage.
                 let build_started = Instant::now();
-                let (p, u, m) = history.build_messages_with_method(&cua_frame, method);
+                let (p, u, m) = if matches!(self.cua, CuaClient::Realtime(_)) {
+                    history.build_realtime_messages(&cua_frame, method)
+                } else {
+                    history.build_messages_with_method(&cua_frame, method)
+                };
                 let request_build_elapsed = build_started.elapsed();
                 if failed_requests == 0 {
                     st.turn_peer_errors.clear();
