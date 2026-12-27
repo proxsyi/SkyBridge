@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Encode the current JPEG directly into its data URL buffer without first building a separate Base64 string.
+
 - Add `prep_bench` for offline measurement of HTTP message assembly, request wrapping and serialization with cold and warm local history caches.
 
 - Avoid copying the current goal, session context, hotkeys and transition notice when preparing prior turns in the background.
