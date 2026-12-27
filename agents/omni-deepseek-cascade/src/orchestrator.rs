@@ -689,9 +689,12 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         *slot = Some(PreviewJob::start(key, orch.cua.clone(), superseded));
     }
 
-    async fn on_preview_discard(&self) {
+    async fn on_preview_discard(&self, utterance: Option<u32>) {
         if let Some(preview) = &self.preview {
-            *preview.lock().await = None;
+            let mut slot = preview.lock().await;
+            if utterance.is_none() || slot.as_ref().map(PreviewJob::utterance) == utterance {
+                *slot = None;
+            }
         }
     }
 
@@ -4091,8 +4094,7 @@ fn compute_post_exec_causal_ntp_ms(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn older_partial_cannot_evict_a_newer_speech_preview() {
+    fn handler_with_preview() -> WeakSpeechHandler {
         let key = PreviewKey {
             utterance: 7, epoch: 3, generation: 3, transitions: 0,
             text: "draft".to_owned(), goal: None, held: false, queued: 0,
@@ -4104,11 +4106,26 @@ mod tests {
         );
         // No session or provider is needed: a blank revision can only invalidate work.
         let job = PreviewJob::start(key, cua, CancellationToken::new());
-        let handler = WeakSpeechHandler {
+        WeakSpeechHandler {
             target: Weak::new(),
             undecided: tokio::sync::mpsc::channel(1).0,
             preview: Some(Mutex::new(Some(job))),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn ignored_final_discards_only_its_own_preview() {
+        let handler = handler_with_preview();
+        let slot = handler.preview.as_ref().unwrap();
+        crate::local_speech::deliver_empty_final(&handler, 6).await;
+        assert_eq!(slot.lock().await.as_ref().map(PreviewJob::utterance), Some(7));
+        crate::local_speech::deliver_empty_final(&handler, 7).await;
+        assert!(slot.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn older_partial_cannot_evict_a_newer_speech_preview() {
+        let handler = handler_with_preview();
         let slot = handler.preview.as_ref().unwrap();
         handler.on_partial_preview(6, 3, "").await;
         assert_eq!(slot.lock().await.as_ref().map(PreviewJob::utterance), Some(7));

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Discard only the matching speech preview when the recognizer returns an empty or stale final transcript.
+
 - Keep early speech routing for a newer utterance when a delayed partial arrives for an older one.
 
 - Avoid copying the live screenshot URL for single-image model requests when tracing is off.
