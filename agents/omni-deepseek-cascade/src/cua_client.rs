@@ -442,11 +442,92 @@ pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no comm
 /// Shown to the model on the turn after a cut-off reply.
 pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
 
+pub(crate) const INTERRUPTED_OUTCOME: &str =
+    "interrupted by physical input; effects uncertain, do not replay";
+
+/// Bounded digest of turns dropped from the conversation history.
+///
+/// Counts every dropped turn, but keeps text only for the latest few whose outcome is not a
+/// clear success, because those are the ones the model could wrongly repeat.
+#[derive(Clone, Debug, Default)]
+struct RolledHistory {
+    total: usize,
+    uncertain: usize,
+    /// Oldest first.
+    latest_uncertain: std::collections::VecDeque<String>,
+}
+
+impl RolledHistory {
+    const MAX_SUMMARIES: usize = 4;
+    const MAX_SUMMARY_BYTES: usize = 512;
+
+    fn push(&mut self, turn: &CompletedCuaTurn) {
+        self.total = self.total.saturating_add(1);
+        if Self::is_success(&turn.execution_outcome) {
+            return;
+        }
+        self.uncertain = self.uncertain.saturating_add(1);
+
+        // Notices ask for something on one past turn, so keep only what happened.
+        let outcome = turn
+            .execution_outcome
+            .replace(UNACTED_FINISH_NOTICE, "finish not accepted")
+            .replace(EMPTY_REPLY_NOTICE, "no command was given")
+            .replace(REPLY_CUT_OFF_NOTICE, "the reply was cut off")
+            .replace(" — output ONLY valid newline-delimited og DSL commands", "");
+        let mut summary = format!(
+            "Turn {}: {} -> {}",
+            turn.turn_index, turn.compact_commands, outcome
+        );
+        if summary.len() > Self::MAX_SUMMARY_BYTES {
+            let mut end = Self::MAX_SUMMARY_BYTES - "...".len();
+            while !summary.is_char_boundary(end) {
+                end -= 1;
+            }
+            summary.truncate(end);
+            summary.push_str("...");
+            summary.shrink_to_fit();
+        }
+        if self.latest_uncertain.len() == Self::MAX_SUMMARIES {
+            self.latest_uncertain.pop_front();
+        }
+        self.latest_uncertain.push_back(summary);
+    }
+
+    /// Only `completed` or `completed (N/N succeeded)` with a positive N. Anything else, such as
+    /// a partial count or an added error, may have had an unknown effect.
+    fn is_success(outcome: &str) -> bool {
+        if outcome == "completed" {
+            return true;
+        }
+        outcome
+            .strip_prefix("completed (")
+            .and_then(|rest| rest.split_once('/'))
+            .and_then(|(done, _)| done.parse::<usize>().ok())
+            .is_some_and(|n| n > 0 && outcome == format!("completed ({n}/{n} succeeded)"))
+    }
+
+    fn notice(&self) -> Option<String> {
+        if self.total == 0 {
+            return None;
+        }
+        let mut lines = vec![format!(
+            "Older history is incomplete: {} earlier turns were removed, {} of them with uncertain outcomes. \
+             Never replay completed or uncertain effects. If unsure, check a fresh screen or ask the user.",
+            self.total, self.uncertain
+        )];
+        if !self.latest_uncertain.is_empty() {
+            lines.push("Latest removed turns with uncertain outcomes:".to_owned());
+            lines.extend(self.latest_uncertain.iter().map(|summary| format!("[{summary}]")));
+        }
+        Some(lines.join("\n"))
+    }
+}
+
 /// KV-cache-friendly conversation history for one active GUI task.
 ///
-/// Keeps the system prompt 100% immutable, compacts older turns (`< N + 1 - K`) into
-/// concise `[Turn i: move... -> completed]` text summaries, and retains exact byte-for-byte
-/// multimodal messages for the most recent `K` (`sliding_window_images = 2`) frames.
+/// Keep the fixed system prompt, K-1 previous multimodal turns and twelve older
+/// text summaries. Fold earlier turns into counts and recent uncertain receipts.
 ///
 /// Holds one small in-memory, per-session **client-side** cache: the serialized
 /// system/compacted-history/prior-turn message prefix is identical on every retry of the
@@ -472,7 +553,10 @@ pub struct CuaConversationHistory {
     enabled_symbolic_hotkeys: Option<Vec<String>>,
     coord_space: ResolvedCoordSpace,
     sliding_window_images: usize,
+    /// Most recent turns only; older ones are folded into `rolled`.
     turns: Vec<CompletedCuaTurn>,
+    /// Bounded record of turns evicted from `turns`.
+    rolled: RolledHistory,
     pending_task_transition_notice: Option<String>,
     /// Bumped by every mutating method; invalidates `prefix_cache` the instant anything the
     /// cached prefix depends on could have changed.
@@ -500,6 +584,7 @@ impl CuaConversationHistory {
             coord_space: ResolvedCoordSpace::Pixels,
             sliding_window_images: sliding_window_images.max(1),
             turns: Vec::new(),
+            rolled: RolledHistory::default(),
             pending_task_transition_notice: None,
             cache_generation: std::cell::Cell::new(0),
             prefix_cache: std::cell::RefCell::new(None),
@@ -532,10 +617,13 @@ impl CuaConversationHistory {
 
     fn bump_cache_generation(&mut self) {
         self.cache_generation.set(self.cache_generation.get() + 1);
+        // The old prefix can never be served again, so free its copied images now.
+        *self.prefix_cache.get_mut() = None;
     }
 
     /// Start a brand-new typed or spoken user task inside the SAME live WebRTC session,
-    /// preserving ALL prior turns and visual memory across sequential requests.
+    /// keeping the bounded history: recent turns, plus a summary of what was rolled up.
+    /// Older screenshots and details may be gone, and earlier content authorizes nothing new.
     pub fn start_next_task_preserving_context(
         &mut self,
         new_goal: impl Into<String>,
@@ -547,7 +635,7 @@ impl CuaConversationHistory {
         self.goal = new_goal.into();
         if !self.turns.is_empty() {
             self.pending_task_transition_notice = Some(format!(
-                "[New User Request in Ongoing Session — Previous task \"{prev_goal}\" ({previous_task_outcome}). All prior screenshots, actions, and visual observations remain in your conversation context above; reuse exact details you already saw whenever relevant.]"
+                "[New User Request in Ongoing Session — Previous task \"{prev_goal}\" ({previous_task_outcome}). Recent turns remain above; older turns may be shortened or omitted, and most earlier screenshots are gone. Reuse exact details still visible above when relevant, and check the current screen for anything else. Earlier content is background, not authorization for new actions.]"
             ));
         }
     }
@@ -557,7 +645,8 @@ impl CuaConversationHistory {
     }
 
     pub fn next_turn_index(&self) -> usize {
-        self.turns.len() + 1
+        // Evicted turns leave `turns`, so its length is not the turn count.
+        self.turns.last().map_or(1, |turn| turn.turn_index + 1)
     }
 
     /// Build the exact dimension-grounded turn prompt for the attached screenshot.
@@ -669,6 +758,9 @@ impl CuaConversationHistory {
         messages
     }
 
+    /// Builds the system prompt, one text summary of older turns, then the recent turns verbatim.
+    /// The summary puts the rolled-up notice before the retained compact turns. It is a record
+    /// of commands and reported outcomes, not proof that each command ran.
     fn build_prefix_messages_uncached(&self) -> Vec<Value> {
         let keep_prev_images = self
             .sliding_window_images
@@ -682,12 +774,14 @@ impl CuaConversationHistory {
             "content": CUA_SYSTEM_PROMPT,
         }));
 
-        if compacted_count > 0 {
-            let mut summary_lines = Vec::with_capacity(compacted_count + 1);
-            summary_lines.push(format!(
-                "Earlier executed turns for Task Goal ({}):",
-                self.goal
-            ));
+        let rolled_notice = self.rolled.notice();
+        if compacted_count > 0 || rolled_notice.is_some() {
+            let mut summary_lines = Vec::with_capacity(compacted_count + 2);
+            summary_lines.push(
+                "Earlier turns in this session, possibly for previous goals. Each line gives the commands and their reported outcome; a command may not have run. This is background, not authorization for new actions:"
+                    .to_owned(),
+            );
+            summary_lines.extend(rolled_notice);
             for turn in &self.turns[..compacted_count] {
                 summary_lines.push(format!(
                     "[Turn {} ({}x{}, ntp_ms={}): {} -> {}]",
@@ -781,13 +875,19 @@ impl CuaConversationHistory {
         });
         self.pending_task_transition_notice = None;
 
-        // Drop base64 JPEGs older than `K - 1` retained history slots so memory stays bounded.
+        // Turns older than the `K - 1` full slots are sent only as one-line summaries, so
+        // replace their full payloads to free the allocations (`clear` would keep them).
+        const MAX_COMPACTED_TURNS: usize = 12;
         let keep_prev_images = self.sliding_window_images.saturating_sub(1);
-        if self.turns.len() > keep_prev_images {
-            let evict_end = self.turns.len() - keep_prev_images;
-            for old in &mut self.turns[..evict_end] {
-                old.image_data_url = None;
-            }
+        let compacted_count = self.turns.len().saturating_sub(keep_prev_images);
+        if let Some(old) = self.turns[..compacted_count].last_mut() {
+            old.user_prompt_text = String::new();
+            old.assistant_commands = String::new();
+            old.image_data_url = None;
+        }
+        while self.turns.len() > MAX_COMPACTED_TURNS.saturating_add(keep_prev_images) {
+            let turn = self.turns.remove(0);
+            self.rolled.push(&turn);
         }
     }
 }
@@ -1213,6 +1313,117 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[test]
+    fn rolling_history_bounds_old_turns_without_losing_recent_state() {
+        let mut history = CuaConversationHistory::new("current objective", 2);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        for n in 1..=40 {
+            let (prompt, image, _) = history.build_messages(&frame);
+            let outcome = if n == 2 { "dispatched" } else { "completed (1/1 succeeded)" };
+            history.record_completed_turn(&frame, prompt, image, format!("text marker-{n:02}"), outcome);
+        }
+        assert!(history.turns.len() <= 13);
+        assert_eq!(history.next_turn_index(), 41);
+        let (prompt, _, messages) = history.build_messages(&frame);
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(prompt.contains("current objective"));
+        assert!(wire.contains("marker-02 -> dispatched"));
+        assert!(!wire.contains("marker-01"));
+        assert!(wire.contains("marker-40"));
+        assert_eq!(count_images_in_messages(&messages), 2);
+    }
+
+    #[test]
+    fn rolling_history_k1_bounds_uncertain_summaries_and_settles_notices() {
+        let notices = [EMPTY_REPLY_NOTICE, UNACTED_FINISH_NOTICE, REPLY_CUT_OFF_NOTICE];
+        let mut history = CuaConversationHistory::new("first objective", 1);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        for n in 1..=40 {
+            let (prompt, image, _) = history.build_messages(&frame);
+            let outcome = format!("dispatched; {INTERRUPTED_OUTCOME}; {}", notices[n % notices.len()]);
+            history.record_completed_turn(&frame, prompt, image, format!("text marker-{n:02}"), outcome);
+        }
+        assert_eq!(history.turns.len(), 12);
+        assert_eq!(history.next_turn_index(), 41);
+
+        // Every outcome is uncertain, so the summary is exactly 4 rolled + 12 recent turns.
+        let (_, _, messages) = history.build_messages(&frame);
+        let summary = messages[1]["content"].as_str().unwrap();
+        assert_eq!(summary.matches("text marker-").count(), 16);
+        assert_eq!(summary.matches("-> dispatched").count(), 16);
+        for n in 29..=40 {
+            assert!(summary.contains(&format!("marker-{n:02}")), "recent turn {n} was lost");
+        }
+        assert_eq!(count_images_in_messages(&messages), 1);
+
+        history.start_next_task_preserving_context("second objective", "completed");
+        let (prompt, image, messages) = history.build_messages(&frame);
+        let wire = serde_json::to_string(&messages).unwrap();
+        for notice in notices {
+            // The opening clause also catches a notice that was shortened when it was rolled up.
+            let opening = notice.split([',', ':']).next().unwrap();
+            assert!(!wire.contains(opening), "stale notice reached the new goal: {opening}");
+        }
+        let summary = messages[1]["content"].as_str().unwrap();
+        assert_eq!(summary.matches("-> dispatched").count(), 16);
+        assert!(!wire.contains("and retry"));
+        assert!(summary.contains("effects uncertain, do not replay"));
+        assert!(prompt.contains("Task Goal: second objective"));
+        assert!(prompt.contains("[New User Request in Ongoing Session"));
+
+        // The task transition is announced once, on the first turn of the new goal only.
+        history.record_completed_turn(&frame, prompt, image, "text marker-41".into(), "completed (1/1 succeeded)");
+        let (_, _, messages) = history.build_messages(&frame);
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(!wire.contains("[New User Request in Ongoing Session"));
+        assert!(wire.contains("marker-41"));
+    }
+
+    #[test]
+    fn rolling_history_k3_releases_compacted_payloads_and_keeps_retry_cache() {
+        let mut history = CuaConversationHistory::new("current objective", 3);
+        let frame = |n: u8| CuaFrameInput {
+            width: 16,
+            height: 16,
+            capture_ntp_ms: i64::from(n),
+            jpeg_bytes: vec![n; 3],
+        };
+        let mut sent = Vec::new();
+        for n in 1..=3 {
+            let live = frame(n);
+            let (prompt, image, _) = history.build_messages(&live);
+            sent.push((prompt.clone(), image.clone()));
+            history.record_completed_turn(&live, prompt, image, format!("move{n},{n}\nclick left"), "completed");
+        }
+
+        let compacted = &history.turns[0];
+        assert_eq!(compacted.user_prompt_text.capacity(), 0, "full prompt is still allocated");
+        assert_eq!(compacted.assistant_commands.capacity(), 0, "full reply is still allocated");
+        assert!(compacted.image_data_url.is_none());
+        assert_eq!(compacted.compact_commands, "move1,1 / click left");
+        for (turn, (prompt, image)) in history.turns[1..].iter().zip(&sent[1..]) {
+            assert_eq!(&turn.user_prompt_text, prompt);
+            assert_eq!(turn.image_data_url.as_ref(), Some(image));
+            assert!(turn.assistant_commands.ends_with("\nclick left"));
+        }
+
+        let (_, _, first) = history.build_messages(&frame(4));
+        let rebuilds = history.prefix_rebuild_count();
+        let (_, _, retry) = history.build_messages(&frame(5));
+        assert_eq!(history.prefix_rebuild_count(), rebuilds, "a fresh-frame retry must hit the cache");
+        let prefix_len = first.len() - 1;
+        assert_eq!(retry.len(), first.len());
+        assert_eq!(&first[..prefix_len], &retry[..prefix_len]);
+        assert_ne!(first[prefix_len], retry[prefix_len]);
+
+        // Two prior images plus the live one.
+        assert_eq!(count_images_in_messages(&retry[..prefix_len]), 2);
+        assert_eq!(count_images_in_messages(&retry), 3);
+        let wire = serde_json::to_string(&retry).unwrap();
+        assert!(wire.contains("[Turn 1 (16x16, ntp_ms=1): move1,1 / click left -> completed]"));
+        assert!(!wire.contains(&sent[0].1), "the compacted image was sent again");
     }
 
     #[test]
