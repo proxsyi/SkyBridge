@@ -72,6 +72,7 @@ impl RealtimeClient {
             ..CuaTurnTelemetry::default()
         };
         let mut accumulated = String::with_capacity(256);
+        let mut text_done = false;
 
         // Turn numbers repeat across tasks and retries, but the socket outlives both.
         let tag = uuid::Uuid::new_v4().to_string();
@@ -99,6 +100,20 @@ impl RealtimeClient {
                 received.map_err(|_| anyhow!("CUA Realtime stream ended before the reply did"))?;
 
             match event.get("type").and_then(Value::as_str) {
+                Some("response.output_text.delta" | "response.output_text.done") if text_done => {
+                    bail!("CUA Realtime text continued after it was final")
+                }
+                // The deltas already delivered this text, so it is only checked here.
+                Some("response.output_text.done") => {
+                    let text = event
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .context("CUA Realtime final text event has no text")?;
+                    if text != accumulated {
+                        bail!("CUA Realtime final text does not match the streamed text");
+                    }
+                    text_done = true;
+                }
                 Some("response.output_text.delta") => {
                     let delta = event
                         .get("delta")
@@ -124,7 +139,9 @@ impl RealtimeClient {
                 Some("response.done") => {
                     record_usage(&event, &mut telemetry);
                     match event.pointer("/response/status").and_then(Value::as_str) {
-                        Some("completed") => {}
+                        Some("completed") => {
+                            realtime_wire::validate_output(&event, &accumulated)?;
+                        }
                         Some("incomplete") => telemetry.reply_cut_off = true,
                         // The caller did not cancel, so this must not look like a clean preemption.
                         Some("cancelled") => bail!("CUA Realtime provider cancelled the response"),

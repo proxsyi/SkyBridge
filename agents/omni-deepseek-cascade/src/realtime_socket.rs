@@ -207,7 +207,7 @@ impl Inner {
 }
 
 impl Feed {
-    /// Returns the next text delta or the final `response.done`.
+    /// Returns the next text delta, the end of the text or the final `response.done`.
     pub(crate) async fn recv(&mut self) -> Result<Value> {
         match self.events.recv().await {
             Some((bytes, event)) => {
@@ -281,6 +281,8 @@ struct Entry {
     response_id: Option<String>,
     seen: std::collections::HashSet<String>,
     item: Option<String>,
+    /// Set by `response.output_text.done`; any later text event is invalid.
+    text_ended: bool,
     /// `None` once the feed is dropped or failed; later events are discarded.
     events: Option<mpsc::Sender<(usize, Value)>>,
     shared: Arc<Shared>,
@@ -358,6 +360,7 @@ impl Session {
                 response_id: None,
                 seen: Default::default(),
                 item: None,
+                text_ended: false,
                 events: Some(start.events),
                 shared: start.shared,
                 cancel_deadline: None,
@@ -421,21 +424,28 @@ impl Session {
         let event: Value = serde_json::from_str(text).map_err(|_| MALFORMED)?;
         match event["type"].as_str() {
             Some("response.created") => self.created(&event["response"]),
-            Some("response.output_text.delta") => {
+            Some(kind @ ("response.output_text.delta" | "response.output_text.done")) => {
+                let ends = kind == "response.output_text.done";
+                let field = if ends { "text" } else { "delta" };
                 let Some(tag) = self.owner(&event["response_id"]) else {
                     let id = valid_id(&event["response_id"]).ok_or(MALFORMED)?;
                     return if self.finished.iter().any(|old| old == id) { Ok(()) } else { Err(AMBIGUOUS) };
                 };
-                let item = valid_id(&event["item_id"]).ok_or(MALFORMED)?;
-                let id = valid_id(&event["event_id"]).ok_or(MALFORMED)?;
                 let entry = self.active.get_mut(&tag).ok_or(AMBIGUOUS)?;
                 if entry.events.is_none() { return Ok(()); }
-                if entry.seen.len() >= 16384 || !entry.seen.insert(id.to_owned())
+                let (Some(item), Some(id)) =
+                    (valid_id(&event["item_id"]), valid_id(&event["event_id"]))
+                else {
+                    return self.fail(&tag, MALFORMED);
+                };
+                if entry.text_ended
+                    || entry.seen.len() >= 16384 || !entry.seen.insert(id.to_owned())
                     || event["output_index"] != 0 || event["content_index"] != 0
                     || entry.item.get_or_insert_with(|| item.to_owned()) != item
-                    || !event["delta"].is_string() {
+                    || !event[field].is_string() {
                     return self.fail(&tag, MALFORMED);
                 }
+                entry.text_ended = ends;
                 self.deliver(&tag, text.len(), event)
             }
             Some("response.done") => {
@@ -455,7 +465,15 @@ impl Session {
                             self.commands.close();
                         }
                     }
-                    if !entry.offer(text.len(), event) {
+                    // Streamed text is always output 0, so the final item there must match it.
+                    let final_item = event.pointer("/response/output/0/id");
+                    let mismatched = entry.item.as_deref().is_some_and(|item| {
+                        final_item.and_then(valid_id) != Some(item)
+                            && event["response"]["status"] == "completed"
+                    });
+                    if mismatched {
+                        let _ = entry.shared.failure.set(MALFORMED);
+                    } else if !entry.offer(text.len(), event) {
                         let _ = entry.shared.failure.set(OVERFLOW);
                     }
                 }

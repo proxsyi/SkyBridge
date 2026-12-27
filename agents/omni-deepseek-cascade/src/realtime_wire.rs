@@ -56,6 +56,50 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
     }))
 }
 
+/// Check that a completed `response.done` holds one assistant text message, and that its text
+/// is exactly what the deltas added up to.
+pub(crate) fn validate_output(event: &Value, accumulated: &str) -> Result<()> {
+    let is = |value: &Value, key: &str, expected: &str| {
+        value.get(key).and_then(Value::as_str) == Some(expected)
+    };
+
+    let response = event
+        .get("response")
+        .filter(|response| is(event, "type", "response.done") && is(response, "status", "completed"))
+        .context("realtime event is not a completed response")?;
+    let Some([message]) = response
+        .get("output")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        bail!("realtime response does not have exactly one output item");
+    };
+    if !is(message, "type", "message")
+        || !is(message, "role", "assistant")
+        || !is(message, "status", "completed")
+    {
+        bail!("realtime output item is not a completed assistant message");
+    }
+    let Some([part]) = message
+        .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        bail!("realtime output message does not have exactly one content part");
+    };
+    if !is(part, "type", "output_text") {
+        bail!("realtime output content part is not text");
+    }
+    let text = part
+        .get("text")
+        .and_then(Value::as_str)
+        .context("realtime output text part has no text")?;
+    if text != accumulated {
+        bail!("realtime output text does not match the streamed text");
+    }
+    Ok(())
+}
+
 fn plain_text(content: Value) -> Result<String> {
     match content {
         Value::String(text) => Ok(text),
