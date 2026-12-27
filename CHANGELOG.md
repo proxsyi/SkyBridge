@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject conflicting batch numbers as action evidence and keep release cleanup armed after an unrelated skip. Legacy replies without a batch number still match ordinary actions by ID.
+
 - Stop rather than retry when the client omits an action result or the receipt deadline expires. Allow 12 seconds for receipts so a lost connection can cancel the task first.
 - Stop without retrying when an action receipt has a contradictory cancellation or a non-stale code without a status.
 - Report an unverified result instead of success when the model repeats `finish` with no confirmed action and no independent evidence.

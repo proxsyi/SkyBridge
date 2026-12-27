@@ -1440,16 +1440,21 @@ async fn handle_datachannel_message(
             }) {
                 inner.input_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            *inner.last_held_modifiers.lock().await = held_modifiers.clone();
-            forget_skipped_press(&mut inner.open_press.lock().unwrap(), &results);
             let mut effective_batch_seq = batch_seq;
             {
+                let mut held = inner.last_held_modifiers.lock().await;
+                if !held_modifiers.is_empty() {
+                    held.clone_from(&held_modifiers);
+                }
                 let mut pending = inner.pending_batches.lock().await;
                 let matched_seq = if batch_seq != 0 && pending.contains_key(&batch_seq) {
                     Some(batch_seq)
                 } else {
                     pending
                         .iter()
+                        // Only legacy peers omit the sequence. A conflicting
+                        // sequence may invalidate strict text, never confirm it.
+                        .filter(|(_, waiter)| batch_seq == 0 || waiter.strict_text)
                         .find(|(_, waiter)| {
                             results.iter().any(|r| {
                                 waiter
@@ -1462,7 +1467,9 @@ async fn handle_datachannel_message(
                 };
 
                 if let Some(seq) = matched_seq {
-                    effective_batch_seq = seq;
+                    if batch_seq == 0 {
+                        effective_batch_seq = seq;
+                    }
                     // Never merge duplicates or fall back to ID-only matching
                     // for a receipt that could authorize a subsequent send.
                     if pending.get(&seq).is_some_and(|waiter| {
@@ -1474,6 +1481,16 @@ async fn handle_datachannel_message(
                         pending.remove(&seq);
                     }
                     let should_complete = if let Some(waiter) = pending.get_mut(&seq) {
+                        // Unrelated receipts cannot cancel cleanup for an open press.
+                        if results.iter().any(|item| waiter.expected_ids.contains(&item.command_id)) {
+                            if held_modifiers.is_empty() {
+                                held.clear();
+                            }
+                            let mut press = inner.open_press.lock().unwrap();
+                            if press.as_ref().is_some_and(|id| waiter.expected_ids.contains(id)) {
+                                forget_skipped_press(&mut press, &results);
+                            }
+                        }
                         if let Some(times) = &waiter.times {
                             let _ = times.result.set(Instant::now());
                         }
@@ -2777,6 +2794,48 @@ mod session_end_tests {
         assert_eq!(summary.results.len(), 1);
         assert!(!summary.ran_action && !summary.skipped_or_failed_action);
         assert!(summary.uncertain_action);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn receipt_batch_correlation_rejects_wrong_sequence_but_accepts_legacy_id() {
+        let (inner, mut writes, turn) = local_task("Move the pointer").await;
+        let mut step = turn(10);
+        assert_eq!(step.push_delta("move 100,200\n").await.unwrap(), 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let id = packet["updates"][0]["command_id"].as_str().unwrap();
+        let seq = packet["batch_seq"].as_u64().unwrap();
+        text_result(&inner, &serde_json::json!({"batch_seq": seq + 1}), id).await;
+        assert!(inner.pending_batches.lock().await.contains_key(&seq));
+        text_result(&inner, &serde_json::json!({"batch_seq": 0}), id).await;
+        let summary = step.finish_with_timeout(Duration::from_millis(100)).await.unwrap();
+        assert!(summary.ran_action && !summary.uncertain_action);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn receipt_batch_correlation_wrong_skip_cannot_disarm_release() {
+        let (inner, mut writes, turn) = local_task("Hold w").await;
+        let mut step = turn(10);
+        step.push_delta("hold w\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            mpsc::unbounded_channel().0,
+            SessionHandle { inner: inner.clone() },
+        ));
+        let result = serde_json::json!({
+            "type": "computer.command.results",
+            "batch_seq": packet["batch_seq"].as_u64().unwrap() + 1,
+            "results": [{"command_id": packet["updates"][0]["command_id"], "status": "skipped"}]
+        });
+        handle_datachannel_message(&inner, &handler, DataChannelMessage {
+            is_string: true,
+            data: result.to_string().into_bytes().into(),
+        }).await.unwrap();
+        assert!(inner.open_press.lock().unwrap().is_some());
+        step.abort().await.unwrap();
+        let cleanup: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(cleanup["updates"][0]["command"]["type"], "computer.release");
         inner.close_connection().await;
     }
 
