@@ -3138,6 +3138,7 @@ while (read(STDIN, my $head, 9) == 9) {
     /// Holds a stop decision open while the client interrupts key presses.
     #[derive(Default)]
     struct StopRace {
+        latest_prompt: std::sync::Mutex<String>,
         classifying: tokio::sync::Notify,
         release: tokio::sync::Notify,
         presses: AtomicUsize,
@@ -3242,6 +3243,7 @@ while (read(STDIN, my $head, 9) == 9) {
             let mock_addr = mock.local_addr().unwrap();
             let goals = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let seen = goals.clone();
+            let capture = race.clone();
             let app = Router::new().route(
                 "/v1/chat/completions",
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -3249,6 +3251,9 @@ while (read(STDIN, my $head, 9) == 9) {
                         ["text"]
                         .as_str()
                         .unwrap();
+                    if let Some(race) = &capture {
+                        *race.latest_prompt.lock().unwrap() = prompt.to_owned();
+                    }
                     let (_, goal) = prompt.split_once("Task Goal: ").unwrap();
                     let goal = goal.lines().next().unwrap().to_owned();
                     let nth = {
@@ -3538,6 +3543,12 @@ while (read(STDIN, my $head, 9) == 9) {
         // Leave time for a wrong start to show up.
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(session.goals(), [GOAL, GOAL], "nothing may start");
+
+        // A new request must see the last uncertain effect, not just the earlier retry.
+        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
+        session.wait_for("the fresh request", |s| s.goals().len() == 3).await;
+        let prompt = race.latest_prompt.lock().unwrap().clone();
+        assert!(prompt.contains("[Turn 2: press f1 -> interrupted by physical input; effects uncertain, do not replay]"), "{prompt}");
         session.close().await;
     }
 
