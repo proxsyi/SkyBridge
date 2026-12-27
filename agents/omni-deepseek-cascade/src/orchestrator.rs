@@ -1802,6 +1802,22 @@ impl SessionOrchestrator {
                 }
                 consecutive_interrupted_turns += 1;
                 let _ = self.handle.mark_nack_fence();
+                // Keep the receipt even when this interruption triggers a hold. Cleanup
+                // may await the peer; never hold the state lock across that wait.
+                {
+                    let mut st = self.state.lock().await;
+                    if st.generation_epoch == epoch {
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.record_completed_turn(
+                                &cua_frame,
+                                user_prompt,
+                                data_url,
+                                raw_content,
+                                crate::cua_client::INTERRUPTED_OUTCOME,
+                            );
+                        }
+                    }
+                }
                 let _ = cleanup.await;
                 if consecutive_interrupted_turns >= 2 {
                     let stopped = self
@@ -1835,15 +1851,6 @@ impl SessionOrchestrator {
                     }
                     if let Some(task) = st.current_task.as_mut() {
                         task.last_turn_ntp_ms = Some(post_nack_ntp_ms);
-                    }
-                    if let Some(history) = st.cua_history.as_mut() {
-                        history.record_completed_turn(
-                            &cua_frame,
-                            user_prompt,
-                            data_url,
-                            raw_content,
-                            crate::cua_client::INTERRUPTED_OUTCOME,
-                        );
                     }
                 }
                 tokio::select! {

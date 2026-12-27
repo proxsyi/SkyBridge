@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retain the most recent interrupted command outcome when repeated interruptions put work on hold.
+
 - Keep pending spoken stops effective when interrupted commands pause work, without letting older speech resume it.
 
 - Warn when a model stream fails after command delivery and carry uncertain effects into the next request without replaying the failed turn.
