@@ -992,6 +992,23 @@ impl CuaConversationHistory {
             self.rolled.push(&turn);
         }
     }
+
+    /// Record a turn whose stream failed after commands may already have been dispatched.
+    /// Takes no provider output, so partial commands never enter the history.
+    pub(crate) fn record_interrupted_dispatch(
+        &mut self,
+        frame: &CuaFrameInput,
+        user_prompt: String,
+        data_url: String,
+    ) {
+        self.record_completed_turn(
+            frame,
+            user_prompt,
+            data_url,
+            "# interrupted stream".to_owned(),
+            "Stream failed after dispatch; effects uncertain, do not replay.",
+        );
+    }
 }
 
 fn sanitize_assistant_history(raw: &str) -> String {
