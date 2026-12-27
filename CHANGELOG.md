@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Warn the next model request about possible effects when a new instruction interrupts a dispatched turn before its outcome is recorded.
+
 - Stop retrying ambiguous HTTP sends to OpenAI-compatible and Anthropic model endpoints when the provider may already have accepted the request.
 
 - Warn when actions may already have taken effect before a model timeout, while preserving the timeout reason and native failure code.
