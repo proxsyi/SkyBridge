@@ -43,8 +43,8 @@ async fn concurrent_turns() {
     ]);
     let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
 
-    let first_cancel = CancellationToken::new();
-    let (first, mut first_deltas) = start_turn(&client, 1, "goal-one", first_cancel.clone());
+    let CuaClient::Realtime(realtime) = client.clone() else { unreachable!() };
+    let warm = tokio::spawn(async move { realtime.preconnect().await });
     let (stream, _) = listener.accept().await.unwrap();
     let mut uri = String::new();
     let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
@@ -54,6 +54,10 @@ async fn concurrent_turns() {
     .await
     .unwrap();
     assert_eq!(uri, "/realtime?model=fixture");
+    warm.await.unwrap().unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(50), socket.next()).await.is_err());
+    let first_cancel = CancellationToken::new();
+    let (first, mut first_deltas) = start_turn(&client, 1, "goal-one", first_cancel.clone());
 
     let first_tag = expect_create(&mut socket, &listener, "goal-one").await;
     send(&mut socket, created("resp_first", &first_tag)).await;

@@ -418,7 +418,18 @@ impl SpeechOrder {
     }
 }
 
+/// Opening the Realtime connection ahead of the first turn. Dropping it stops the attempt.
+struct PreconnectJob(tokio::task::JoinHandle<()>);
+
+impl Drop for PreconnectJob {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct OrchestratorState {
+    /// Set at most once, by the first `SessionReady`. Cleared on close.
+    preconnect: Option<PreconnectJob>,
     speech_order: SpeechOrder,
     /// Cancelled and replaced whenever speech that is not an instruction yet must be dropped.
     undecided_speech: CancellationToken,
@@ -743,6 +754,7 @@ impl SessionOrchestrator {
             }),
             run_start: Mutex::new(()),
             state: Mutex::new(OrchestratorState {
+                preconnect: None,
                 speech_order: SpeechOrder::default(),
                 undecided_speech: CancellationToken::new(),
                 speech_epoch_floor: 0,
@@ -855,6 +867,7 @@ impl SessionOrchestrator {
             }
             if matches!(reason, PreemptReason::SessionClosed) {
                 st.closed = true;
+                st.preconnect = None;
             }
             if st.closed || next_lifecycle == Some(TrackedTaskLifecycle::Cancelled) {
                 st.queue.clear();
@@ -2808,6 +2821,14 @@ impl SessionOrchestrator {
                         return Ok(());
                     }
                     st.session_ready = true;
+                    if let CuaClient::Realtime(client) = &self.cua {
+                        if std::env::var("SKY_BRIDGE_REALTIME_PRECONNECT")
+                            .is_ok_and(|value| value == "1")
+                        {
+                            // Never awaited: the first turn must not wait for the handshake here.
+                            st.preconnect = Some(PreconnectJob(client.start_preconnect()));
+                        }
+                    }
                     (st.pending_bootstrap_prompt.take(), st.generation_epoch)
                 };
                 if let Some((text, submission_id)) = bootstrap_prompt {

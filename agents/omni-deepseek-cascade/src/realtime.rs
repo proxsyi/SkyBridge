@@ -12,9 +12,14 @@ use crate::realtime_socket::Hub;
 use crate::realtime_wire;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+/// Includes any wait for a handshake another caller already started.
+const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Clones share one socket.
 #[derive(Clone)]
@@ -45,6 +50,22 @@ impl RealtimeClient {
 
     pub fn endpoint_url(&self) -> &str {
         &self.endpoint_url
+    }
+
+    /// Opens the shared socket without sending a model request.
+    pub(crate) async fn preconnect(&self) -> Result<()> {
+        self.hub.preconnect().await
+    }
+
+    /// Makes one bounded attempt in the background. On failure the next turn connects as usual.
+    pub(crate) fn start_preconnect(&self) -> JoinHandle<()> {
+        let client = self.clone();
+        tokio::spawn(async move {
+            match timeout(PRECONNECT_TIMEOUT, client.preconnect()).await {
+                Ok(Ok(())) => debug!("CUA Realtime preconnect succeeded"),
+                _ => debug!("CUA Realtime preconnect failed"),
+            }
+        })
     }
 
     /// Makes one request and never asks for a retry. Realtime requests have no thinking control,

@@ -108,6 +108,13 @@ impl Hub {
         }
     }
 
+    /// Opens the shared socket if none is open. Sends no request, and a
+    /// concurrent `start` waits for this handshake instead of opening another.
+    pub(crate) async fn preconnect(&self) -> Result<()> {
+        self.inner.connection().await?;
+        Ok(())
+    }
+
     pub(crate) async fn start(&self, tag: String, request: Value) -> Result<Feed> {
         let text = serde_json::to_string(&request)
             .map_err(|_| anyhow!("Realtime request could not be encoded"))?;

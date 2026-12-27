@@ -4,9 +4,11 @@
 
 For a compatible Realtime server, pass `--provider openai-compatible --cua-base-url wss://host/v1/realtime --cua-model MODEL`. Use the full socket path without credentials, query or fragment. The agent adds the model query parameter and uses the optional provider key as a bearer token. Plain `ws://` is restricted to loopback IPs. HTTP endpoints keep using Chat Completions.
 
-Each Skydive session opens its own connection on demand. Speech routing can request text while action output is still streaming. Requests use `response.create` with `conversation: none`, text output, no tools, and a unique `metadata.turn` echoed on creation and completion. The provider must support concurrent out-of-band responses, identified text deltas and targeted `response.cancel`. Local cancellation does not wait for acknowledgement. A lost connection fails outstanding work without replay; a fresh request may reconnect.
+By default, each Skydive session opens its own connection on demand. Speech routing can request text while action output is still streaming. Requests use `response.create` with `conversation: none`, text output, no tools, and a unique `metadata.turn` echoed on creation and completion. The provider must support concurrent out-of-band responses, identified text deltas and targeted `response.cancel`. Local cancellation does not wait for acknowledgement. A lost connection fails outstanding work without replay; a fresh request may reconnect.
 
 History, feedback and still images travel with each request. The socket does not retain conversation state or stream raw microphone audio. This mode does not implement a thinking switch. Guardian is off by default and can be enabled with [a separate review socket](#guardian-over-realtime). `--check-model` checks one image and command reply, not interruption or concurrency.
+
+To open the primary Realtime connection when a session becomes ready instead of on the first request, set `SKY_BRIDGE_REALTIME_PRECONNECT=1` in the agent's process environment. It is off by default. Later requests share that connection. The handshake sends the endpoint your model name and any configured credentials, and the provider may charge for the open session even if you never make a request. Preconnecting sends no inference request, screenshots, audio or other media. It does not open the Guardian socket, and it does not guarantee faster or more reliable responses.
 
 ### Realtime from the menu app
 
