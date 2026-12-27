@@ -1,5 +1,5 @@
 use crate::config::{AgentServerConfig, CliArgs};
-use crate::cua_client::{CuaClient, CuaFrameInput, CuaStreamOutcome, FnDeltaSink};
+use crate::cua_client::{CuaClient, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -57,7 +57,9 @@ async fn concurrent_turns() {
     warm.await.unwrap().unwrap();
     assert!(tokio::time::timeout(Duration::from_millis(50), socket.next()).await.is_err());
     let first_cancel = CancellationToken::new();
-    let (first, mut first_deltas) = start_turn(&client, 1, "goal-one", first_cancel.clone());
+    let (resume, blocked) = tokio::sync::oneshot::channel();
+    let (first, mut first_deltas) =
+        start_turn_with_sink(&client, 1, "goal-one", first_cancel.clone(), Some(blocked));
 
     let first_tag = expect_create(&mut socket, &listener, "goal-one").await;
     send(&mut socket, created("resp_first", &first_tag)).await;
@@ -73,9 +75,15 @@ async fn concurrent_turns() {
     send(&mut socket, created("resp_second", &second_tag)).await;
 
     first_cancel.cancel();
-    let cancel = next_event(&mut socket, &listener).await;
+    let cancel = tokio::time::timeout(Duration::from_secs(2), next_event(&mut socket, &listener))
+        .await
+        .expect("blocked delta sink prevented targeted cancellation");
     assert_eq!(cancel["type"], "response.cancel");
     assert_eq!(cancel["response_id"], "resp_first");
+    // Cancelling the provider must not drop an in-progress native write.
+    assert!(!first.is_finished());
+    resume.send(()).expect("pending delivery was dropped");
+    assert_eq!(first_deltas.recv().await.as_deref(), Some("delivery completed"));
     // The server has not confirmed the cancellation, and the turn must not wait for it.
     let CuaStreamOutcome::Cancelled {
         partial_content,
@@ -117,6 +125,33 @@ fn start_turn(
     goal: &'static str,
     cancel: CancellationToken,
 ) -> (Turn, mpsc::UnboundedReceiver<String>) {
+    start_turn_with_sink(client, index, goal, cancel, None)
+}
+
+struct TestSink {
+    sender: mpsc::UnboundedSender<String>,
+    blocked: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+#[async_trait::async_trait]
+impl CuaDeltaSink for TestSink {
+    async fn on_delta(&mut self, text: &str) -> anyhow::Result<()> {
+        self.sender.send(text.to_owned())?;
+        if let Some(resume) = self.blocked.take() {
+            resume.await?;
+            self.sender.send("delivery completed".to_owned())?;
+        }
+        Ok(())
+    }
+}
+
+fn start_turn_with_sink(
+    client: &CuaClient,
+    index: usize,
+    goal: &'static str,
+    cancel: CancellationToken,
+    blocked: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (Turn, mpsc::UnboundedReceiver<String>) {
     let client = client.clone();
     let (sender, receiver) = mpsc::unbounded_channel();
     let turn = tokio::spawn(async move {
@@ -126,10 +161,7 @@ fn start_turn(
             capture_ntp_ms: 1,
             jpeg_bytes: vec![],
         };
-        let mut sink = FnDeltaSink(move |text: &str| -> anyhow::Result<()> {
-            sender.send(text.to_owned())?;
-            Ok(())
-        });
+        let mut sink = TestSink { sender, blocked };
         let messages = vec![json!({"role": "user", "content": goal})];
         client
             .stream_turn_with_thinking(index, &frame, messages, false, cancel, &mut sink)
