@@ -169,11 +169,14 @@ impl DeepSeekCuaClient {
         let max_tokens = if enable_thinking && supports_thinking { 2048 } else { 512 };
         let mut body = json!({
             "model": self.model,
-            "messages": messages,
+            "messages": null,
             "stream": true,
             "temperature": 0.0,
             "max_tokens": max_tokens
         });
+        // `json!` serializes interpolated values by reference, which would copy owned
+        // screenshots. Fill the placeholder by move; its slot keeps the key order.
+        body["messages"] = Value::Array(messages);
         match self.vendor {
             OpenAiCompatVendor::DashScope => {
                 body["enable_thinking"] = json!(enable_thinking);
@@ -624,6 +627,26 @@ mod tests {
     use crate::cua_client::FnDeltaSink;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn vision_envelope_preserves_http_image_storage() {
+        let client = DeepSeekCuaClient::with_vendor(
+            "http://127.0.0.1:9/v1/chat/completions".into(),
+            Default::default(),
+            "local".into(),
+            OpenAiCompatVendor::Generic,
+        ).unwrap();
+        let url = format!("data:image/jpeg;base64,{}", "AAAA".repeat(8192));
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":url}}
+        ]})];
+        let expected = json!({"model":"local","messages":messages,"stream":true,
+            "temperature":0.0,"max_tokens":512});
+        let original = messages[0]["content"][0]["image_url"]["url"].as_str().unwrap().as_ptr();
+        let body = client.build_request_body(messages);
+        assert_eq!(body.to_string(), expected.to_string());
+        assert_eq!(body["messages"][0]["content"][0]["image_url"]["url"].as_str().unwrap().as_ptr(), original);
+    }
 
     #[test]
     fn request_body_respects_vendor_specific_thinking_controls() {

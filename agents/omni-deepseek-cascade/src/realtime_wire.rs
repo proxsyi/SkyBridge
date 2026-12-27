@@ -24,11 +24,12 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
             .context("realtime message has no role")?;
         match role {
             "system" => instructions.push(plain_text(content)?),
-            "user" => input.push(json!({
-                "type": "message",
-                "role": "user",
-                "content": user_content(content)?,
-            })),
+            "user" => {
+                // `json!` copies interpolated values, so the content is moved in afterwards.
+                let mut item = json!({ "type": "message", "role": "user", "content": null });
+                item["content"] = Value::Array(user_content(content)?);
+                input.push(item);
+            }
             "assistant" => input.push(json!({
                 "type": "message",
                 "role": "assistant",
@@ -41,7 +42,7 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
         bail!("realtime request has no input");
     }
 
-    Ok(json!({
+    let mut event = json!({
         "type": "response.create",
         "event_id": tag,
         "response": {
@@ -51,9 +52,11 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
             "tools": [],
             // Always sent, so the session's default instructions never apply.
             "instructions": instructions.join("\n\n"),
-            "input": input,
+            "input": null,
         },
-    }))
+    });
+    event["response"]["input"] = Value::Array(input);
+    Ok(event)
 }
 
 /// Check that a completed `response.done` holds one assistant text message, and that its text
@@ -116,18 +119,43 @@ fn user_content(content: Value) -> Result<Vec<Value>> {
     parts.into_iter().map(user_part).collect()
 }
 
-fn user_part(part: Value) -> Result<Value> {
+fn user_part(mut part: Value) -> Result<Value> {
     match part.get("type").and_then(Value::as_str) {
         Some("text") => match part.get("text").and_then(Value::as_str) {
             Some(text) => Ok(json!({ "type": "input_text", "text": text })),
             None => bail!("realtime text part has no text"),
         },
-        Some("image_url") => match part.pointer("/image_url/url").and_then(Value::as_str) {
-            Some(url) if url.starts_with(JPEG_DATA_URL) => {
-                Ok(json!({ "type": "input_image", "image_url": url }))
+        Some("image_url") => match part.pointer_mut("/image_url/url") {
+            Some(url) if url.as_str().is_some_and(|url| url.starts_with(JPEG_DATA_URL)) => {
+                let mut item = json!({ "type": "input_image", "image_url": null });
+                item["image_url"] = url.take();
+                Ok(item)
             }
             _ => bail!("realtime image part is not JPEG data"),
         },
         _ => bail!("realtime user content part is not supported"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_envelope_preserves_realtime_image_storage() {
+        let url = format!("{JPEG_DATA_URL}{}", "AAAA".repeat(8192));
+        let messages = vec![json!({"role":"user","content":[
+            {"type":"image_url","image_url":{"url":url,"detail":"auto"},"extra":"discard"}
+        ]})];
+        let expected = json!({"type":"response.create","event_id":"turn","response":{
+            "conversation":"none","metadata":{"turn":"turn"},"output_modalities":["text"],
+            "tools":[],"instructions":"","input":[{"type":"message","role":"user",
+                "content":[{"type":"input_image","image_url":url}]}]
+        }});
+        let original = messages[0]["content"][0]["image_url"]["url"].as_str().unwrap().as_ptr();
+        let event = request(messages, "turn").unwrap();
+        assert_eq!(event.to_string(), expected.to_string());
+        let image = &event["response"]["input"][0]["content"][0]["image_url"];
+        assert_eq!(image.as_str().unwrap().as_ptr(), original);
     }
 }
