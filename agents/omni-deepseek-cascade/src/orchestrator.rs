@@ -824,7 +824,9 @@ impl SessionOrchestrator {
                     epoch: None,
                 };
             }
-            if drops_speech {
+            // A command interruption holds work, but is not newer user intent. Discard
+            // unfinished audio as before, while letting finalized stops resolve.
+            if drops_speech && !matches!(reason, PreemptReason::CommandInterrupted(_)) {
                 std::mem::take(&mut st.undecided_speech).cancel();
             }
             if let Some(task) = &st.current_task {
@@ -838,7 +840,7 @@ impl SessionOrchestrator {
             };
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
-                if matches!(reason, PreemptReason::InputNack) {
+                if matches!(reason, PreemptReason::InputNack | PreemptReason::CommandInterrupted(_)) {
                     st.stop_safe_transitions += 1;
                 }
             }
@@ -2473,7 +2475,14 @@ impl SessionOrchestrator {
             arrived,
             ..
         } = heard;
-        if !self.state.lock().await.speech_order.accept(utterance, intent) {
+        let accepted = {
+            let mut st = self.state.lock().await;
+            // A queued final can begin classification after the interruption and get a
+            // new decision fence. Its original audio epoch still cannot resume work.
+            let stops = matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything);
+            (epoch >= st.speech_epoch_floor || stops) && st.speech_order.accept(utterance, intent)
+        };
+        if !accepted {
             if intent != SpokenIntent::Ignore {
                 self.report_refusal(SPEECH_NOT_ROUTED).await;
             }
