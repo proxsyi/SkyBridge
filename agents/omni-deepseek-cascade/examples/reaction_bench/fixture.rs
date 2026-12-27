@@ -58,12 +58,14 @@ pub(super) fn limited(app: Router, path: &'static str, ticket: String, limit: us
 /// The model clicks `target` once, then finishes. `dirty` adds a wrong click before the hit and a
 /// duplicate after it.
 pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
-    anyhow::ensure!(
-        ["SKY_BRIDGE_NOTES_DIR", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-            .iter()
-            .all(|key| std::env::var_os(key).is_none()),
-        "unset SKY_BRIDGE_NOTES_DIR and HTTP/ALL proxy variables before running the offline fixture"
-    );
+    serve(script(target, dirty), "fixture").await
+}
+
+pub async fn local(port: std::num::NonZeroU16, model: &str) -> anyhow::Result<Server> {
+    serve(crate::relay::router(port, model)?, model).await
+}
+
+pub(super) fn script(target: (i32, i32), dirty: bool) -> Router {
     let hit = format!("move{},{}\nclick left\n", target.0, target.1);
     let actions = if dirty {
         format!("move16,16\nclick left\n{hit}{hit}")
@@ -71,7 +73,7 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         hit
     };
     let acted = Arc::new(AtomicBool::new(false));
-    let app = Router::new().route(
+    Router::new().route(
         "/v1/chat/completions",
         post(move || {
             let content = if acted.swap(true, Ordering::Relaxed) {
@@ -89,6 +91,23 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
                 )
             }
         }),
+    )
+}
+
+async fn serve(app: Router, name: &str) -> anyhow::Result<Server> {
+    anyhow::ensure!(
+        [
+            "SKY_BRIDGE_NOTES_DIR",
+            "SKY_BRIDGE_HTTP_METADATA_DIR",
+            "SKY_BRIDGE_CHANNEL_METADATA_DIR",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy"
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none()),
+        "unset SKY_BRIDGE_NOTES_DIR and metadata/proxy overrides before running the fixture"
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let model_addr = listener.local_addr()?;
@@ -104,7 +123,7 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         tasks: vec![model],
     };
 
-    let (router, _backend) = build_agent_router(AgentServerConfig {
+    let config = AgentServerConfig {
         host: Ipv4Addr::LOCALHOST.into(),
         port: 0,
         tls_cert: None,
@@ -115,7 +134,7 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         coordinate_space: CoordinateSpace::Pixels,
         dashscope_api_key: SecretApiKey::new(model_ticket),
         dashscope_http_url: format!("http://{model_addr}/v1/chat/completions"),
-        cua_model: "fixture".to_owned(),
+        cua_model: name.to_owned(),
         guardian: None,
         frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
         max_settle_ms: DEFAULT_MAX_SETTLE_MS,
@@ -126,7 +145,9 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         json_logs: false,
         trace_dir: None,
         trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
-    })?;
+    };
+    config.validate()?;
+    let (router, _backend) = build_agent_router(config)?;
     let router = limited(router, "/realtime/sd?dcid=0", server.ticket.clone(), 1);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     server.port = listener.local_addr()?.port();

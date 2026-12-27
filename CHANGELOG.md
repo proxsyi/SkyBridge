@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow an explicitly confirmed, keyless loopback vision model in the Rust reaction benchmark, limited to two local HTTP requests per trial.
+
 - Restrict the offline reaction fixture to one authenticated simulator admission and two authenticated scripted model requests per run.
 
 - Fail visual reaction scoring on rejected or unfinished simulator messages and report stale commands separately.
