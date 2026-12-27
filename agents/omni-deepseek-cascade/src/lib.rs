@@ -3237,6 +3237,10 @@ while (read(STDIN, my $head, 9) == 9) {
                         race.classifying.notified().await;
                         return SpokenIntent::Ignore;
                     }
+                    if input.transcript == "zq_late" {
+                        tokio::time::sleep(Duration::from_millis(3600)).await;
+                        return SpokenIntent::Instruction;
+                    }
                     if input.transcript == "zq_slow" {
                         if let Some(race) = &self.1 {
                             race.classifying.notify_one();
@@ -3544,6 +3548,35 @@ while (read(STDIN, my $head, 9) == 9) {
         session.close().await;
         assert!(stopped.is_ok(), "Stop Everything waited for the second classifier");
         assert_eq!(count, 3, "each final should be classified once");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_speech_cannot_start_a_task_after_its_deadline() {
+        // Idle routing is serial. The first decision consumes part of the second
+        // final's lifetime, but the second reply fits its own four-second timeout.
+        let session = SpokenQueue::start(&["zq_slow", "zq_late"], None, |_, _| None).await;
+        session.speak().await;
+        session.speak().await;
+        let mut refusals = 0;
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = session.sim.server_events_rx.lock().await;
+            while let Some(event) = events.recv().await {
+                if let ServerWireEvent::Error { error } = event {
+                    if error.code.as_deref() == Some("speech_not_routed") {
+                        refusals += 1;
+                        if refusals == 2 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }).await;
+        let goals = session.goals();
+        let decisions = session.decisions().len();
+        session.close().await;
+        assert!(goals.is_empty(), "expired speech started a task");
+        assert_eq!(decisions, 2);
+        assert_eq!(refusals, 2);
     }
 
     /// Nothing is left for a later continue.

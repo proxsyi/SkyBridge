@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject speech decisions five seconds after receiving the final transcript, including time spent waiting for locks, queueing and classification.
+
 - Keep Stop Everything responsive when the first of two overlapping speech decisions finishes and the second stalls.
 
 - Let a confirmed spoken Stop Everything interrupt active work while the preceding speech decision is still pending.

@@ -320,7 +320,7 @@ const MAX_QUEUED_INSTRUCTIONS: usize = 4;
 const MAX_UNDECIDED_SPEECH: usize = 4;
 /// Time for one decision, which is usually one short model request.
 const DECISION_TIMEOUT: Duration = Duration::from_secs(4);
-/// An utterance that waited longer than this for its turn may no longer match the screen.
+/// Total lifetime of a final, including queueing, classification and reclassification.
 const MAX_DECISION_WAIT: Duration = Duration::from_secs(5);
 /// A longer incomplete utterance is refused, never shortened.
 const MAX_PENDING_SPEECH_BYTES: usize = 4096;
@@ -691,6 +691,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
     }
 
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String) {
+        let arrived = Instant::now();
         let prepared = self.take_prepared(utterance).await;
         let Some(orch) = self.target.upgrade() else {
             return;
@@ -707,7 +708,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             utterance,
             epoch,
             text,
-            arrived: Instant::now(),
+            arrived,
             superseded,
             prepared,
         };
@@ -2579,9 +2580,14 @@ impl SessionOrchestrator {
             tokio::select! {
                 biased;
                 result = &mut lookahead => {
-                    if matches!(result.2, Some((SpokenIntent::StopEverything, _, _))) {
-                        pending.take();
-                        return self.apply_final(result, pending).await;
+                    if let Some((SpokenIntent::StopEverything, fence, _)) = &result.2 {
+                        // The stop may expire waiting for the state lock. Only an accepted
+                        // clear supersedes the head and any words it could still join.
+                        if self.accept_clear(&result.0, *fence).await {
+                            pending.take();
+                            return;
+                        }
+                        continue;
                     }
                     self.apply_routed(head.await, speculative, pending).await;
                     return self.apply_routed(result, true, pending).await;
@@ -2644,6 +2650,23 @@ impl SessionOrchestrator {
         }
     }
 
+    async fn accept_clear(&self, heard: &HeardInstruction, decided: DecisionFence) -> bool {
+        let accepted = {
+            let mut st = self.state.lock().await;
+            !heard.superseded.is_cancelled()
+                && decided.still_applies(&st, true)
+                && heard.arrived.elapsed() < MAX_DECISION_WAIT
+                && st.speech_order.accept(heard.utterance, SpokenIntent::StopEverything)
+        };
+        if accepted && self.stop_work(decided, TrackedTaskLifecycle::Cancelled).await {
+            return true;
+        }
+        if !heard.superseded.is_cancelled() {
+            self.report_refusal(SPEECH_NOT_ROUTED).await;
+        }
+        false
+    }
+
     async fn handle_spoken_instruction(
         self: &Arc<Self>,
         heard: HeardInstruction,
@@ -2651,6 +2674,10 @@ impl SessionOrchestrator {
         (mut intent, decided, key): SpeechDecision,
         pending: &mut Option<PendingSpeech>,
     ) -> Result<()> {
+        if intent == SpokenIntent::StopEverything {
+            self.accept_clear(&heard, decided).await;
+            return Ok(());
+        }
         let HeardInstruction {
             utterance,
             epoch,
@@ -2681,7 +2708,8 @@ impl SessionOrchestrator {
                     && arrived.elapsed() <= MAX_DECISION_WAIT
                     && decided.still_applies(&st, false)
                     && st.preview_key(utterance, epoch, &text) == key);
-            fresh_wait && intent != SpokenIntent::Join
+            // A decision can wait for the state lock after the classifier returns.
+            arrived.elapsed() < MAX_DECISION_WAIT && fresh_wait && intent != SpokenIntent::Join
                 && (epoch >= st.speech_epoch_floor || stops)
                 && st.speech_order.accept(utterance, intent)
         };
@@ -2698,11 +2726,7 @@ impl SessionOrchestrator {
                     .await;
                 return Ok(());
             }
-            SpokenIntent::StopEverything => {
-                self.stop_work(decided, TrackedTaskLifecycle::Cancelled)
-                    .await;
-                return Ok(());
-            }
+            SpokenIntent::StopEverything => unreachable!("clear handled before ordinary routing"),
             SpokenIntent::Continue => return self.continue_held_work(decided).await,
             // An unjoined `Join` was refused above.
             SpokenIntent::Ignore | SpokenIntent::Join => return Ok(()),
@@ -2957,13 +2981,16 @@ impl SessionOrchestrator {
             }
         };
         let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
-        let failure = if heard.arrived.elapsed() > MAX_DECISION_WAIT {
+        let deadline = heard.arrived + MAX_DECISION_WAIT;
+        let failure = if Instant::now() >= deadline {
             "waited_too_long"
         } else {
             tokio::select! {
                 biased;
                 _ = heard.superseded.cancelled() => return None,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => "waited_too_long",
                 decision = tokio::time::timeout(DECISION_TIMEOUT, decision) => match decision {
+                    Ok(Ok(Ok(_))) if Instant::now() >= deadline => "waited_too_long",
                     Ok(Ok(Ok(intent))) => return Some((intent, decided, key)),
                     Ok(Ok(Err(failure))) => failure,
                     Ok(Err(_)) => "panicked",
@@ -3041,13 +3068,14 @@ impl SessionOrchestrator {
     }
 
     /// `Suspended` holds the goal and the queue. `Cancelled` clears both.
-    async fn stop_work(&self, decided: DecisionFence, next: TrackedTaskLifecycle) {
+    async fn stop_work(&self, decided: DecisionFence, next: TrackedTaskLifecycle) -> bool {
         let stopped = self
             .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, Some(next))
             .await;
         if let Some(task_id) = stopped.task_id {
             self.show_task_stopped(task_id).await;
         }
+        stopped.epoch.is_some()
     }
 
     /// Shows a stopped task as ended in the app. A new instruction can start while the old task
