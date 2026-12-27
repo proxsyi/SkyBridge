@@ -3135,6 +3135,45 @@ while (read(STDIN, my $head, 9) == 9) {
         helper: std::path::PathBuf,
     }
 
+    /// Holds a stop decision open while the client interrupts key presses.
+    #[derive(Default)]
+    struct StopRace {
+        classifying: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        presses: AtomicUsize,
+    }
+
+    /// Interrupts every key press. The first one waits until the stop is being classified.
+    struct InterruptPresses(Arc<RecordingActionExecutor>, Arc<StopRace>);
+
+    use sky_bridge_protocol::sim_client::ActionExecutor;
+
+    #[async_trait::async_trait]
+    impl ActionExecutor for InterruptPresses {
+        async fn on_preview_or_delta(&self, update: &CommandUpdate) {
+            self.0.on_preview_or_delta(update).await;
+        }
+
+        async fn execute_ready(
+            &self,
+            id: &str,
+            ntp: Option<i64>,
+            command: &sky_bridge_protocol::CommandPayload,
+        ) -> sky_bridge_protocol::CommandResultItem {
+            let mut result = self.0.execute_ready(id, ntp, command).await;
+            if matches!(command, sky_bridge_protocol::CommandPayload::Press { .. }) {
+                if self.1.presses.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // Shorter than the 10 s the server waits for command results.
+                    tokio::time::timeout(Duration::from_secs(9), self.1.classifying.notified())
+                        .await
+                        .expect("the stop was never classified");
+                }
+                result.status = "interrupted".to_owned();
+            }
+            result
+        }
+    }
+
     impl SpokenQueue {
         /// `reply` gets a goal and how often it was requested. `None` never answers.
         async fn start(
@@ -3142,10 +3181,22 @@ while (read(STDIN, my $head, 9) == 9) {
             frontmost: Option<sky_bridge_protocol::named_app::Frontmost>,
             reply: fn(&str, usize) -> Option<&'static str>,
         ) -> Self {
+            Self::start_with_race(say, frontmost, reply, None).await
+        }
+
+        async fn start_with_race(
+            say: &[&str],
+            frontmost: Option<sky_bridge_protocol::named_app::Frontmost>,
+            reply: fn(&str, usize) -> Option<&'static str>,
+            race: Option<Arc<StopRace>>,
+        ) -> Self {
             use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
             use std::os::unix::fs::PermissionsExt;
 
-            struct OpaqueDecision(Arc<std::sync::Mutex<Vec<DecisionFacts>>>);
+            struct OpaqueDecision(
+                Arc<std::sync::Mutex<Vec<DecisionFacts>>>,
+                Option<Arc<StopRace>>,
+            );
             #[async_trait::async_trait]
             impl SpokenIntentClassifier for OpaqueDecision {
                 async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
@@ -3154,6 +3205,11 @@ while (read(STDIN, my $head, 9) == 9) {
                         input.held,
                         input.queued,
                     ));
+                    if let (SAY_STOP_EVERYTHING, Some(race)) = (input.transcript, &self.1) {
+                        race.classifying.notify_one();
+                        // Bounded by the server's own decision timeout.
+                        race.release.notified().await;
+                    }
                     match input.transcript {
                         SAY_QUEUE => SpokenIntent::Queue,
                         SAY_PAUSE => SpokenIntent::Pause,
@@ -3245,7 +3301,10 @@ while (read(STDIN, my $head, 9) == 9) {
             let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let mut backend = CascadeOrchestratorBackend::new(cfg)
                 .unwrap()
-                .with_spoken_intent_classifier(Arc::new(OpaqueDecision(decisions.clone())));
+                .with_spoken_intent_classifier(Arc::new(OpaqueDecision(
+                    decisions.clone(),
+                    race.clone(),
+                )));
             if let Some(observer) = frontmost {
                 backend = backend.with_frontmost(observer);
             }
@@ -3254,13 +3313,17 @@ while (read(STDIN, my $head, 9) == 9) {
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
             let executor = Arc::new(RecordingActionExecutor::default());
+            let actions: Arc<dyn ActionExecutor> = match race {
+                Some(race) => Arc::new(InterruptPresses(executor.clone(), race)),
+                None => executor.clone(),
+            };
             let sim = Arc::new(
                 SkyBridgeSimClient::connect(
                     SimConnectOptions {
                         base_url: format!("http://{addr}"),
                         ..SimConnectOptions::default()
                     },
-                    executor.clone(),
+                    actions,
                 )
                 .await
                 .unwrap(),
@@ -3433,6 +3496,48 @@ while (read(STDIN, my $head, 9) == 9) {
             task_ends(&session.events(), 1),
             ["cua_task_cancelled spoken_stop"]
         );
+        session.close().await;
+    }
+
+    /// A stop that is still being classified survives the client interrupting the run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_queue_stop_during_command_interruption() {
+        const GOAL: &str = "Press F1";
+        let race = Arc::new(StopRace::default());
+        let session = SpokenQueue::start_with_race(
+            &[SAY_QUEUE, SAY_STOP_EVERYTHING, SAY_CONTINUE],
+            None,
+            |goal, _| (goal == GOAL).then_some("press f1\n"),
+            Some(race.clone()),
+        )
+        .await;
+        session.sim.send_text_prompt(GOAL).await.unwrap();
+        session
+            .wait_for("the first press", |_| race.presses.load(Ordering::SeqCst) == 1)
+            .await;
+        session.speak().await;
+        session.speak().await;
+        session
+            .wait_for("the interruption to stop the run", |s| {
+                s.events().iter().any(|event| {
+                    event["stage"] == "preempt_executed"
+                        && event["reason"] == "command_interrupted"
+                })
+            })
+            .await;
+        race.release.notify_one();
+        // Decisions are applied in order, so this one sees what the stop left behind.
+        session.speak().await;
+
+        let goal = || Some(GOAL.to_owned());
+        assert_eq!(
+            session.decisions(),
+            [(goal(), false, 0), (goal(), false, 1), (None, false, 0)],
+            "the stop must clear the goal and the queue"
+        );
+        // Leave time for a wrong start to show up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(session.goals(), [GOAL, GOAL], "nothing may start");
         session.close().await;
     }
 
