@@ -3622,6 +3622,64 @@ mod session_end_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simulator_counts_invalid_batches_and_stale_commands() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (events, mut seen) = mpsc::unbounded_channel();
+        let router = crate::axum_router(Arc::new(Backend(events)), GatewayConfig::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let client = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+        let session = started(&mut seen).await.upgrade().unwrap();
+        client
+            .send_video_frame_rgb24(64, 64, &[0; 64 * 64 * 3], None)
+            .await
+            .unwrap();
+        session
+            .write_text(r#"{"type":"computer.commands","batch_seq":1}"#.into())
+            .await
+            .unwrap();
+        let batch = |batch_seq| ServerWireEvent::ComputerCommands {
+            batch_seq,
+            updates: vec![CommandUpdate::Ready {
+                command_id: "stale".into(),
+                input_video_capture_ntp_ms: None,
+                command: CommandPayload::Click {
+                    button: "left".into(),
+                },
+            }],
+        };
+        session.send_wire_event(&batch(2)).await.unwrap();
+        session.send_wire_event(&batch(1)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut events = client.server_events_rx.lock().await;
+            while !matches!(
+                events.recv().await.unwrap(),
+                ServerWireEvent::ComputerCommands { batch_seq: 1, .. }
+            ) {}
+            while client.protocol_faults() > 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((client.protocol_faults(), client.stale_commands()), (2, 1));
+        assert!(executor.clicks.lock().unwrap().is_empty());
+        client.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_ends_once_when_the_client_leaves_or_vanishes() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();

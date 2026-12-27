@@ -23,8 +23,12 @@ pub struct Report {
     pub effect_ms: Option<u64>,
     pub wrong: usize,
     pub duplicates: usize,
-    /// Refused by the executor, or ready but never run by it (not necessarily stale).
+    /// Refused by the executor, or ready but never run by it. Includes every `stale` command once.
     pub rejected: usize,
+    /// Failed or unfinished callbacks at cutoff, plus one if closing failed or timed out.
+    pub protocol_faults: usize,
+    /// Skipped by the client's picture fence before reaching the executor. Also in `rejected`.
+    pub stale: usize,
 }
 
 impl Report {
@@ -33,6 +37,7 @@ impl Report {
             && !self.timeout
             && self.effect_ms.is_some()
             && (self.wrong, self.duplicates, self.rejected) == (0, 0, 0)
+            && (self.protocol_faults, self.stale) == (0, 0)
     }
 }
 
@@ -58,13 +63,22 @@ pub async fn trial(port: u16, target: (i32, i32), delay_ms: u64) -> Result<Repor
     )
     .await
     .unwrap_or(Ok(None));
-    // Close on every path, but keep the measurement if closing fails.
-    match timeout(CLOSE_LIMIT, sim.close()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => eprintln!("close failed"),
-        Err(_) => eprintln!("close timed out"),
-    }
+    // Close on every path. If closing fails, keep the measurement but fail the trial, since
+    // the counts below may be incomplete.
+    let close_faults = match timeout(CLOSE_LIMIT, sim.close()).await {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => {
+            eprintln!("close failed");
+            1
+        }
+        Err(_) => {
+            eprintln!("close timed out");
+            1
+        }
+    };
     let done = outcome?;
+    // Scoring cutoff: include callbacks admitted through this read, even if unfinished.
+    let protocol_faults = sim.protocol_faults() + close_faults;
 
     let mut events = sim.server_events_rx.lock().await;
     while let Ok(event) = events.try_recv() {
@@ -74,14 +88,21 @@ pub async fn trial(port: u16, target: (i32, i32), delay_ms: u64) -> Result<Repor
         );
         ready += count_ready(&event);
     }
+    let stale = sim.stale_commands();
     let (effect_ms, wrong, duplicates, refused, calls) = surface.stats();
+    // Stale commands are normally part of the ready/calls gap, so adding them would count them
+    // twice. But the client drops a batch's event if handling it fails, which can hide them from
+    // `ready`, so the gap alone is not enough either.
+    let not_run = ready.abs_diff(calls).max(stale);
     Ok(Report {
         done: done == Some(true),
         timeout: done.is_none(),
         effect_ms,
         wrong,
         duplicates,
-        rejected: refused + ready.abs_diff(calls),
+        rejected: refused + not_run,
+        protocol_faults,
+        stale,
     })
 }
 

@@ -54,6 +54,26 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn rendered_hit_does_not_override_protocol_failure() {
+    let mut hit = run::Report {
+        done: true,
+        timeout: false,
+        effect_ms: Some(20),
+        wrong: 0,
+        duplicates: 0,
+        rejected: 0,
+        protocol_faults: 1,
+        stale: 0,
+    };
+    assert!(!hit.success());
+    hit.protocol_faults = 0;
+    hit.stale = 1;
+    assert!(!hit.success());
+    hit.stale = 0;
+    assert!(hit.success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reaction_counts_wrong_and_duplicate_even_after_a_hit() -> anyhow::Result<()> {
     let target = (448, 240);
@@ -61,6 +81,7 @@ async fn reaction_counts_wrong_and_duplicate_even_after_a_hit() -> anyhow::Resul
     let result = run::trial(server.port, target, 80).await?;
     assert!(result.done && !result.timeout);
     assert!(result.effect_ms.is_some());
+    assert_eq!((result.protocol_faults, result.stale), (0, 0));
     assert_eq!(
         (result.wrong, result.duplicates, result.rejected),
         (1, 1, 0)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fail visual reaction scoring on rejected or unfinished simulator messages and report stale commands separately.
+
 - Add a private visual reaction benchmark with a scripted loopback mode and an inert WebRTC simulator that checks rendered hits, misses and duplicate clicks.
 
 - Move prepared history into each Realtime request instead of cloning prior screenshots for a retry cache that Realtime does not use.
