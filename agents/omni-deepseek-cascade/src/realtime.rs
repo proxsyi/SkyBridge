@@ -25,6 +25,7 @@ const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct RealtimeClient {
     hub: Hub,
+    pub(crate) frame_floor: Option<crate::realtime_socket::FrameFloor>,
     endpoint_url: String,
     model: String,
 }
@@ -34,6 +35,7 @@ impl RealtimeClient {
         let endpoint_url = config.cua_http_url().to_owned();
         let model = config.cua_model.clone();
         Ok(Self {
+            frame_floor: None,
             hub: Hub::new(
                 endpoint_url.clone(),
                 model.clone(),
@@ -100,14 +102,21 @@ impl RealtimeClient {
         let request = realtime_wire::request(messages, &tag)
             .map_err(|_| anyhow!("CUA Realtime request could not be built"))?;
 
+        let check = self.frame_floor.clone().map(|floor| (frame.capture_ntp_ms, floor));
         let started = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 return Ok(cancelled(accumulated, telemetry, started_at));
             }
-            started = window.wait(self.hub.start(tag, request)) => started?,
+            started = window.wait(self.hub.start_checked(tag, request, check)) => started?,
         };
-        let mut feed = started.map_err(|_| anyhow!("CUA Realtime request failed to start"))?;
+        let mut feed = started.map_err(|err| {
+            if err.is::<crate::realtime_socket::RetiredFrame>() {
+                err
+            } else {
+                anyhow!("CUA Realtime request failed to start")
+            }
+        })?;
 
         loop {
             let received = tokio::select! {

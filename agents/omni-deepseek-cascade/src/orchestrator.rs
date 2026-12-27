@@ -1336,6 +1336,18 @@ impl SessionOrchestrator {
         let mut is_verification = false;
         let mut asked_to_confirm_finish = false;
 
+        // Bind the live frame fence only to desktop turns, not speech or review requests.
+        let guarded;
+        let visual_client = if let CuaClient::Realtime(client) = &self.cua {
+            let mut client = client.clone();
+            let handle = self.handle.clone();
+            client.frame_floor = Some(Arc::new(move || handle.min_fresh_ntp_ms()));
+            guarded = CuaClient::Realtime(client);
+            &guarded
+        } else {
+            &self.cua
+        };
+
         // Failed requests in a row. Trying one again is still the same turn.
         let mut failed_requests = 0usize;
         // A retry needs a frame newer than this one.
@@ -1581,7 +1593,7 @@ impl SessionOrchestrator {
             // without changing what either one does. See `fire_concurrently`.
             let stream_outcome = fire_concurrently(
                 self.handle.send_inspect_started(capture),
-                self.cua.stream_turn_with_thinking(
+                visual_client.stream_turn_with_thinking(
                     turn_index,
                     &cua_frame,
                     messages,
@@ -1596,6 +1608,16 @@ impl SessionOrchestrator {
                 Err(err) => {
                     // A failed write can still reach the peer. Do not retry it.
                     let dispatched = streamer.dispatch_attempt().started();
+                    // Only a definite pre-admission refusal may resample Realtime input.
+                    // Allow one replacement per turn, never retry an ambiguous send.
+                    if !dispatched && failed_requests == 0
+                        && err.is::<crate::realtime_socket::RetiredFrame>()
+                    {
+                        failed_requests += 1;
+                        retry_after_ntp_ms = Some(capture);
+                        turn_log.outcome = "retried";
+                        continue;
+                    }
                     let retry_wait = if !dispatched && err.is::<RetryableRequestError>() {
                         failed_requests += 1;
                         self.cua.retry_wait(failed_requests)

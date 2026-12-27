@@ -71,14 +71,21 @@ struct Connection {
     drops: mpsc::UnboundedSender<u64>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Screen frame retired before Realtime admission")]
+pub(crate) struct RetiredFrame;
+
+pub(crate) type FrameFloor = Arc<dyn Fn() -> i64 + Send + Sync>;
+
 struct Start {
+    frame: Option<(i64, FrameFloor)>,
     serial: u64,
     tag: String,
     text: Utf8Bytes,
     events: mpsc::Sender<(usize, Value)>,
     shared: Arc<Shared>,
     /// Dropped unanswered only if the request was never queued for sending.
-    admitted: oneshot::Sender<Result<(), Failure>>,
+    admitted: oneshot::Sender<Result<()>>,
 }
 
 #[derive(Default)]
@@ -116,6 +123,15 @@ impl Hub {
     }
 
     pub(crate) async fn start(&self, tag: String, request: Value) -> Result<Feed> {
+        self.start_checked(tag, request, None).await
+    }
+
+    pub(crate) async fn start_checked(
+        &self,
+        tag: String,
+        request: Value,
+        frame: Option<(i64, FrameFloor)>,
+    ) -> Result<Feed> {
         let text = serde_json::to_string(&request)
             .map_err(|_| anyhow!("Realtime request could not be encoded"))?;
         if text.len() > MAX_REQUEST_BYTES {
@@ -138,6 +154,7 @@ impl Hub {
                 drops: connection.drops.clone(),
             };
             let start = Start {
+                frame: frame.clone(),
                 serial,
                 tag: tag.clone(),
                 text: text.clone(),
@@ -150,7 +167,7 @@ impl Hub {
             }
             match admission.await {
                 Ok(Ok(())) => return Ok(feed),
-                Ok(Err(reason)) => bail!(reason),
+                Ok(Err(reason)) => return Err(reason),
                 Err(_) => continue,
             }
         }
@@ -356,7 +373,13 @@ impl Session {
             None
         };
         if let Some(reason) = refusal {
-            let _ = start.admitted.send(Err(reason));
+            let _ = start.admitted.send(Err(anyhow!(reason)));
+            return Ok(());
+        }
+        // Handshake, reconnection and channel backpressure can outlive the picture.
+        // No await between this check and committing the request to the writer.
+        if start.frame.is_some_and(|(capture, floor)| capture < floor()) {
+            let _ = start.admitted.send(Err(RetiredFrame.into()));
             return Ok(());
         }
         self.send(Message::Text(start.text))?;
