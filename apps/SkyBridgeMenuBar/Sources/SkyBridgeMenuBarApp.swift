@@ -380,6 +380,7 @@ final class BridgeViewModel: ObservableObject {
         let clean = st.upstream_url
             .replacingOccurrences(of: "http://", with: "")
             .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "ws://", with: "")
         return "SkyBridge · \(clean)"
     }
 
@@ -494,7 +495,7 @@ final class BridgeViewModel: ObservableObject {
                     bannerMessage = "Click \"Authorize\" above to install the on-demand route watchdog and local root CA."
                 }
             } else {
-                bannerMessage = "Switch failed. Ensure the server URL starts with http:// or https://."
+                bannerMessage = "Switch failed. Use an http:// or https:// server URL, or ws://127.0.0.1:PORT/p/MODEL/v1/realtime for local Realtime."
             }
         } catch {
             bannerMessage = "Cannot reach Bridge admin API: \(error.localizedDescription)"
@@ -1365,7 +1366,7 @@ struct BridgePopoverView: View {
                 }
 
                 HStack(spacing: 6) {
-                    TextField("http://127.0.0.1:8765 or https://agent.example.com", text: $vm.urlInput)
+                    TextField("http(s)://HOST or ws://127.0.0.1:PORT/p/MODEL/v1/realtime", text: $vm.urlInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
                         .onSubmit {

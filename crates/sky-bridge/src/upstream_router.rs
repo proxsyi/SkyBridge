@@ -178,6 +178,10 @@ async fn handle_dynamic_signaling(
         return response;
     }
 
+    // Model sockets must never receive native signaling offers.
+    if !upstream_url.starts_with("http://") && !upstream_url.starts_with("https://") {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let base = upstream_url.trim_end_matches('/');
     let query_suffix = uri
         .query()

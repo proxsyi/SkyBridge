@@ -41,6 +41,21 @@ fn capability_test_cli(temp_dir: &std::path::Path, upstream_url: Option<String>,
     }
 }
 
+#[tokio::test]
+async fn realtime_profile_invalid_saved_socket_never_starts_the_default_server_route() {
+    let dir = std::env::temp_dir().join(format!("sky_bridge_bad_ws_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bridge_config.json");
+    let saved = json!({"mode":"custom", "presets":[],
+        "upstream_url":"ws://192.0.2.1:8181/p/local/v1/realtime"}).to_string();
+    std::fs::write(&path, &saved).unwrap();
+    let error = start_bridge_daemon(capability_test_cli(&dir, None, "custom"))
+        .await.err().expect("invalid socket must fail before starting the daemon");
+    assert_eq!(error.to_string(), "Invalid saved Realtime profile");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Minimal custom Rust Agent implemented purely with `sky-bridge-server-kit`.
 struct MinimalCustomAgent {
     click_point: Point,

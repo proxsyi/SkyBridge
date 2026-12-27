@@ -146,10 +146,20 @@ fn frontmost() -> Option<(String, String)> {
 
 impl<'a> Profile<'a> {
     pub(crate) fn parse(url: &'a str) -> Option<Self> {
-        let base = url.trim_end_matches('/');
-        let (port, path) = base.strip_prefix("http://127.0.0.1:")?.split_once("/p/")?;
-        port.parse::<u16>().ok()?;
-        let model = path.strip_suffix("/v1")?;
+        let (base, model) = if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
+            // The socket is a consent identity, so accept exactly one spelling.
+            let (port, path) = rest.split_once("/p/")?;
+            let number = port.parse::<u16>().ok()?;
+            if number == 0 || number.to_string() != port {
+                return None;
+            }
+            (url, path.strip_suffix("/v1/realtime")?)
+        } else {
+            let base = url.trim_end_matches('/');
+            let (port, path) = base.strip_prefix("http://127.0.0.1:")?.split_once("/p/")?;
+            port.parse::<u16>().ok()?;
+            (base, path.strip_suffix("/v1")?)
+        };
         if model.is_empty()
             || !model
                 .bytes()
@@ -160,10 +170,26 @@ impl<'a> Profile<'a> {
         Some(Self { base, model })
     }
 
+    fn is_socket(&self) -> bool {
+        self.base.starts_with("ws://")
+    }
+
+    /// Model discovery is always HTTP, on the same port and model path.
+    fn models_url(&self) -> String {
+        match self
+            .base
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.strip_suffix("/realtime"))
+        {
+            Some(root) => format!("http://{root}/models"),
+            None => format!("{}/models", self.base),
+        }
+    }
+
     // Pin the full path and model; never retry at the origin or follow redirects.
     pub(crate) async fn verify(&self) -> anyhow::Result<()> {
         let mut response = DISCOVERY
-            .get(format!("{}/models", self.base))
+            .get(self.models_url())
             .timeout(Duration::from_millis(1200))
             .send()
             .await?;
@@ -210,10 +236,17 @@ impl<'a> Profile<'a> {
         } else {
             (VoiceProtocol::None, None)
         };
-        let chat_url = format!("{}/chat/completions", self.base);
+        let chat_url = if self.is_socket() {
+            self.base.to_owned()
+        } else {
+            format!("{}/chat/completions", self.base)
+        };
         // Only an absent setting permits an unguarded session.
         let guardian = match guardian_url {
             None => None,
+            Some(_) if self.is_socket() => {
+                anyhow::bail!("Guardian is not supported for Realtime profiles")
+            }
             Some(url) if url == self.base => {
                 Some(GuardianConfig::new(chat_url.clone(), self.model.to_owned()))
             }
@@ -310,6 +343,18 @@ mod speech_tests {
         let profile = Profile::parse("http://127.0.0.1:8181/p/local/v1").unwrap();
         let target = profile.speech_target(Some(std::ffi::OsStr::new("off")), true);
         assert_eq!(profile.agent_config(target, None).unwrap().voice_protocol, VoiceProtocol::None);
+    }
+
+    #[test]
+    fn realtime_profile_keeps_the_selected_socket() {
+        let url = "ws://127.0.0.1:8181/p/local/v1/realtime";
+        let profile = Profile::parse(url).expect("explicit local Realtime profile");
+        let config = profile.agent_config(profile.speech_target(None, true), None).unwrap();
+        assert_eq!(config.dashscope_http_url, url);
+        assert_eq!(config.cua_model, "local");
+        assert_eq!(config.voice_protocol, VoiceProtocol::LocalSpeech);
+        // Cargo's test binary has no bundled helper. Validate the socket independently.
+        profile.agent_config(None, None).unwrap().validate().unwrap();
     }
 
     #[test]
