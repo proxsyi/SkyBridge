@@ -20,6 +20,7 @@ Usage:
               [--type NAME]... [--unknown] [--format tsv|jsonl] [RANGE]
   sky-inspect --summary [FILE] [RANGE]
   sky-inspect --compare FILE FILE [RANGE]
+  sky-inspect --compare-latency FILE FILE [RANGE]
 
 RANGE is --from-ms N and/or --to-ms N, in milliseconds after the first row, inclusive.
 Without FILE, rows are read from standard input.";
@@ -94,6 +95,7 @@ enum Mode {
     Rows,
     Summary,
     Compare,
+    CompareLatency,
     Help,
 }
 
@@ -146,6 +148,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static s
             Some("--help") => once(&mut mode, Mode::Help)?,
             Some("--summary") => once(&mut mode, Mode::Summary)?,
             Some("--compare") => once(&mut mode, Mode::Compare)?,
+            Some("--compare-latency") => once(&mut mode, Mode::CompareLatency)?,
             Some("--unknown") => options.only_unknown = true,
             Some("--direction") => {
                 let value = value()?;
@@ -186,6 +189,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static s
     if matches!(options.mode, Mode::Summary | Mode::Compare) && row_options {
         return Err("--summary and --compare accept only --from-ms and --to-ms");
     }
+    if options.mode == Mode::CompareLatency && row_options {
+        return Err("--compare-latency accepts only --from-ms and --to-ms");
+    }
     if options.only_unknown && !options.kinds.is_empty() {
         return Err("--unknown cannot be combined with --type");
     }
@@ -194,6 +200,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, &'static s
     }
     match options.mode {
         Mode::Compare if options.files.len() != 2 => Err("--compare needs two files"),
+        Mode::CompareLatency if options.files.len() != 2 => {
+            Err("--compare-latency needs two files")
+        }
         Mode::Rows | Mode::Summary if options.files.len() > 1 => Err("Too many files"),
         _ => Ok(options),
     }
@@ -455,20 +464,85 @@ fn percentile(sorted: &[u64], percent: usize) -> Option<u64> {
     sorted.get(rank.checked_sub(1)?).copied()
 }
 
+const TIMING_NAMES: [&str; 4] = ["count", "median_us", "p95_us", "max_us"];
+
+/// Values in `TIMING_NAMES` order.
+#[derive(Clone, Copy)]
+enum Timings {
+    /// The recording is too old to time this kind.
+    Unavailable,
+    /// A value is missing when nothing was timed.
+    Known([Option<u64>; 4]),
+}
+
+impl Timings {
+    fn new(responses: &mut Responses) -> Self {
+        let times = &mut responses.times_us;
+        times.sort_unstable();
+        Self::Known([
+            Some(times.len() as u64),
+            percentile(times, 50),
+            percentile(times, 95),
+            times.last().copied(),
+        ])
+    }
+
+    fn value(&self, index: usize) -> Option<u64> {
+        match self {
+            Self::Unavailable => None,
+            Self::Known(values) => values[index],
+        }
+    }
+
+    fn cell(&self, index: usize) -> String {
+        match (self, self.value(index)) {
+            (Self::Unavailable, _) => "unavailable".to_owned(),
+            (_, None) => "-".to_owned(),
+            (_, Some(value)) => value.to_string(),
+        }
+    }
+}
+
+/// Pairs both kinds of request with their replies.
+#[derive(Default)]
+struct Pairing {
+    typed: TypedInput,
+    commands: Commands,
+}
+
+impl Pairing {
+    /// Needs every row, including those outside the range.
+    fn observe(&mut self, row: &Row) {
+        match row.kind {
+            "input.text.append" => self.typed.request(row),
+            "input.accepted" => self.typed.reply(row),
+            "computer.commands" => self.commands.request(row),
+            "computer.command.results" => self.commands.reply(row),
+            _ => {}
+        }
+    }
+
+    /// Typed input, then commands.
+    fn finish(self) -> [(Responses, Timings); 2] {
+        let mut typed = self.typed.finish();
+        let (mut commands, unavailable) = self.commands.finish();
+        let typed_timings = Timings::new(&mut typed);
+        let command_timings = if unavailable {
+            Timings::Unavailable
+        } else {
+            Timings::new(&mut commands)
+        };
+        [(typed, typed_timings), (commands, command_timings)]
+    }
+}
+
 fn summary(input: impl BufRead, mut out: impl Write, options: &Options) -> io::Result<()> {
     let mut totals = BTreeMap::<_, (u64, u128)>::new();
     let mut range: Option<(u64, u64)> = None;
     let mut steps: Option<(u64, u64)> = None;
-    let mut typed = TypedInput::default();
-    let mut commands = Commands::default();
+    let mut pairing = Pairing::default();
     read_rows(input, options, |row| {
-        match row.kind {
-            "input.text.append" => typed.request(&row),
-            "input.accepted" => typed.reply(&row),
-            "computer.commands" => commands.request(&row),
-            "computer.command.results" => commands.reply(&row),
-            _ => {}
-        }
+        pairing.observe(&row);
         if !row.in_range {
             return Ok(());
         }
@@ -505,30 +579,10 @@ fn summary(input: impl BufRead, mut out: impl Write, options: &Options) -> io::R
         steps.map_or(0, |(first, last)| last - first)
     )?;
 
-    let mut typed = typed.finish();
-    let (mut commands, unavailable) = commands.finish();
-    typed.times_us.sort_unstable();
-    commands.times_us.sort_unstable();
+    let [(typed, typed_timings), (commands, command_timings)] = pairing.finish();
     writeln!(out, "\nresponse_times\ttyped_input\tcommands")?;
-    let time = |value: Option<u64>| value.map_or("-".to_owned(), |us| us.to_string());
-    let timings = |r: &Responses| {
-        [
-            r.times_us.len().to_string(),
-            time(percentile(&r.times_us, 50)),
-            time(percentile(&r.times_us, 95)),
-            time(r.times_us.last().copied()),
-        ]
-    };
-    let command_timings = if unavailable {
-        std::array::from_fn(|_| "unavailable".to_owned())
-    } else {
-        timings(&commands)
-    };
-    for ((name, typed), commands) in ["count", "median_us", "p95_us", "max_us"]
-        .iter()
-        .zip(timings(&typed))
-        .zip(command_timings)
-    {
+    for (index, name) in TIMING_NAMES.iter().enumerate() {
+        let (typed, commands) = (typed_timings.cell(index), command_timings.cell(index));
         writeln!(out, "{name}\t{typed}\t{commands}")?;
     }
     let reasons = |r: &Responses| {
@@ -582,6 +636,42 @@ fn compare(inputs: [BufReader<File>; 2], mut out: impl Write, options: &Options)
     )
 }
 
+/// Writes nothing until both inputs have been read in full.
+fn compare_latency(
+    inputs: [impl BufRead; 2],
+    mut out: impl Write,
+    options: &Options,
+) -> io::Result<()> {
+    let mut timings = [[Timings::Unavailable; 2]; 2];
+    for (input, timings) in inputs.into_iter().zip(&mut timings) {
+        let mut pairing = Pairing::default();
+        read_rows(input, options, |row| {
+            pairing.observe(&row);
+            Ok(())
+        })?;
+        // Only the four values are kept, so the samples are freed before the next file.
+        *timings = pairing.finish().map(|(_, timings)| timings);
+    }
+    let [first, second] = timings;
+    writeln!(out, "response_times\tmetric\tfirst\tsecond\tdifference")?;
+    for (kind, (first, second)) in ["typed_input", "commands"]
+        .into_iter()
+        .zip(first.into_iter().zip(second))
+    {
+        for (index, name) in TIMING_NAMES.iter().enumerate() {
+            let difference = match (first.value(index), second.value(index)) {
+                (Some(first), Some(second)) => {
+                    format!("{:+}", i128::from(second) - i128::from(first))
+                }
+                _ => "-".to_owned(),
+            };
+            let (first, second) = (first.cell(index), second.cell(index));
+            writeln!(out, "{kind}\t{name}\t{first}\t{second}\t{difference}")?;
+        }
+    }
+    Ok(())
+}
+
 fn run(options: &Options) -> Result<(), &'static str> {
     // The path is left out of errors because capture filenames hold session IDs.
     let open = |path: &OsString| {
@@ -595,6 +685,9 @@ fn run(options: &Options) -> Result<(), &'static str> {
     }
     if let (Mode::Compare, [first, second]) = (options.mode, options.files.as_slice()) {
         return compare([open(first)?, open(second)?], out, options).map_err(|_| STOPPED);
+    }
+    if let (Mode::CompareLatency, [first, second]) = (options.mode, options.files.as_slice()) {
+        return compare_latency([open(first)?, open(second)?], out, options).map_err(|_| STOPPED);
     }
     let input: Box<dyn BufRead> = match options.files.first() {
         Some(path) => Box::new(open(path)?),
@@ -642,6 +735,33 @@ mod tests {
 
     fn options(args: &[&str]) -> Result<Options, &'static str> {
         parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn compare_latency_requires_two_captures_and_no_row_filters() {
+        let flag = "--compare-latency";
+        assert!(options(&[flag, "a", "b", "--from-ms", "1"]).is_ok());
+        assert!(options(&[flag, "a"]).is_err());
+        assert!(options(&[flag, "a", "b", "--unknown"]).is_err());
+    }
+
+    #[test]
+    fn compare_latency_keeps_sessions_separate_and_omits_private_fields() {
+        let first = br#"{"ts_unix_us":10,"direction":"client_to_server","bytes":10,"event":{"type":"input.text.append","text":"secret"}}
+{"ts_unix_us":60,"direction":"server_to_client","bytes":10,"event":{"type":"input.accepted"}}
+{"ts_unix_us":70,"direction":"server_to_client","bytes":10,"event":{"type":"computer.commands","batch_seq":1}}
+{"ts_unix_us":90,"direction":"client_to_server","bytes":10,"event":{"type":"computer.command.results","batch_seq":1}}
+"#;
+        let second = br#"{"ts_unix_us":400,"direction":"client_to_server","bytes":10,"event":{"type":"input.text.append"}}
+{"ts_unix_us":430,"direction":"server_to_client","bytes":10,"event":{"type":"input.accepted"}}
+{"ts_unix_us":440,"direction":"server_to_client","bytes":10,"event":{"type":"computer.commands"}}
+"#;
+        let mut out = Vec::new();
+        compare_latency([&first[..], &second[..]], &mut out, &Options::default()).unwrap();
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("typed_input\tmedian_us\t50\t30\t-20\n"));
+        assert!(report.contains("commands\tp95_us\t20\tunavailable\t-\n"));
+        assert!(!report.contains("secret"));
     }
 
     #[test]
