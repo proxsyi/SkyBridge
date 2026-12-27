@@ -86,6 +86,10 @@ async fn concurrent_turns() {
     send(&mut socket, delta("resp_first", "first-stale")).await;
     send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
     send(&mut socket, delta("resp_second", "second-only")).await;
+    // Repeats the text already streamed, so it must not be delivered again.
+    send(&mut socket, json!({"type":"response.output_text.done", "response_id":"resp_second",
+        "event_id":"resp_second_text_done", "item_id":"resp_second_item", "output_index":0,
+        "content_index":0, "text":"second-only"})).await;
     send(&mut socket, done("resp_second", &second_tag, "completed", "second-only")).await;
 
     let CuaStreamOutcome::Completed {
@@ -160,6 +164,62 @@ async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
 
 async fn send(socket: &mut Socket, event: Value) {
     socket.send(Message::text(event.to_string())).await.unwrap();
+}
+
+#[tokio::test]
+async fn realtime_text_finality_rejects_a_late_command() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+        ]);
+        let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
+        let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let tag = expect_create(&mut socket, &listener, "one").await;
+        send(&mut socket, created("x", &tag)).await;
+        send(&mut socket, delta("x", "press a\n")).await;
+        assert_eq!(deltas.recv().await.as_deref(), Some("press a\n"));
+        send(&mut socket, json!({"type":"response.output_text.done", "response_id":"x",
+            "event_id":"end", "item_id":"x_item", "output_index":0, "content_index":0,
+            "text":"press a\n"})).await;
+        send(&mut socket, delta("x", "press b\n")).await;
+        send(&mut socket, done("x", &tag, "completed", "press a\n")).await;
+        let result = turn.await.unwrap();
+        assert_eq!(deltas.recv().await, None);
+        assert!(result.is_err());
+    }).await.unwrap();
+}
+
+/// Without `response.output_text.done`, the completed response is the only check on an
+/// unterminated last line. A mismatch must fail the turn.
+#[tokio::test]
+async fn realtime_text_finality_rejects_a_mismatched_tail() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+        ]);
+        let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
+        let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let tag = expect_create(&mut socket, &listener, "one").await;
+        send(&mut socket, created("x", &tag)).await;
+        // No newline: the command is still pending when the response ends.
+        send(&mut socket, delta("x", "press a")).await;
+        send(&mut socket, done("x", &tag, "completed", "press b")).await;
+        let result = turn.await.unwrap();
+        while let Some(text) = deltas.recv().await {
+            assert_eq!(text, "press a", "the final text must not reach the sink");
+        }
+        assert!(result.is_err());
+    }).await.unwrap();
 }
 
 fn created(id: &str, tag: &str) -> Value {
