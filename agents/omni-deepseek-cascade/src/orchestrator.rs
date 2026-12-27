@@ -1237,7 +1237,9 @@ impl SessionOrchestrator {
                         None => "Model request failed.",
                     },
                     "model_turn_uncertain" => match err.downcast_ref::<InferenceTimeout>() {
-                        Some(timeout) => timeout.message(),
+                        Some(InferenceTimeout::First) => "Model timed out before first output. Actions may have taken effect.",
+                        Some(InferenceTimeout::Idle) => "Model output stalled. Actions may have taken effect.",
+                        Some(InferenceTimeout::Total) => "Model request timed out. Actions may have taken effect.",
                         None => "Model request failed. Actions may have taken effect.",
                     },
                     "command_send_failed" => "Command delivery failed.",

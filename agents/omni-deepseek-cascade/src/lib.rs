@@ -2109,7 +2109,7 @@ mod tests {
         let app = Router::new().route(
             "/v1/chat/completions",
             post(move |body: axum::body::Bytes| {
-                let followup = seen.fetch_add(1, Ordering::SeqCst) > 0 && !stall;
+                let followup = seen.fetch_add(1, Ordering::SeqCst) > 0;
                 if followup {
                     // Only the first follow-up body matters, so a full channel is fine.
                     let _ = followup_tx.try_send(String::from_utf8_lossy(&body).into_owned());
@@ -2119,7 +2119,7 @@ mod tests {
                     if followup {
                         items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")];
                     }
-                    if stall {
+                    if stall && !followup {
                         items.extend([(2_000, ": keepalive\n\ndata: {\"choices\":[]}\n\n"); 12]);
                     }
                     Response::builder()
@@ -2188,11 +2188,14 @@ mod tests {
             let mut rx = sim.server_events_rx.lock().await;
             while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    ServerWireEvent::Error { error } => errors.push(error.message),
+                    ServerWireEvent::Error { error } => {
+                        assert_eq!(error.code.as_deref(), Some("model_turn_failed"));
+                        errors.push(error.message);
+                    }
                     ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
                         done |= update.upsert_tasks.iter().any(|t| t.state == TaskState::Done);
                         if stall && done {
-                            assert_eq!(errors, ["Model output stalled."]);
+                            assert_eq!(errors, ["Model output stalled. Actions may have taken effect."]);
                         }
                     }
                     ServerWireEvent::ComputerCommands { updates, .. } => {
@@ -2205,39 +2208,38 @@ mod tests {
                 break;
             }
         }
-        if stall {
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert_eq!(errors, ["Model output stalled."]);
-            assert!(done);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(done);
+        let expected = if stall {
+            "Model output stalled. Actions may have taken effect."
         } else {
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-            assert!(done);
-            assert_eq!(errors, ["Model request failed. Actions may have taken effect."]);
+            "Model request failed. Actions may have taken effect."
+        };
+        assert_eq!(errors, [expected]);
 
-            sim.send_text_prompt("Check the current screen").await.unwrap();
-            let body = tokio::time::timeout(Duration::from_secs(5), async {
-                let mut frames = tokio::time::interval(Duration::from_millis(30));
-                let mut shade = 90u8;
-                loop {
-                    tokio::select! {
-                        body = followup_rx.recv() => break body.unwrap(),
-                        _ = frames.tick() => {
-                            shade = 90 + (shade + 1) % 8;
-                            let next = vec![shade; 640 * 360 * 3];
-                            let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
-                        }
+        sim.send_text_prompt("Check the current screen").await.unwrap();
+        let body = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = tokio::time::interval(Duration::from_millis(30));
+            let mut shade = 90u8;
+            loop {
+                tokio::select! {
+                    body = followup_rx.recv() => break body.unwrap(),
+                    _ = frames.tick() => {
+                        shade = 90 + (shade + 1) % 8;
+                        let next = vec![shade; 640 * 360 * 3];
+                        let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
                     }
                 }
-            })
-            .await
-            .expect("follow-up request was not sent");
-            assert!(body.contains("Check the current screen"));
-            assert!(!body.contains("unfinished words"));
-            assert!(
-                body.contains("Stream failed after dispatch; effects uncertain, do not replay"),
-                "follow-up request must warn about the interrupted turn"
-            );
-        }
+            }
+        })
+        .await
+        .expect("follow-up request was not sent");
+        assert!(body.contains("Check the current screen"));
+        assert!(!body.contains("unfinished words"));
+        assert!(
+            body.contains("Stream failed after dispatch; effects uncertain, do not replay"),
+            "follow-up request must warn about the interrupted turn"
+        );
         assert_eq!((held, released, cancelled), (true, true, true));
         assert!(executor.typed_text.lock().unwrap().is_empty());
         let _ = sim.close().await;
