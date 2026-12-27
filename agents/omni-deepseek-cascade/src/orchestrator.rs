@@ -361,7 +361,7 @@ impl DecisionFence {
 /// Where a new task comes from, and the epoch it needs to still be current.
 #[derive(Clone, Copy)]
 enum StartSource {
-    Initial,
+    Initial { epoch: u64 },
     Typed,
     Spoken { utterance: u32, epoch: u64 },
     /// `held` is set when the queue starts from a hold instead of after a completed task.
@@ -371,7 +371,7 @@ enum StartSource {
 impl StartSource {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Initial => "initial",
+            Self::Initial { .. } => "initial",
             Self::Typed => "typed",
             Self::Spoken { .. } => "spoken",
             Self::Queued { .. } => "queued",
@@ -380,7 +380,7 @@ impl StartSource {
 
     fn utterance(self) -> Option<u32> {
         match self {
-            Self::Initial | Self::Typed => None,
+            Self::Initial { .. } | Self::Typed => None,
             Self::Spoken { utterance, .. } | Self::Queued { utterance, .. } => Some(utterance),
         }
     }
@@ -388,8 +388,8 @@ impl StartSource {
     fn may_start(self, st: &OrchestratorState) -> bool {
         !st.closed
             && match self {
-                Self::Initial | Self::Typed => true,
-                Self::Spoken { epoch, .. } => st.generation_epoch == epoch,
+                Self::Typed => true,
+                Self::Initial { epoch } | Self::Spoken { epoch, .. } => st.generation_epoch == epoch,
                 Self::Queued { epoch, held, .. } => {
                     st.generation_epoch == epoch
                         && st.hold.is_some() == held
@@ -845,9 +845,16 @@ impl SessionOrchestrator {
                 .as_mut()
                 .filter(|_| ends_task)
                 .and_then(TrackedTask::claim_end);
+            // Newer user intent replaces a bootstrap prompt still waiting for `SessionReady`.
+            // Physical input is not an instruction, so it leaves the prompt in place.
+            if !matches!(
+                reason,
+                PreemptReason::InputNack | PreemptReason::CommandInterrupted(_)
+            ) {
+                st.pending_bootstrap_prompt = None;
+            }
             if matches!(reason, PreemptReason::SessionClosed) {
                 st.closed = true;
-                st.pending_bootstrap_prompt = None;
             }
             if st.closed || next_lifecycle == Some(TrackedTaskLifecycle::Cancelled) {
                 st.queue.clear();
@@ -2779,17 +2786,23 @@ impl SessionOrchestrator {
         match event {
             ClientEvent::SessionReady => {
                 let arrived = Instant::now();
-                let bootstrap_prompt = {
+                // A task is published before it is committed to `state`. Wait for any start in
+                // progress so its task is not mistaken for an orphan and finished early.
+                let _start = self.run_start.lock().await;
+                let (bootstrap_prompt, epoch) = {
                     let mut st = self.state.lock().await;
+                    if st.session_ready || st.closed {
+                        return Ok(());
+                    }
                     st.session_ready = true;
-                    st.pending_bootstrap_prompt.take()
+                    (st.pending_bootstrap_prompt.take(), st.generation_epoch)
                 };
                 if let Some((text, submission_id)) = bootstrap_prompt {
-                    self.start_or_replace_cua_task(
+                    self.start_task(
                         text,
                         submission_id,
                         None,
-                        StartSource::Initial,
+                        StartSource::Initial { epoch },
                         arrived,
                     )
                     .await?;
