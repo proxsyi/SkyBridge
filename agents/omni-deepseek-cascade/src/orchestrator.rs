@@ -660,6 +660,11 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             return;
         };
         let mut slot = preview.lock().await;
+        // A previous utterance awaiting its final can still receive partials.
+        // Never let one cancel speculative routing for newer speech.
+        if slot.as_ref().is_some_and(|job| job.utterance() > utterance) {
+            return;
+        }
         // Dropping the job cancels it. The older revision is obsolete even if this one is skipped.
         *slot = None;
         // Finals arrive trimmed, and only an exact match can be reused.
@@ -4085,6 +4090,31 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn older_partial_cannot_evict_a_newer_speech_preview() {
+        let key = PreviewKey {
+            utterance: 7, epoch: 3, generation: 3, transitions: 0,
+            text: "draft".to_owned(), goal: None, held: false, queued: 0,
+        };
+        let cua = CuaClient::OpenAiCompat(
+            DeepSeekCuaClient::with_params(
+                "http://127.0.0.1:1/".into(), Default::default(), "fixture".into(),
+            ).unwrap(),
+        );
+        // No session or provider is needed: a blank revision can only invalidate work.
+        let job = PreviewJob::start(key, cua, CancellationToken::new());
+        let handler = WeakSpeechHandler {
+            target: Weak::new(),
+            undecided: tokio::sync::mpsc::channel(1).0,
+            preview: Some(Mutex::new(Some(job))),
+        };
+        let slot = handler.preview.as_ref().unwrap();
+        handler.on_partial_preview(6, 3, "").await;
+        assert_eq!(slot.lock().await.as_ref().map(PreviewJob::utterance), Some(7));
+        handler.on_partial_preview(7, 3, "").await;
+        assert!(slot.lock().await.is_none());
+    }
 
     #[test]
     fn speculative_speech_reuses_only_an_exact_final() {
