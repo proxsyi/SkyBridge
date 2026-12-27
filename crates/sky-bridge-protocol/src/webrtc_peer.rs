@@ -3092,6 +3092,47 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn guardian_confirm_has_time_after_slow_review() {
+        use crate::guardian::{ConfirmResolver, Decision, Guardian};
+        struct Delayed;
+        #[async_trait::async_trait]
+        impl Guardian for Delayed {
+            async fn review(&self, _: &[crate::CommandPayload]) -> Decision {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Decision::Confirm
+            }
+        }
+        #[async_trait::async_trait]
+        impl ConfirmResolver for Delayed {
+            async fn await_decision(&self, _: &str) -> bool {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                true
+            }
+        }
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner: inner.clone() };
+        let mut turn = crate::OgTurnStreamer::guarded(handle, 10, Arc::new(Delayed))
+            .with_confirm_resolver(Arc::new(Delayed));
+        tokio::time::pause();
+        let result = turn.push_delta("click left\n").await;
+        tokio::time::resume();
+        assert_eq!(result.unwrap(), 1);
+        let mut next = || serde_json::from_str::<serde_json::Value>(&writes.try_recv().unwrap()).unwrap();
+        let started = next();
+        assert_eq!(started["type"], "computer.safety.started");
+        let finished = next();
+        assert_eq!(finished["type"], "computer.safety.finished");
+        assert_eq!(finished["check_id"], started["check_id"]);
+        assert_eq!(finished["outcome"], "confirm");
+        assert_eq!(next()["type"], "computer.commands");
+        assert!(writes.try_recv().is_err());
+        turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn guardian_confirm_pending_resolution_stops_on_abort() {
         use crate::guardian::{Decision, PendingConfirmations};
         struct ConfirmOnly;

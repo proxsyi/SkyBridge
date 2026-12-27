@@ -434,11 +434,18 @@ pub(crate) async fn check(
     let peer = handle.clone();
     let id = uuid::Uuid::new_v4().to_string();
     let wire_id = id.clone();
+    let phase_limit = Duration::from_secs(10);
+    // Only an attached resolver adds a second phase.
+    let total_limit = phase_limit * if confirm.is_some() { 2 } else { 1 };
     let events = tokio::spawn(async move {
         let wire_limit = Duration::from_secs(2);
         timeout(wire_limit, peer.send_safety_started(&wire_id)).await??;
-        let _ = started.send(());
-        let outcome = match timeout(Duration::from_secs(11), decision).await {
+        // Both sides measure from the completed start write.
+        let start = Instant::now();
+        let _ = started.send(start);
+        // The grace covers handing over the outcome, never more approval time.
+        let owner_deadline = start + total_limit + Duration::from_secs(1);
+        let outcome = match timeout_at(owner_deadline, decision).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => "cancelled",
             Err(_) => "timeout",
@@ -446,11 +453,13 @@ pub(crate) async fn check(
         timeout(wire_limit, peer.send_safety_finished(&wire_id, outcome, None)).await??;
         Ok::<_, anyhow::Error>(outcome)
     });
-    ready.await?;
+    let start = ready.await?;
     let outcome = tokio::select! {
         biased;
         _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
-        result = timeout(Duration::from_secs(10), reviewer.review(commands)) => match result {
+        result = timeout_at(start + phase_limit, reviewer.review(commands)) => match result {
+            // A ready verdict can win the same poll as its expired timer.
+            Ok(_) if Instant::now() >= start + phase_limit => "timeout",
             Ok(Decision::Allow) => "allow",
             Ok(Decision::Block) => "block",
             Ok(Decision::Confirm) => "confirm",
@@ -458,7 +467,7 @@ pub(crate) async fn check(
         }
     };
     // A Confirm verdict pauses for an explicit external allow/deny instead of
-    // silently behaving like Block. Same 10s deadline and cancellation fence
+    // silently behaving like Block. Its own 10s limit, same cancellation fence
     // as the review itself: no resolver attached, no reply, an explicit
     // deny, or expiry/cancellation all fail closed. Never treated as allow
     // just because this wait ran to completion without erroring. The wire
@@ -468,8 +477,9 @@ pub(crate) async fn check(
     let resolved = if outcome == "confirm" {
         match confirm {
             Some(resolver) => {
-                // One deadline for both this wait and the resolver's scope.
-                let deadline = Instant::now() + Duration::from_secs(10);
+                // One deadline for both this wait and the resolver's scope,
+                // capped by the total so a late verdict cannot extend it.
+                let deadline = (Instant::now() + phase_limit).min(start + total_limit);
                 let scope = ConfirmScope::new(handle, epoch, deadline);
                 tokio::select! {
                     biased;
