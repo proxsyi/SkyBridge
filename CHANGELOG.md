@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Encode screenshots off the async runtime and reuse JPEG bytes only for identical frames in the same session.
+
 - Optionally open the primary Realtime connection at session readiness. This sends no model request but may start billable connection time.
 
 - Prepare recent conversation context while waiting for a fresh screen. Ignore stale or cancelled work and never wait for the background result.

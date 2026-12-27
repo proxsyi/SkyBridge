@@ -23,6 +23,7 @@ use sky_bridge_protocol::outcome_verifier::{
     NoopOutcomeVerifier, OutcomeVerifier, VerificationEvidence, VerificationInput,
     VerificationOutcome,
 };
+use sky_bridge_server_kit::frame_sampler::SessionJpeg;
 use sky_bridge_server_kit::{
     format_execution_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
@@ -534,6 +535,8 @@ pub struct SessionOrchestrator {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
+    /// Holds screen pixels, so it is never shared between sessions.
+    encoder: SessionJpeg,
     guardian: Option<Arc<crate::guardian::Reviewer>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
@@ -743,6 +746,7 @@ impl SessionOrchestrator {
             config,
             cua,
             sampler,
+            encoder: SessionJpeg::default(),
             guardian,
             tracer,
             spoken_intent,
@@ -1324,21 +1328,30 @@ impl SessionOrchestrator {
 
             // A release can retire a frame while the sampler encodes it. Take
             // another sample in this turn, before exposing any image to the model.
+            let sampling_started = Instant::now();
             let sample = loop {
                 let result = self
                     .sampler
-                    .sample_turn_frame(
+                    .sample_with_encoder(
                         &self.handle,
                         prev_turn_ntp_ms
                             .max(retry_after_ntp_ms)
                             .max(action_fence_ntp_ms),
                         &cancel,
+                        &self.encoder,
                     )
                     .await;
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
                 if let Ok(Some(sample)) = &result {
-                    if local.is_some()
-                        && !policy.accept_observation(&self.handle, sample.frame.capture_ntp_ms)
+                    let capture = sample.frame.capture_ntp_ms;
+                    if capture < self.handle.min_fresh_ntp_ms()
+                        || (local.is_some() && !policy.accept_observation(&self.handle, capture))
                     {
+                        if sampling_started.elapsed() >= Duration::from_secs(5) {
+                            break Err(anyhow::anyhow!("video frame retired during sampling"));
+                        }
                         continue;
                     }
                 }
