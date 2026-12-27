@@ -606,6 +606,17 @@ impl Drop for PrefixJob {
     }
 }
 
+fn write_jpeg_url(bytes: &[u8], url: &mut String) {
+    const PREFIX: &str = "data:image/jpeg;base64,";
+    let len = base64::encoded_len(bytes.len(), true)
+        .and_then(|encoded| encoded.checked_add(PREFIX.len()))
+        .expect("JPEG data URL length overflows usize");
+    url.clear();
+    url.reserve(len);
+    url.push_str(PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, url);
+}
+
 impl CuaConversationHistory {
     pub fn new(goal: impl Into<String>, sliding_window_images: usize) -> Self {
         Self {
@@ -752,10 +763,8 @@ impl CuaConversationHistory {
                  Do not repeat completed or uncertain side effects; ask if unsure."
             )
         });
-        let current_data_url = format!(
-            "data:image/jpeg;base64,{}",
-            base64::engine::general_purpose::STANDARD.encode(&frame.jpeg_bytes)
-        );
+        let mut current_data_url = String::new();
+        write_jpeg_url(&frame.jpeg_bytes, &mut current_data_url);
 
         let mut messages = self.cached_prefix_messages();
         messages.push(json!({
@@ -1442,6 +1451,23 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[test]
+    fn live_jpeg_url_uses_the_supplied_buffer_and_keeps_padding() {
+        let frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![0xff, 0xd8],
+        };
+        let expected = "data:image/jpeg;base64,/9g=";
+        let mut url = String::with_capacity(expected.len());
+        let original = url.as_ptr();
+        write_jpeg_url(&frame.jpeg_bytes, &mut url);
+        assert_eq!(url, expected);
+        assert_eq!(url.as_ptr(), original);
+        let history = CuaConversationHistory::new("test", 2);
+        let (_, saved, messages) = history.build_messages(&frame);
+        assert_eq!(saved, expected);
+        assert_eq!(messages.last().unwrap()["content"][1]["image_url"]["url"], expected);
     }
 
     #[test]
