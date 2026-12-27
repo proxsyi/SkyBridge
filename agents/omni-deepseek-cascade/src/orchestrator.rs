@@ -9,7 +9,7 @@ use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use crate::spoken_intent::{
-    route_with_primary_model, PreparedIntent, PreviewJob, PreviewKey, SpokenIntent,
+    route_with_pending, PreparedIntent, PreviewJob, PreviewKey, SpokenIntent,
     SpokenIntentClassifier, SpokenIntentInput,
 };
 use anyhow::{Context, Result};
@@ -322,6 +322,8 @@ const MAX_UNDECIDED_SPEECH: usize = 4;
 const DECISION_TIMEOUT: Duration = Duration::from_secs(4);
 /// An utterance that waited longer than this for its turn may no longer match the screen.
 const MAX_DECISION_WAIT: Duration = Duration::from_secs(5);
+/// A longer incomplete utterance is refused, never shortened.
+const MAX_PENDING_SPEECH_BYTES: usize = 4096;
 /// Method hint for a resumed goal that has no spoken correction.
 const RESUMED_METHOD: &str = "keep the current method";
 
@@ -563,6 +565,37 @@ struct HeardInstruction {
     prepared: Option<PreparedIntent>,
 }
 
+/// The latest incomplete final. It does nothing unless the very next final completes it.
+struct PendingSpeech {
+    /// The utterance, and the state its `Wait` decision was made against.
+    key: PreviewKey,
+    arrived: Instant,
+    superseded: CancellationToken,
+}
+
+impl PendingSpeech {
+    /// Whether the given utterance may still complete this one. Check before asking for a
+    /// decision, and again under the lock that accepts it.
+    fn may_join(&self, st: &OrchestratorState, utterance: u32, epoch: u64) -> bool {
+        !st.closed
+            && !self.superseded.is_cancelled()
+            && self.arrived.elapsed() <= MAX_DECISION_WAIT
+            && self.key.utterance.checked_add(1) == Some(utterance)
+            && self.key.epoch == epoch
+            && epoch >= st.speech_epoch_floor
+            && st.preview_key(self.key.utterance, epoch, &self.key.text) == self.key
+    }
+
+    /// Returns once this can no longer be completed.
+    async fn expired(&self) {
+        let deadline = tokio::time::Instant::from_std(self.arrived + MAX_DECISION_WAIT);
+        tokio::select! {
+            _ = self.superseded.cancelled() => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+}
+
 /// Hands transcripts to a task that decides and applies them one at a time, in order. The speech
 /// worker must stay free to handle a cancellation while a decision is pending.
 struct WeakSpeechHandler {
@@ -579,12 +612,28 @@ impl WeakSpeechHandler {
         let session = target.clone();
         // Ends with the speech worker, which owns the only sender.
         tokio::spawn(async move {
-            while let Some(heard) = heard.recv().await {
+            let mut pending: Option<PendingSpeech> = None;
+            loop {
+                let next = match &pending {
+                    Some(incomplete) => tokio::select! {
+                        biased;
+                        _ = incomplete.expired() => None,
+                        next = heard.recv() => Some(next),
+                    },
+                    None => Some(heard.recv().await),
+                };
+                let Some(next) = next else {
+                    pending = None;
+                    continue;
+                };
+                let Some(heard) = next else {
+                    break;
+                };
                 let Some(orch) = session.upgrade() else {
                     break;
                 };
                 let utterance = heard.utterance;
-                if orch.handle_spoken_instruction(heard).await.is_err() {
+                if orch.handle_spoken_instruction(heard, &mut pending).await.is_err() {
                     warn!(session_id = %orch.session_id, utterance, "error processing spoken instruction");
                 }
             }
@@ -2471,23 +2520,47 @@ impl SessionOrchestrator {
     async fn handle_spoken_instruction(
         self: &Arc<Self>,
         heard: HeardInstruction,
+        pending: &mut Option<PendingSpeech>,
     ) -> Result<()> {
-        let Some((intent, decided)) = self.decide(&heard).await else {
+        // Every final uses up the pending one, whatever is decided. A custom classifier is never
+        // shown it, so it cannot ask to join.
+        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
+        let Some((mut intent, decided, key)) = self.decide(&heard, previous.as_ref()).await else {
             return Ok(());
         };
         let HeardInstruction {
             utterance,
             epoch,
-            text,
+            mut text,
             arrived,
+            superseded,
             ..
         } = heard;
         let accepted = {
             let mut st = self.state.lock().await;
+            if intent == SpokenIntent::Join {
+                // The decision took time, so the pending words may be out of date by now.
+                let first = previous.filter(|first| {
+                    !superseded.is_cancelled()
+                        && decided.still_applies(&st, false)
+                        && first.may_join(&st, utterance, epoch)
+                });
+                if let Some(first) = first {
+                    text = format!("{} {text}", first.key.text);
+                    intent = SpokenIntent::Instruction;
+                }
+            }
             // A queued final can begin classification after the interruption and get a
             // new decision fence. Its original audio epoch still cannot resume work.
             let stops = matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything);
-            (epoch >= st.speech_epoch_floor || stops) && st.speech_order.accept(utterance, intent)
+            let fresh_wait = intent != SpokenIntent::Wait
+                || (!superseded.is_cancelled()
+                    && arrived.elapsed() <= MAX_DECISION_WAIT
+                    && decided.still_applies(&st, false)
+                    && st.preview_key(utterance, epoch, &text) == key);
+            fresh_wait && intent != SpokenIntent::Join
+                && (epoch >= st.speech_epoch_floor || stops)
+                && st.speech_order.accept(utterance, intent)
         };
         if !accepted {
             if intent != SpokenIntent::Ignore {
@@ -2508,7 +2581,16 @@ impl SessionOrchestrator {
                 return Ok(());
             }
             SpokenIntent::Continue => return self.continue_held_work(decided).await,
-            SpokenIntent::Ignore => return Ok(()),
+            // An unjoined `Join` was refused above.
+            SpokenIntent::Ignore | SpokenIntent::Join => return Ok(()),
+            SpokenIntent::Wait => {
+                if text.len() > MAX_PENDING_SPEECH_BYTES {
+                    self.report_refusal(SPEECH_NOT_ROUTED).await;
+                } else {
+                    *pending = Some(PendingSpeech { key, arrived, superseded });
+                }
+                return Ok(());
+            }
             SpokenIntent::Queue => {
                 if self.queue_instruction(decided, utterance, &text).await {
                     return Ok(());
@@ -2704,10 +2786,14 @@ impl SessionOrchestrator {
 
     /// Asks for a decision without holding any lock, so typed input and cancellation go ahead.
     /// `None` means the utterance must be dropped. The user is told, unless newer input
-    /// overtook it. Running and held work stays as it is.
-    async fn decide(&self, heard: &HeardInstruction) -> Option<(SpokenIntent, DecisionFence)> {
+    /// overtook it. Running and held work stays as it is. The key is the state that was decided on.
+    async fn decide(
+        &self,
+        heard: &HeardInstruction,
+        previous: Option<&PendingSpeech>,
+    ) -> Option<(SpokenIntent, DecisionFence, PreviewKey)> {
         use futures_util::FutureExt;
-        let (decided, goal, held, queued) = {
+        let (decided, key, pending) = {
             let st = self.state.lock().await;
             // From here on, the fence taken in this same lock also catches newer input.
             if heard.superseded.is_cancelled() {
@@ -2717,28 +2803,33 @@ impl SessionOrchestrator {
                 epoch: st.generation_epoch,
                 stop_safe_transitions: st.stop_safe_transitions,
             };
-            if let Some(prepared) = &heard.prepared {
-                let key = st.preview_key(heard.utterance, heard.epoch, &heard.text);
+            let key = st.preview_key(heard.utterance, heard.epoch, &heard.text);
+            let pending = previous
+                .filter(|first| first.may_join(&st, heard.utterance, heard.epoch))
+                .map(|first| first.key.text.as_str());
+            // A preview was routed without the pending words, so it cannot decide about them.
+            if let Some(prepared) = heard.prepared.as_ref().filter(|_| pending.is_none()) {
                 if let Some(intent) = prepared.matching(&key) {
                     if heard.arrived.elapsed() <= MAX_DECISION_WAIT && !st.closed {
                         debug!(stage = "speech_route_reused", utterance = heard.utterance);
-                        return Some((intent, decided));
+                        return Some((intent, decided, key));
                     }
                 }
             }
-            (decided, st.routing_goal(), st.hold.is_some(), st.queue.len())
+            (decided, key, pending)
         };
+        let goal = key.goal.clone();
         let input = SpokenIntentInput {
             transcript: &heard.text,
             active_goal: goal.as_deref(),
-            held,
-            queued,
+            held: key.held,
+            queued: key.queued,
         };
         let decision = async move {
             match &self.spoken_intent {
                 Some(classifier) => Ok(classifier.classify(input).await),
                 None => {
-                    route_with_primary_model(&self.cua, input, heard.superseded.clone()).await
+                    route_with_pending(&self.cua, input, heard.superseded.clone(), pending).await
                 }
             }
         };
@@ -2750,7 +2841,7 @@ impl SessionOrchestrator {
                 biased;
                 _ = heard.superseded.cancelled() => return None,
                 decision = tokio::time::timeout(DECISION_TIMEOUT, decision) => match decision {
-                    Ok(Ok(Ok(intent))) => return Some((intent, decided)),
+                    Ok(Ok(Ok(intent))) => return Some((intent, decided, key)),
                     Ok(Ok(Err(failure))) => failure,
                     Ok(Err(_)) => "panicked",
                     Err(_) => "timed_out",

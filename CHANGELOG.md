@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let the primary speech router wait for one incomplete instruction and explicitly join the next final within five seconds. Rust callers matching `SpokenIntent` exhaustively must handle `Wait` and `Join`.
+
 - Retain the most recent interrupted command outcome when repeated interruptions put work on hold.
 
 - Keep pending spoken stops effective when interrupted commands pause work, without letting older speech resume it.
