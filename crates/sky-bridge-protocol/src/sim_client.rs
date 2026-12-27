@@ -246,6 +246,8 @@ struct SimClientInner {
     closed: AtomicBool,
     server_audio_packets: AtomicUsize,
     server_audio_sound: AtomicBool,
+    protocol_faults: AtomicUsize,
+    stale_commands: AtomicUsize,
 }
 
 /// Full Rust `webrtc-rs` Skydive Transceiver v1 Client Simulator enforcing all 12 `Skydive.app` wire invariants!
@@ -504,6 +506,8 @@ impl SkyBridgeSimClient {
             closed: AtomicBool::new(false),
             server_audio_packets: AtomicUsize::new(0),
             server_audio_sound: AtomicBool::new(false),
+            protocol_faults: AtomicUsize::new(0),
+            stale_commands: AtomicUsize::new(0),
         });
 
         // The server's audio track, which should only ever carry silence.
@@ -547,11 +551,15 @@ impl SkyBridgeSimClient {
                 let inner_c = Arc::clone(&inner_m);
                 let exec_c = Arc::clone(&exec_m);
                 let tx = events_tx.clone();
+                // Reserve before handing off the future. Failed, cancelled and unfinished
+                // callbacks must not look like successfully processed messages at scoring.
+                inner_c.protocol_faults.fetch_add(1, Ordering::AcqRel);
                 Box::pin(async move {
-                    if let Err(e) =
-                        handle_sim_server_message(&inner_c, &exec_c, &tx, msg).await
-                    {
-                        warn!(error = %e, "SkyBridgeSimClient protocol validation error");
+                    match handle_sim_server_message(&inner_c, &exec_c, &tx, msg).await {
+                        Ok(()) => {
+                            inner_c.protocol_faults.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        Err(_) => warn!("SkyBridgeSimClient protocol handling failed"),
                     }
                 })
             }));
@@ -731,6 +739,16 @@ impl SkyBridgeSimClient {
         )
     }
 
+    /// Failed or still outstanding server message callbacks at the time of the read.
+    pub fn protocol_faults(&self) -> usize {
+        self.inner.protocol_faults.load(Ordering::Acquire)
+    }
+
+    /// Ready commands skipped by the picture fence before executor dispatch.
+    pub fn stale_commands(&self) -> usize {
+        self.inner.stale_commands.load(Ordering::Acquire)
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.inner.closed.store(true, Ordering::Release);
         self.inner.pc.close().await?;
@@ -851,6 +869,7 @@ async fn handle_sim_server_message(
                                 .unwrap()
                                 .validate_command_ntp(*input_video_capture_ntp_ms);
                         if !is_fresh {
+                            inner.stale_commands.fetch_add(1, Ordering::AcqRel);
                             results.push(CommandResultItem {
                                 command_id: command_id.clone(),
                                 status: "skipped".to_string(),
