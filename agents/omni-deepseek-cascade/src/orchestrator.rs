@@ -1621,7 +1621,7 @@ impl SessionOrchestrator {
                         None
                     };
                     if let (Some(tracer), Some(req_body)) =
-                        (self.tracer.as_ref(), trace_req_body.clone())
+                        (self.tracer.as_ref(), trace_req_body)
                     {
                         let scrubbed_err = self.config.redact(&err.to_string());
                         // The viewer marks a session as failed if any status starts with `error`.
@@ -1705,7 +1705,7 @@ impl SessionOrchestrator {
                     telemetry,
                 } => {
                     if let (Some(tracer), Some(req_body)) =
-                        (self.tracer.as_ref(), trace_req_body.clone())
+                        (self.tracer.as_ref(), trace_req_body)
                     {
                         tracer.record_cua_turn(CuaTurnTraceRecord {
                             unix_ms: turn_started_unix_ms,
@@ -1857,7 +1857,7 @@ impl SessionOrchestrator {
 
             if summary.was_interrupted {
                 if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body.clone())
+                    (self.tracer.as_ref(), trace_req_body)
                 {
                     tracer.record_cua_turn(CuaTurnTraceRecord {
                         unix_ms: turn_started_unix_ms,
@@ -1948,7 +1948,7 @@ impl SessionOrchestrator {
                 asked_to_confirm_finish = true;
                 consecutive_empty_turns = 0;
                 if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body.clone())
+                    (self.tracer.as_ref(), trace_req_body)
                 {
                     tracer.record_cua_turn(CuaTurnTraceRecord {
                         unix_ms: turn_started_unix_ms,
@@ -1994,7 +1994,7 @@ impl SessionOrchestrator {
                 && og_parse_errors.is_empty()
             {
                 if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body.clone())
+                    (self.tracer.as_ref(), trace_req_body)
                 {
                     tracer.record_cua_turn(CuaTurnTraceRecord {
                         unix_ms: turn_started_unix_ms,
@@ -2046,7 +2046,7 @@ impl SessionOrchestrator {
                         og_parse_errors.join(" | ")
                     );
                     if let (Some(tracer), Some(req_body)) =
-                        (self.tracer.as_ref(), trace_req_body.clone())
+                        (self.tracer.as_ref(), trace_req_body)
                     {
                         tracer.record_cua_turn(CuaTurnTraceRecord {
                             unix_ms: turn_started_unix_ms,
@@ -2098,7 +2098,7 @@ impl SessionOrchestrator {
                     continue;
                 }
                 if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body.clone())
+                    (self.tracer.as_ref(), trace_req_body)
                 {
                     tracer.record_cua_turn(CuaTurnTraceRecord {
                         unix_ms: turn_started_unix_ms,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move the prepared trace request into the turn record instead of copying its screenshots again on early exits.
+
 - Move prepared screenshot history into the first HTTP request without copying it. Cache the prefix on retry and refresh the live frame each time.
 
 - Reject speech decisions five seconds after receiving the final transcript, including time spent waiting for locks, queueing and classification.
