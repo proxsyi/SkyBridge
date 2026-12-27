@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop on conflicting results for the same pending command rather than trusting the last reply or suppressing key release.
+
 - Reject conflicting batch numbers as action evidence and keep release cleanup armed after an unrelated skip. Legacy replies without a batch number still match ordinary actions by ID.
 
 - Stop rather than retry when the client omits an action result or the receipt deadline expires. Allow 12 seconds for receipts so a lost connection can cancel the task first.
