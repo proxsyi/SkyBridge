@@ -154,7 +154,18 @@ impl RealtimeClient {
                     if cancel.is_cancelled() {
                         return Ok(cancelled(accumulated, telemetry, started_at));
                     }
-                    sink.on_delta(delta).await?;
+                    let mut delivery = sink.on_delta(delta);
+                    tokio::select! {
+                        biased;
+                        delivered = &mut delivery => delivered?,
+                        _ = cancel.cancelled() => {
+                            // Cancel only this response now. The sink may own a serialized
+                            // native write, so let that same future finish before cleanup.
+                            drop(feed);
+                            delivery.await?;
+                            return Ok(cancelled(accumulated, telemetry, started_at));
+                        }
+                    }
                     window.delivered(delta);
                 }
                 Some("response.done") => {
