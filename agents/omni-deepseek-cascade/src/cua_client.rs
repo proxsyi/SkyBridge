@@ -775,13 +775,13 @@ impl CuaConversationHistory {
 
     /// Assemble OpenAI-compatible multimodal `messages` with at most `K` JPEG images.
     pub fn build_messages(&self, frame: &CuaFrameInput) -> (String, String, Vec<Value>) {
-        self.build_messages_with_method(frame, None)
+        self.build_cached_messages(frame, None)
     }
 
-    /// Same messages as `build_messages_with_method`, but moves a current prepared prefix into
+    /// Same messages as `build_cached_messages`, but moves a current prepared prefix into
     /// this one request instead of copying its images. Never fills the retry cache, so a later
     /// call for the same turn renders the prefix again.
-    pub(crate) fn build_realtime_messages(
+    pub(crate) fn build_once(
         &self,
         frame: &CuaFrameInput,
         method: Option<&str>,
@@ -789,7 +789,21 @@ impl CuaConversationHistory {
         self.assemble_live_turn(frame, method, self.take_prefix_messages())
     }
 
-    pub(crate) fn build_messages_with_method(
+    pub(crate) fn build_http_messages(
+        &self,
+        frame: &CuaFrameInput,
+        method: Option<&str>,
+        failed_requests: usize,
+    ) -> (String, String, Vec<Value>) {
+        // Most requests succeed. Only retain a reusable copy once a retry is needed.
+        if failed_requests == 0 {
+            self.build_once(frame, method)
+        } else {
+            self.build_cached_messages(frame, method)
+        }
+    }
+
+    fn build_cached_messages(
         &self,
         frame: &CuaFrameInput,
         method: Option<&str>,
@@ -1597,17 +1611,17 @@ mod tests {
         let (prompt, image, _) = history.build_messages(&frame);
         history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
         frame.jpeg_bytes = vec![2];
-        let expected = history.build_messages_with_method(&frame, Some("updated"));
+        let expected = history.build_cached_messages(&frame, Some("updated"));
         let pointer = |messages: &[Value]| {
             messages[1]["content"][1]["image_url"]["url"].as_str().unwrap().as_ptr()
         };
         let original = pointer(&history.prefix_cache.borrow().as_ref().unwrap().messages);
-        let actual = history.build_realtime_messages(&frame, Some("updated"));
+        let actual = history.build_once(&frame, Some("updated"));
         assert_eq!(actual, expected);
         assert_eq!(pointer(&actual.2), original);
         assert!(!history.has_current_prefix());
         frame.jpeg_bytes = vec![3];
-        let fresh = history.build_realtime_messages(&frame, None);
+        let fresh = history.build_once(&frame, None);
         assert_ne!(fresh.1, actual.1);
         assert!(!history.has_current_prefix());
         assert_eq!(fresh, history.build_messages(&frame));
@@ -1669,6 +1683,32 @@ mod tests {
         assert!(history.adopt_prefix(&mut job));
         assert_eq!(history.cached_prefix_messages(), history.build_prefix_messages_uncached());
         assert!(history.prepare_prefix(&cancel).is_none());
+    }
+
+    #[test]
+    fn http_first_attempt_moves_history_and_retries_keep_fresh_input() {
+        let mut history = CuaConversationHistory::new("inspect", 2);
+        let mut frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1],
+        };
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
+        frame.jpeg_bytes = vec![2];
+        let expected = history.build_cached_messages(&frame, Some("updated"));
+        let prior_image = |messages: &[Value]| {
+            messages[1]["content"][1]["image_url"]["url"].as_str().unwrap().as_ptr()
+        };
+        let original = prior_image(&history.prefix_cache.borrow().as_ref().unwrap().messages);
+        let first = history.build_http_messages(&frame, Some("updated"), 0);
+        assert_eq!(first, expected);
+        assert_eq!(prior_image(&first.2), original, "copied the prepared screenshot");
+        assert!(!history.has_current_prefix());
+
+        frame.jpeg_bytes = vec![3];
+        let retry = history.build_http_messages(&frame, None, 1);
+        assert!(history.has_current_prefix());
+        assert_ne!(first.1, retry.1);
+        assert_eq!(retry, history.build_messages(&frame));
     }
 
     #[tokio::test]

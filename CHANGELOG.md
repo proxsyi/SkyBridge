@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move prepared screenshot history into the first HTTP request without copying it. Cache the prefix on retry and refresh the live frame each time.
+
 - Reject speech decisions five seconds after receiving the final transcript, including time spent waiting for locks, queueing and classification.
 
 - Keep Stop Everything responsive when the first of two overlapping speech decisions finishes and the second stalls.
