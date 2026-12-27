@@ -410,6 +410,18 @@ impl SseDecoder {
     }
 }
 
+/// A send error after connection establishment is ambiguous: the provider may
+/// already have accepted the POST. Never ask the orchestrator to repeat it.
+pub(crate) fn model_send_error(err: reqwest::Error, describe: impl FnOnce(&str) -> String) -> anyhow::Error {
+    if err.is_timeout() {
+        InferenceTimeout::First.into()
+    } else if err.is_connect() {
+        RetryableRequestError(describe(&err.without_url().to_string())).into()
+    } else {
+        anyhow::anyhow!("Model request delivery could not be confirmed")
+    }
+}
+
 /// The request failed before any reply text, in a way that may pass. Holds the redacted error.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -1431,6 +1443,61 @@ mod tests {
         assert!(partial_content.is_empty());
         assert_eq!(telemetry.turn_index, 7);
         assert!(telemetry.total_ms > 0.0);
+    }
+
+    #[tokio::test]
+    async fn accepted_post_without_response_headers_is_not_retryable() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let mut retryable = Vec::new();
+        for anthropic in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let client = if anthropic {
+                CuaClient::Anthropic(
+                    AnthropicCuaClient::with_params(url, Default::default(), "fixture".into()).unwrap(),
+                )
+            } else {
+                CuaClient::OpenAiCompat(
+                    DeepSeekCuaClient::with_params(url, Default::default(), "fixture".into()).unwrap(),
+                )
+            };
+            let accept = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut input = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                input.read_exact(&mut body).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["model"], "fixture");
+                // Drop the socket after accepting the complete POST, before replying.
+            };
+            let frame = CuaFrameInput {
+                width: 640, height: 360, capture_ntp_ms: 1, jpeg_bytes: vec![],
+            };
+            let mut sink = FnDeltaSink(|_: &str| panic!("unexpected delta"));
+            let messages = vec![json!({"role": "user", "content": "click"})];
+            let turn = client.stream_turn_with_thinking(
+                1, &frame, messages, false, CancellationToken::new(), &mut sink,
+            );
+            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(accept, turn)
+            }).await.unwrap();
+            let err = result.unwrap_err();
+            assert!(!err.is::<InferenceTimeout>() && !err.is::<RefusedRequestError>());
+            retryable.push(err.is::<RetryableRequestError>());
+        }
+        assert_eq!(retryable, [false, false]);
     }
 
     #[tokio::test]

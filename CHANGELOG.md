@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop retrying ambiguous HTTP sends to OpenAI-compatible and Anthropic model endpoints when the provider may already have accepted the request.
+
 - Warn when actions may already have taken effect before a model timeout, while preserving the timeout reason and native failure code.
 
 - Allow an explicitly confirmed, keyless loopback vision model in the Rust reaction benchmark, limited to two local HTTP requests per trial.
