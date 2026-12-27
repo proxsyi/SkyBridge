@@ -1303,6 +1303,16 @@ pub struct CommandResultItem {
     pub output: Option<serde_json::Value>,
 }
 
+impl CommandResultItem {
+    /// A coded legacy reply or contradictory cancellation cannot establish what ran.
+    pub fn has_uncertain_effects(&self) -> bool {
+        !matches!(self.status.as_str(), "skipped" | "failed")
+            && self.code.as_deref() != Some("stale_context")
+            && (self.code.as_deref() == Some("cancelled")
+                || (self.status.is_empty() && self.code.is_some()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CommandBatchOutcome {
     pub event_id: String,

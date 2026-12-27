@@ -280,6 +280,9 @@ pub fn format_execution_outcome(results: &[CommandResultItem], had_stale_context
     if results.is_empty() {
         return "dispatched".to_owned();
     }
+    if results.iter().any(CommandResultItem::has_uncertain_effects) {
+        return "Uncertain command result; do not replay dispatched actions.".to_owned();
+    }
     let total = results.len();
     // A stale_context code contradicts a succeeded status, so it is not evidence of success.
     let is_success = |r: &CommandResultItem| {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Stop without retrying when an action receipt has a contradictory cancellation or a non-stale code without a status.
 - Report an unverified result instead of success when the model repeats `finish` with no confirmed action and no independent evidence.
 
 - Move the prepared trace request into the turn record instead of copying its screenshots again on early exits.
