@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restrict the offline reaction fixture to one authenticated simulator admission and two authenticated scripted model requests per run.
+
 - Fail visual reaction scoring on rejected or unfinished simulator messages and report stale commands separately.
 
 - Add a private visual reaction benchmark with a scripted loopback mode and an inert WebRTC simulator that checks rendered hits, misses and duplicate clicks.

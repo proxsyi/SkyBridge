@@ -4,18 +4,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::{http::header::CONTENT_TYPE, routing::post, Router};
+use sky_bridge_agent_server::build_agent_router;
 use sky_bridge_agent_server::config::{
     AgentServerConfig, SecretApiKey, DEFAULT_FRAME_SETTLE_THRESHOLD,
     DEFAULT_FRESH_FRAME_TIMEOUT_MS, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_CUA_TURNS,
     DEFAULT_MAX_SETTLE_MS, DEFAULT_SLIDING_WINDOW_IMAGES, DEFAULT_TRACE_MAX_SESSIONS,
 };
 use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
-use sky_bridge_agent_server::spawn_ephemeral_server;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 /// Stops the agent server and the scripted model when dropped.
 pub struct Server {
     pub port: u16,
+    pub ticket: String,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -25,6 +26,33 @@ impl Drop for Server {
             task.abort();
         }
     }
+}
+
+/// Reserve before dispatch. Neither cancellation nor a failed response refunds admission.
+pub(super) fn limited(app: Router, path: &'static str, ticket: String, limit: usize) -> Router {
+    use axum::extract::Request;
+    use axum::http::{header::AUTHORIZATION, Method, StatusCode};
+    use axum::middleware::{from_fn, Next};
+    use std::sync::atomic::AtomicUsize;
+
+    let expected = format!("Bearer {ticket}");
+    let remaining = Arc::new(AtomicUsize::new(limit));
+    app.layer(from_fn(move |mut request: Request, next: Next| {
+        let permitted = request.method() == Method::POST
+            && request.uri().path_and_query().map(|p| p.as_str()) == Some(path)
+            && request.headers().get_all(AUTHORIZATION).iter().count() == 1
+            && request.headers()[AUTHORIZATION].as_bytes() == expected.as_bytes()
+            && remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok();
+        async move {
+            if !permitted {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            request.headers_mut().remove(AUTHORIZATION);
+            Ok(next.run(request).await)
+        }
+    }))
 }
 
 /// The model clicks `target` once, then finishes. `dirty` adds a wrong click before the hit and a
@@ -64,16 +92,19 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
     );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let model_addr = listener.local_addr()?;
+    let model_ticket = uuid::Uuid::new_v4().to_string();
+    let app = limited(app, "/v1/chat/completions", model_ticket.clone(), 2);
     let model = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
     // Owns the model task already, so a failed agent start still stops it.
     let mut server = Server {
         port: 0,
+        ticket: uuid::Uuid::new_v4().to_string(),
         tasks: vec![model],
     };
 
-    let (addr, _backend, agent) = spawn_ephemeral_server(AgentServerConfig {
+    let (router, _backend) = build_agent_router(AgentServerConfig {
         host: Ipv4Addr::LOCALHOST.into(),
         port: 0,
         tls_cert: None,
@@ -82,7 +113,7 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         voice_protocol: VoiceProtocol::None,
         speech_helper: None,
         coordinate_space: CoordinateSpace::Pixels,
-        dashscope_api_key: SecretApiKey::new(""),
+        dashscope_api_key: SecretApiKey::new(model_ticket),
         dashscope_http_url: format!("http://{model_addr}/v1/chat/completions"),
         cua_model: "fixture".to_owned(),
         guardian: None,
@@ -95,9 +126,12 @@ pub async fn start(target: (i32, i32), dirty: bool) -> anyhow::Result<Server> {
         json_logs: false,
         trace_dir: None,
         trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
-    })
-    .await?;
-    server.port = addr.port();
-    server.tasks.push(agent);
+    })?;
+    let router = limited(router, "/realtime/sd?dcid=0", server.ticket.clone(), 1);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    server.port = listener.local_addr()?.port();
+    server.tasks.push(tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    }));
     Ok(server)
 }
