@@ -2208,9 +2208,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_cut_off_replies_drop_unfinished_line_and_are_retried() {
         use sky_bridge_protocol::{CommandPayload, CommandUpdate};
-        for (complete, partial, expected_presses) in
-            [("press a\n", "press f1", 1), ("", "text unfinished words", 0), ("press a\n", "", 1)]
-        {
+        for (complete, partial, first_reason, expected_presses) in [
+            ("press a\n", "press f1", "length", 1),
+            ("", "text unfinished words", "length", 0),
+            ("press a\n", "", "length", 1),
+            ("press a\n", "press f2", "incomplete", 1),
+        ] {
             let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mock_addr = mock.local_addr().unwrap();
             let bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
@@ -2223,7 +2226,7 @@ mod tests {
                         let mut seen = seen.lock().await;
                         seen.push(String::from_utf8_lossy(&body).into_owned());
                         let (content, reason) = match seen.len() {
-                            1 => (format!("{complete}{partial}"), "length"),
+                            1 => (format!("{complete}{partial}"), first_reason),
                             2 => (String::new(), "length"),
                             _ => ("finish\n".to_owned(), "stop"),
                         };

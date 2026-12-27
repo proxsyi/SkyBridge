@@ -594,7 +594,8 @@ where
 
     match finish_reason {
         Some(
-            "length" | "content_filter" | "insufficient_system_resource" | "aborted" | "cancelled",
+            "length" | "content_filter" | "insufficient_system_resource" | "aborted" | "cancelled"
+            | "incomplete",
         ) => {
             telemetry.reply_cut_off = true;
             Ok(true)
@@ -889,7 +890,12 @@ mod tests {
 
     #[tokio::test]
     async fn accepts_one_json_completion_instead_of_a_stream() {
-        for (reason, cut_off) in [("\"stop\"", false), ("\"length\"", true), ("null", false)] {
+        for (reason, cut_off) in [
+            ("\"stop\"", false),
+            ("\"length\"", true),
+            ("\"incomplete\"", true),
+            ("null", false),
+        ] {
             let body = format!(
                 "{{\n  \"choices\": [{{\n    \"message\": {{\"content\": \"press a\\npress b\"}},\n    \"finish_reason\": {reason}\n  }}],\n  \"usage\": {{\"prompt_tokens\": 9}}\n}}"
             );
