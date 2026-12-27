@@ -1,6 +1,8 @@
 use crate::cua_client::{CuaClient, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome};
 use async_trait::async_trait;
 use serde_json::json;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// Routing decision for one accepted final transcript.
@@ -132,6 +134,98 @@ pub(crate) async fn route_with_primary_model(
             .ok_or("malformed"),
         Ok(CuaStreamOutcome::Cancelled { .. }) => Err("cancelled"),
         Err(_) => Err("request_failed"),
+    }
+}
+
+/// A preview waits this long before its request, so a draft that is still changing sends none.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Limits the whole preview, debounce included, and the age at which its decision is usable.
+const PREVIEW_MAX_AGE: Duration = Duration::from_secs(4);
+
+/// Everything an early decision depended on. Has no `Debug`, so it cannot be logged by accident.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PreviewKey {
+    pub(crate) utterance: u32,
+    pub(crate) epoch: u64,
+    pub(crate) generation: u64,
+    pub(crate) transitions: u64,
+    pub(crate) text: String,
+    pub(crate) goal: Option<String>,
+    pub(crate) held: bool,
+    pub(crate) queued: usize,
+}
+
+/// A decision made before the final transcript. It is only a guess until `matching` accepts it.
+pub(crate) struct PreparedIntent {
+    pub(crate) key: PreviewKey,
+    pub(crate) intent: SpokenIntent,
+    /// When the preview started, before its debounce.
+    pub(crate) started: Instant,
+}
+
+impl PreparedIntent {
+    /// The decision, if nothing it depended on has changed and it is recent enough.
+    pub(crate) fn matching(&self, key: &PreviewKey) -> Option<SpokenIntent> {
+        (self.key == *key && self.started.elapsed() <= PREVIEW_MAX_AGE).then_some(self.intent)
+    }
+}
+
+/// Routes a draft transcript in the background. It only decides and never acts. Dropping it
+/// cancels its own request, not the parent token.
+pub(crate) struct PreviewJob {
+    utterance: u32,
+    cancel: CancellationToken,
+    result: oneshot::Receiver<PreparedIntent>,
+}
+
+impl PreviewJob {
+    /// Must be called within a Tokio runtime.
+    pub(crate) fn start(key: PreviewKey, cua: CuaClient, parent: CancellationToken) -> Self {
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + PREVIEW_MAX_AGE;
+        let utterance = key.utterance;
+        let cancel = parent.child_token();
+        let child = cancel.clone();
+        let (send, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let decision = async {
+                tokio::select! {
+                    biased;
+                    _ = child.cancelled() => return None,
+                    _ = tokio::time::sleep(PREVIEW_DEBOUNCE) => {}
+                }
+                if child.is_cancelled() {
+                    return None;
+                }
+                let input = SpokenIntentInput {
+                    transcript: &key.text,
+                    active_goal: key.goal.as_deref(),
+                    held: key.held,
+                    queued: key.queued,
+                };
+                route_with_primary_model(&cua, input, child.clone()).await.ok()
+            };
+            // Without a decision the sender is dropped, and `ready` returns `None`.
+            if let Ok(Some(intent)) = tokio::time::timeout_at(deadline, decision).await {
+                let _ = send.send(PreparedIntent { key, intent, started });
+            }
+        });
+        Self { utterance, cancel, result }
+    }
+
+    pub(crate) fn utterance(&self) -> u32 {
+        self.utterance
+    }
+
+    /// Takes the decision without waiting. A preview that is still running is cancelled.
+    pub(crate) fn ready(mut self) -> Option<PreparedIntent> {
+        self.result.try_recv().ok()
+    }
+}
+
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 

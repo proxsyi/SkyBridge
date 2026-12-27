@@ -16,23 +16,36 @@ cargo build --release -p omni-deepseek-cascade
 | Turn on | `--voice-model local` | `SKY_BRIDGE_VOICE_MODEL=local` | `none` (off) |
 | Helper program | `--speech-helper` | `SKY_BRIDGE_SPEECH_HELPER` | `sky-bridge-speech` next to the server program |
 | Language | | `SKY_BRIDGE_SPEECH_LOCALE`, such as `en-US` | Your Mac's language |
+| [Early routing](#early-routing-optional) | | `SKY_BRIDGE_SPECULATIVE_ROUTING=1` | Off |
 
 Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
 
-The bundled helper uses the first pass for previews only. At the end of speech it reprocesses the whole utterance once with the same on-device recognizer, without provisional results. Only this second pass supplies the final text. It keeps at most 60 seconds plus 300 ms of pre-roll per utterance in memory, never writes audio to disk, and skips the second pass for discarded speech. If input backs up beyond 512 queued frames the helper fails rather than skipping audio inside a command. Custom helpers need not make two passes.
+The bundled helper uses the first pass for previews only. Previews stay on your Mac unless you turn on early routing. At the end of speech it reprocesses the whole utterance once with the same on-device recognizer, without provisional results. Only this second pass supplies the final text. It keeps at most 60 seconds plus 300 ms of pre-roll per utterance in memory, never writes audio to disk, and skips the second pass for discarded speech. If input backs up beyond 512 queued frames the helper fails rather than skipping audio inside a command. Custom helpers need not make two passes.
 
 ## Helper replies
 
 Each stdout line contains one JSON object. The helper reports readiness with `{"ready":true}` and errors with `{"error":"message"}`.
 
-- `{"id":7,"preview":"current words"}` replaces the preceding preview for that utterance. This optional local update cannot start, steer, or queue a task. It is not sent to the planner.
+- `{"id":7,"preview":"current words"}` replaces the preceding preview for that utterance. This optional update cannot start, steer, stop or queue a task, and is never used to plan actions. It stays local unless early routing is on.
 - `{"id":7,"text":"final transcript"}` is the only executable form. The bridge accepts it once, after speech ends, for a recent pending utterance. Extra fields are rejected, even `"final":true`. Existing final-only helpers remain compatible.
 
-The selected primary model routes each accepted final transcript in a separate text-only request. This includes stop requests and anything the microphone picked up as background speech. The request includes up to 1,000 characters of the active or held goal, the hold flag and queue size. It adds latency and may cost tokens. No second model or local phrase list is used. Typed prompts bypass routing.
+The selected primary model routes each accepted final transcript in a separate text-only request, unless early routing already has a matching label. This includes stop requests and anything the microphone picked up as background speech. The request includes up to 1,000 characters of the active or held goal, the hold flag and queue size. It adds latency and may cost tokens. No second model or local phrase list is used. Typed prompts bypass routing.
 
 The reply must be a single complete label. It cannot execute desktop commands. A new instruction starts or replaces a task with the original transcript. A correction changes only the method, not the goal or its permissions.
 
 The bridge ignores corrections without an executing task or from an older run, including delayed speech results after a replacement. It keeps the same task, turn budget and completed history, stops the old stream and pending actions, then requests a fresh screen before continuing. Only the latest single-line correction (at most 256 bytes, no control characters) is kept alongside the original goal. The optional Guardian receives those user instructions, not planner history or feedback. The bridge does not replay earlier commands. Already delivered actions cannot be undone, and a fresh frame does not guarantee the intended field has focus.
+
+## Early routing (optional)
+
+Use only an inference-only endpoint with no external tools or side effects. Set `SKY_BRIDGE_SPECULATIVE_ROUTING=1` to start routing before you finish speaking. This can shorten the wait after speech ends. It is off by default.
+
+When a preview has not changed for 300 ms, the bridge sends its text to the selected model in a text-only routing request, with the same goal, hold and queue details as a normal one. No screenshots or audio are sent.
+
+- **Privacy:** the model can receive tentative words, including ones later revised or never accepted as an instruction.
+- **Cost:** revisions can cause extra requests, which may be paid, even if their labels are never used.
+- **Safety:** nothing happens before the final transcript is accepted. An early request only yields a routing label; it never plans or runs an action.
+
+The label is reused only if it is ready, the final text matches the preview exactly, the task, goal, hold and queue state is unchanged, and no more than four seconds have passed since the early request started. Otherwise the label is discarded and the final transcript is routed as usual.
 
 ## Pause, continue and queue
 
@@ -61,7 +74,7 @@ Rust integrations can replace routing via `with_spoken_intent_classifier`. The p
 
 ## Saved loopback profiles
 
-**Voice is on by default** in the menu app on macOS 26 or newer with the bundled speech helper. This includes existing saved loopback profiles after an update. Use Skydive’s voice controls to speak or mute. SkyBridge processes incoming session audio on your Mac, not through a separate microphone. The selected model receives final transcripts and may forward them remotely. Only use profiles you trust. This does not enable recording.
+**Voice is on by default** in the menu app on macOS 26 or newer with the bundled speech helper. This includes existing saved loopback profiles after an update. Use Skydive’s voice controls to speak or mute. SkyBridge processes incoming session audio on your Mac, not through a separate microphone. The selected model receives final transcripts, plus tentative ones if early routing is on, and may forward them remotely. Only use profiles you trust. This does not enable recording.
 
 To keep the app typed-only across restarts, quit it, run `defaults write com.skybridge.menubar DisableLocalSpeech -bool true` and reopen it. Set that preference to `false` and relaunch to restore the default. This opt-out takes priority over any speech URL.
 
@@ -92,4 +105,4 @@ The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are
 - Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.
 - If the helper fails three times in a row, speech turns off for that session. Typed prompts keep working.
 
-**Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. Accepted instructions and corrections go to the configured model and, if enabled, Guardian. Routine lifecycle logs omit the text; model traces can contain it.
+**Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. Every accepted final transcript goes to the configured model for routing, including background speech. Accepted instructions and corrections also go to Guardian if enabled. With early routing on, the configured model also receives tentative text, which may be wrong or later revised. Routine lifecycle logs omit the text; model traces can contain it.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in early speech routing. Tentative words may reach the selected provider when enabled; only an exact accepted final can reuse a ready label.
+
 - Allow explicit Guardian review over a separate Realtime connection to the exact same endpoint and model. Missing model identity or incomplete review blocks dispatch.
 
 - Select a local Realtime model profile in the menu using its exact WebSocket URL. Invalid socket profiles stop startup instead of routing to the default server.

@@ -130,10 +130,16 @@ pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String);
 
     /// Optional incremental preview of a not-yet-final recognizer revision for
-    /// `utterance`. Never an instruction: the caller must not execute, queue or
-    /// otherwise act on this text. A recognizer that never emits previews needs
-    /// no override; the default does nothing.
-    async fn on_partial_preview(&self, _utterance: u32, _text: &str) {}
+    /// `utterance`, with the `epoch` its final would carry. Never an instruction:
+    /// it may be used to prepare routing, but the handler must not execute, queue
+    /// or otherwise act on this text. A recognizer that never emits previews
+    /// needs no override; the default does nothing.
+    async fn on_partial_preview(&self, _utterance: u32, _epoch: u64, _text: &str) {}
+
+    /// Pending speech was discarded or the helper failed, so anything prepared
+    /// from earlier previews is void. May be called with nothing prepared, and
+    /// more than once for the same speech.
+    async fn on_preview_discard(&self) {}
 }
 
 /// One decoded event from a speech recognizer backend, independent of its wire
@@ -624,7 +630,13 @@ impl LocalSpeech {
         }
     }
 
-    async fn audio(&mut self, samples: &[i16], queued: Instant, epoch: u64) {
+    async fn audio(
+        &mut self,
+        samples: &[i16],
+        queued: Instant,
+        epoch: u64,
+        previews: Option<&dyn SpokenInstructionHandler>,
+    ) {
         if queued.saturating_duration_since(self.last_audio) >= AUDIO_GAP {
             let speaking = self.segmenter.speaking;
             self.segmenter.reset();
@@ -641,6 +653,9 @@ impl LocalSpeech {
                 if !self.warned_loading {
                     warn!("speech is ignored until the speech helper finishes loading");
                     self.warned_loading = true;
+                }
+                if let Some(handler) = previews {
+                    handler.on_preview_discard().await;
                 }
                 self.drop_speech().await;
                 self.ignore(samples);
@@ -662,6 +677,9 @@ impl LocalSpeech {
                 }
                 Segment::End => self.end_speech().await,
                 Segment::TooLong => {
+                    if let Some(handler) = previews {
+                        handler.on_preview_discard().await;
+                    }
                     warn!("ignored speech that was too long to be one instruction");
                     self.send_discard_current().await;
                     self.id += 1;
@@ -754,14 +772,21 @@ impl LocalSpeech {
                 // never surface a preview, exactly like a stale/duplicate final is
                 // rejected below. Dropping speech advances `self.id`, so a leftover
                 // `started` entry no longer matches it.
-                let live =
-                    id == self.id && self.started.is_some_and(|(started, ..)| started == id);
-                let pending = self.waiting.iter().any(|waiting| {
-                    waiting.id == id && waiting.ended.elapsed() <= MAX_RESULT_AGE
-                });
-                if !live && !pending {
+                let started = self
+                    .started
+                    .filter(|&(started, ..)| started == id && id == self.id)
+                    .map(|(_, _, epoch)| epoch);
+                let live = started.is_some();
+                let Some(epoch) = started.or_else(|| {
+                    self.waiting
+                        .iter()
+                        .find(|waiting| {
+                            waiting.id == id && waiting.ended.elapsed() <= MAX_RESULT_AGE
+                        })
+                        .map(|waiting| waiting.epoch)
+                }) else {
                     return SpeechOutcome::None;
-                }
+                };
                 // Metadata only: provisional text must never reach the logs.
                 tracing::debug!(
                     stage = "local_speech_preview",
@@ -774,6 +799,7 @@ impl LocalSpeech {
                 );
                 SpeechOutcome::Preview {
                     utterance: id,
+                    epoch,
                     text,
                 }
             }
@@ -819,7 +845,7 @@ impl LocalSpeech {
 enum SpeechOutcome {
     None,
     /// A non-final preview; forward only to the optional preview seam.
-    Preview { utterance: u32, text: String },
+    Preview { utterance: u32, epoch: u64, text: String },
     /// The single verified final result; forward to the instruction handler.
     Instruction { utterance: u32, epoch: u64, text: String },
 }
@@ -835,26 +861,39 @@ async fn run_local_speech(
     speech.ensure_helper();
     loop {
         let speaking = speech.segmenter.speaking;
+        let failures = speech.failures;
         let gap = speech.last_audio + AUDIO_GAP;
         tokio::select! {
             // Queued commands first: a cancel must win over an older result, and queued audio
             // means the speaker has not gone quiet.
             biased;
             command = commands.recv() => match command {
-                Command::Audio(samples, queued, epoch) => speech.audio(&samples, queued, epoch).await,
-                Command::Discard => speech.discard().await,
-                Command::Gap(at) => speech.gap(at).await,
+                Command::Audio(samples, queued, epoch) => speech.audio(&samples, queued, epoch, Some(handler.as_ref())).await,
+                // Void previews first: telling the helper can block on a full pipe.
+                Command::Discard => {
+                    handler.on_preview_discard().await;
+                    speech.discard().await;
+                }
+                // The inbox turns a discard into a gap when audio was still queued.
+                Command::Gap(at) => {
+                    handler.on_preview_discard().await;
+                    speech.gap(at).await;
+                }
                 Command::Shutdown => break,
             },
             reply = next_recognizer_event(&mut speech.helper) => match reply {
-                Some(event) => match speech.accept_event(event) {
-                    SpeechOutcome::Instruction { utterance, epoch, text } => {
-                        handler.on_spoken_instruction(utterance, epoch, text).await;
+                Some(event) => {
+                    let terminal = matches!(event, RecognizerEvent::Final { .. } | RecognizerEvent::Error(_));
+                    match speech.accept_event(event) {
+                        SpeechOutcome::Instruction { utterance, epoch, text } => {
+                            handler.on_spoken_instruction(utterance, epoch, text).await;
+                        }
+                        SpeechOutcome::Preview { utterance, epoch, text } => {
+                            handler.on_partial_preview(utterance, epoch, &text).await;
+                        }
+                        SpeechOutcome::None if terminal => handler.on_preview_discard().await,
+                        SpeechOutcome::None => {}
                     }
-                    SpeechOutcome::Preview { utterance, text } => {
-                        handler.on_partial_preview(utterance, &text).await;
-                    }
-                    SpeechOutcome::None => {}
                 },
                 None => speech.helper_failed("the helper exited"),
             },
@@ -862,6 +901,10 @@ async fn run_local_speech(
                 speech.segmenter.reset();
                 speech.end_speech().await;
             }
+        }
+        // Any branch can lose the helper; only a final lowers the count.
+        if speech.failures > failures {
+            handler.on_preview_discard().await;
         }
     }
 }
@@ -954,6 +997,7 @@ mod tests {
             }),
             SpeechOutcome::Preview {
                 utterance: 1,
+                epoch: 9,
                 text: "turn".into(),
             }
         );
@@ -964,6 +1008,7 @@ mod tests {
             }),
             SpeechOutcome::Preview {
                 utterance: 1,
+                epoch: 9,
                 text: "turn left".into(),
             }
         );
@@ -1015,6 +1060,7 @@ mod tests {
             }),
             SpeechOutcome::Preview {
                 utterance: 1,
+                epoch: 9,
                 text: "stop ev".into(),
             }
         );
@@ -1055,9 +1101,10 @@ mod tests {
             .unwrap_or(SpeechOutcome::None)
     }
 
-    fn preview(utterance: u32, text: &str) -> SpeechOutcome {
+    fn preview(utterance: u32, epoch: u64, text: &str) -> SpeechOutcome {
         SpeechOutcome::Preview {
             utterance,
+            epoch,
             text: text.into(),
         }
     }
@@ -1068,12 +1115,12 @@ mod tests {
         speech.speech_started(9);
         assert_eq!(
             receive(&mut speech, r#"{"id":1,"preview":"send"}"#),
-            preview(1, "send")
+            preview(1, 9, "send")
         );
         // Each preview replaces the whole transcript, so it may change earlier words.
         assert_eq!(
             receive(&mut speech, r#"{"id":1,"preview":"spend nothing"}"#),
-            preview(1, "spend nothing")
+            preview(1, 9, "spend nothing")
         );
         let last = r#"{"id":1,"text":"send nothing"}"#;
         assert_eq!(
@@ -1084,7 +1131,7 @@ mod tests {
         speech.end_speech().await;
         assert_eq!(
             receive(&mut speech, r#"{"id":1,"preview":"send nothing"}"#),
-            preview(1, "send nothing")
+            preview(1, 9, "send nothing")
         );
         assert_eq!(
             receive(&mut speech, last),
@@ -1108,7 +1155,7 @@ mod tests {
         // Started without audio, so only the started entry marks the speech as active.
         assert!(!speech.segmenter.speaking);
         let first = r#"{"id":1,"preview":"send"}"#;
-        assert_eq!(receive(&mut speech, first), preview(1, "send"));
+        assert_eq!(receive(&mut speech, first), preview(1, 9, "send"));
         assert_eq!(
             receive(&mut speech, r#"{"id":1,"preview":"send","text":"send"}"#),
             SpeechOutcome::None,
@@ -1123,7 +1170,7 @@ mod tests {
         speech.speech_started(10);
         speech.end_speech().await;
         let second = r#"{"id":2,"preview":"stop"}"#;
-        assert_eq!(receive(&mut speech, second), preview(2, "stop"));
+        assert_eq!(receive(&mut speech, second), preview(2, 10, "stop"));
         speech.waiting[0].ended -= MAX_RESULT_AGE + Duration::from_secs(1);
         assert_eq!(receive(&mut speech, second), SpeechOutcome::None);
         assert_eq!(speech.waiting.len(), 1, "a preview never consumes speech");
@@ -1166,7 +1213,7 @@ mod tests {
             sound(0, (END_FRAMES - 1) * FRAME),
         ]
         .concat();
-        speech.audio(&first, Instant::now(), 7).await;
+        speech.audio(&first, Instant::now(), 7, None).await;
         // The last quiet frame ends the first speech. The next onset is still one
         // frame short, and half of that frame arrives with the following packet.
         let shared = [
@@ -1174,9 +1221,9 @@ mod tests {
             sound(6_000, (START_FRAMES - 1) * FRAME + FRAME / 2),
         ]
         .concat();
-        speech.audio(&shared, Instant::now(), 8).await;
+        speech.audio(&shared, Instant::now(), 8, None).await;
         let last = [sound(6_000, FRAME / 2), sound(0, END_FRAMES * FRAME)].concat();
-        speech.audio(&last, Instant::now(), 9).await;
+        speech.audio(&last, Instant::now(), 9, None).await;
 
         let sent = sent.lock().unwrap().clone();
         let ends: Vec<u32> = sent.iter().filter(|s| s.0 == 'e').map(|s| s.1).collect();

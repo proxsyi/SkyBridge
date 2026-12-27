@@ -9,7 +9,8 @@ use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use crate::spoken_intent::{
-    route_with_primary_model, SpokenIntent, SpokenIntentClassifier, SpokenIntentInput,
+    route_with_primary_model, PreparedIntent, PreviewJob, PreviewKey, SpokenIntent,
+    SpokenIntentClassifier, SpokenIntentInput,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -465,6 +466,28 @@ impl OrchestratorState {
             .filter(|task| task.task_id == task_id)
     }
 
+    fn routing_goal(&self) -> Option<String> {
+        self.current_task
+            .as_ref()
+            .filter(|_| self.active_run.is_some())
+            .or_else(|| self.suspended_task())
+            .map(|task| task.goal.clone())
+    }
+
+    /// Everything a routing decision for `text` depends on.
+    fn preview_key(&self, utterance: u32, epoch: u64, text: &str) -> PreviewKey {
+        PreviewKey {
+            utterance,
+            epoch,
+            generation: self.generation_epoch,
+            transitions: self.stop_safe_transitions,
+            text: text.to_owned(),
+            goal: self.routing_goal(),
+            held: self.hold.is_some(),
+            queued: self.queue.len(),
+        }
+    }
+
     /// Whether held work may continue now.
     fn check_hold(&self, observer: Option<Frontmost>) -> std::result::Result<(), Refusal> {
         if !self.session_ready || self.closed {
@@ -522,6 +545,8 @@ struct HeardInstruction {
     arrived: Instant,
     /// Cancelled once this utterance must no longer take effect.
     superseded: CancellationToken,
+    /// A decision already made for a preview. Only valid if its key still matches exactly.
+    prepared: Option<PreparedIntent>,
 }
 
 /// Hands transcripts to a task that decides and applies them one at a time, in order. The speech
@@ -529,6 +554,8 @@ struct HeardInstruction {
 struct WeakSpeechHandler {
     target: Weak<SessionOrchestrator>,
     undecided: tokio::sync::mpsc::Sender<HeardInstruction>,
+    /// The routing request for the newest preview. `None` unless speculative routing is enabled.
+    preview: Option<Mutex<Option<PreviewJob>>>,
 }
 
 impl WeakSpeechHandler {
@@ -548,13 +575,65 @@ impl WeakSpeechHandler {
                 }
             }
         });
-        Self { target, undecided }
+        let speculative =
+            std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").is_ok_and(|value| value == "1");
+        Self {
+            target,
+            undecided,
+            preview: speculative.then(|| Mutex::new(None)),
+        }
+    }
+
+    /// Takes the finished decision for this utterance without waiting. An unfinished one is
+    /// dropped. A job for another utterance stays.
+    async fn take_prepared(&self, utterance: u32) -> Option<PreparedIntent> {
+        let mut slot = self.preview.as_ref()?.lock().await;
+        if slot.as_ref()?.utterance() != utterance {
+            return None;
+        }
+        slot.take().and_then(|job| job.ready())
     }
 }
 
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
+    async fn on_partial_preview(&self, utterance: u32, epoch: u64, text: &str) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let mut slot = preview.lock().await;
+        // Dropping the job cancels it. The older revision is obsolete even if this one is skipped.
+        *slot = None;
+        // Finals arrive trimmed, and only an exact match can be reused.
+        let text = text.trim();
+        let Some(orch) = self.target.upgrade() else {
+            return;
+        };
+        // A custom classifier only ever sees final transcripts.
+        if text.is_empty() || orch.spoken_intent.is_some() {
+            return;
+        }
+        let (key, superseded) = {
+            let st = orch.state.lock().await;
+            if st.closed || !st.session_ready || epoch < st.speech_epoch_floor || epoch != st.generation_epoch {
+                return;
+            }
+            (
+                st.preview_key(utterance, epoch, text),
+                st.undecided_speech.clone(),
+            )
+        };
+        *slot = Some(PreviewJob::start(key, orch.cua.clone(), superseded));
+    }
+
+    async fn on_preview_discard(&self) {
+        if let Some(preview) = &self.preview {
+            *preview.lock().await = None;
+        }
+    }
+
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String) {
+        let prepared = self.take_prepared(utterance).await;
         let Some(orch) = self.target.upgrade() else {
             return;
         };
@@ -572,6 +651,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             text,
             arrived: Instant::now(),
             superseded,
+            prepared,
         };
         if self.undecided.try_send(heard).is_err() {
             warn!(session_id = %orch.session_id, utterance, "too much undecided speech; utterance dropped");
@@ -2548,17 +2628,20 @@ impl SessionOrchestrator {
             if heard.superseded.is_cancelled() {
                 return None;
             }
-            let goal = st
-                .current_task
-                .as_ref()
-                .filter(|_| st.active_run.is_some())
-                .or_else(|| st.suspended_task())
-                .map(|task| task.goal.clone());
             let decided = DecisionFence {
                 epoch: st.generation_epoch,
                 stop_safe_transitions: st.stop_safe_transitions,
             };
-            (decided, goal, st.hold.is_some(), st.queue.len())
+            if let Some(prepared) = &heard.prepared {
+                let key = st.preview_key(heard.utterance, heard.epoch, &heard.text);
+                if let Some(intent) = prepared.matching(&key) {
+                    if heard.arrived.elapsed() <= MAX_DECISION_WAIT && !st.closed {
+                        debug!(stage = "speech_route_reused", utterance = heard.utterance);
+                        return Some((intent, decided));
+                    }
+                }
+            }
+            (decided, st.routing_goal(), st.hold.is_some(), st.queue.len())
         };
         let input = SpokenIntentInput {
             transcript: &heard.text,
@@ -3633,6 +3716,20 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_speech_reuses_only_an_exact_final() {
+        let key = |text: &str, generation| PreviewKey {
+            utterance: 7, epoch: 3, generation, transitions: 0,
+            text: text.to_owned(), goal: None, held: false, queued: 0,
+        };
+        let ready = || PreparedIntent {
+            key: key("draft", 3), intent: SpokenIntent::Instruction, started: Instant::now(),
+        };
+        assert_eq!(ready().matching(&key("draft", 3)), Some(SpokenIntent::Instruction));
+        assert_eq!(ready().matching(&key("draft nothing", 3)), None);
+        assert_eq!(ready().matching(&key("draft", 4)), None);
+    }
 
     #[test]
     fn out_of_order_speech_cannot_redirect_new_work_but_can_stop_it() {
