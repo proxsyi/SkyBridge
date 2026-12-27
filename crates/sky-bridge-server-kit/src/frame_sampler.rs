@@ -36,6 +36,91 @@ pub struct AdaptiveFrameSampler {
     pub jpeg_quality: u8,
 }
 
+/// Session-local JPEG encoder that reuses the last result for an identical frame.
+#[derive(Default)]
+pub struct SessionJpeg {
+    last: std::sync::Mutex<Option<(Arc<DecodedVideoFrame>, u8, Arc<Vec<u8>>)>>,
+}
+
+impl SessionJpeg {
+    const MAX_CACHED_RGB_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Returns `Ok(None)` if `cancel` fires before the result is ready.
+    pub(crate) async fn encode(
+        &self,
+        frame: Arc<DecodedVideoFrame>,
+        quality: u8,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Arc<Vec<u8>>>> {
+        // Shared by all sessions to bound concurrent CPU work.
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            permit = PERMITS.acquire() => permit.context("JPEG encode semaphore closed")?,
+        };
+
+        let quality = quality.clamp(1, 100);
+        let cached = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let work_frame = Arc::clone(&frame);
+        let work_cancel = cancel.clone();
+        let work = tokio::task::spawn_blocking(move || -> Result<Option<(Arc<Vec<u8>>, bool)>> {
+            // Blocking work outlives a dropped caller, so it must own the permit.
+            let _permit = permit;
+            if work_cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some((last, last_quality, jpeg)) = cached {
+                if last_quality == quality
+                    && last.width == work_frame.width
+                    && last.height == work_frame.height
+                    && last.view_id == work_frame.view_id
+                    && (Arc::ptr_eq(&last, &work_frame) || last.rgb24 == work_frame.rgb24)
+                {
+                    return Ok(Some((jpeg, true)));
+                }
+            }
+            if work_cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let jpeg = work_frame
+                .encode_jpeg(quality)
+                .context("failed encoding H.264 frame to JPEG")?;
+            Ok(Some((Arc::new(jpeg), false)))
+        });
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            joined = work => joined.context("JPEG encode task failed")??,
+        };
+        let Some((jpeg, reused)) = outcome else {
+            return Ok(None);
+        };
+
+        // Publish here, not in the blocking task, so a dropped caller never updates the cache.
+        if !reused {
+            let replaced = {
+                let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if frame.rgb24.capacity() <= Self::MAX_CACHED_RGB_BYTES {
+                    last.replace((frame, quality, Arc::clone(&jpeg)))
+                } else {
+                    last.take()
+                }
+            };
+            drop(replaced);
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(jpeg))
+    }
+}
+
 impl Default for AdaptiveFrameSampler {
     fn default() -> Self {
         Self {
@@ -67,6 +152,21 @@ impl AdaptiveFrameSampler {
         handle: &SessionHandle,
         prev_turn_ntp_ms: Option<i64>,
         cancel: &CancellationToken,
+    ) -> Result<Option<SampledTurnFrame>> {
+        self.sample_with_encoder(handle, prev_turn_ntp_ms, cancel, &SessionJpeg::default())
+            .await
+    }
+
+    /// Samples like [`Self::sample_turn_frame`], encoding through a caller-owned session encoder.
+    ///
+    /// Returned metadata always comes from the currently selected frame, even when the encoder
+    /// reuses JPEG bytes from an earlier one. Returns `Ok(None)` if cancelled.
+    pub async fn sample_with_encoder(
+        &self,
+        handle: &SessionHandle,
+        prev_turn_ntp_ms: Option<i64>,
+        cancel: &CancellationToken,
+        encoder: &SessionJpeg,
     ) -> Result<Option<SampledTurnFrame>> {
         if cancel.is_cancelled() {
             return Ok(None);
@@ -102,12 +202,16 @@ impl AdaptiveFrameSampler {
                 }
             };
             let wait_fresh_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-            let jpeg_bytes = frame
-                .encode_jpeg(self.jpeg_quality)
-                .context("failed encoding initial H.264 frame to JPEG")?;
+            let Some(jpeg) = encoder
+                .encode(frame.clone(), self.jpeg_quality, cancel)
+                .await
+                .context("failed encoding initial H.264 frame to JPEG")?
+            else {
+                return Ok(None);
+            };
             return Ok(Some(SampledTurnFrame {
                 frame,
-                jpeg_bytes,
+                jpeg_bytes: Arc::unwrap_or_clone(jpeg),
                 wait_fresh_ms,
                 settle_ms: 0.0,
                 last_l1_delta: None,
@@ -192,13 +296,17 @@ impl AdaptiveFrameSampler {
             "sampled settled video frame for subsequent CUA turn"
         );
 
-        let jpeg_bytes = current
-            .encode_jpeg(self.jpeg_quality)
-            .context("failed encoding settled H.264 frame to JPEG")?;
+        let Some(jpeg) = encoder
+            .encode(current.clone(), self.jpeg_quality, cancel)
+            .await
+            .context("failed encoding settled H.264 frame to JPEG")?
+        else {
+            return Ok(None);
+        };
 
         Ok(Some(SampledTurnFrame {
             frame: current,
-            jpeg_bytes,
+            jpeg_bytes: Arc::unwrap_or_clone(jpeg),
             wait_fresh_ms,
             settle_ms,
             last_l1_delta,
@@ -228,6 +336,23 @@ mod tests {
             frame_seq: 1,
             received_at: Instant::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn session_jpeg_reuses_only_identical_visible_pixels() {
+        let encoder = SessionJpeg::default();
+        let cancel = CancellationToken::new();
+        let first = Arc::new(make_solid_frame(160, 90, 20, 1000));
+        let next = Arc::new(make_solid_frame(160, 90, 20, 1016));
+        let changed = Arc::new(make_solid_frame(160, 90, 200, 1033));
+        let a = encoder.encode(first, 85, &cancel).await.unwrap().unwrap();
+        let b = encoder.encode(next, 85, &cancel).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let c = encoder.encode(changed.clone(), 85, &cancel).await.unwrap().unwrap();
+        assert_eq!(*c, changed.encode_jpeg(85).unwrap());
+        assert_ne!(a, c);
+        cancel.cancel();
+        assert!(encoder.encode(changed, 85, &cancel).await.unwrap().is_none());
     }
 
     #[test]
