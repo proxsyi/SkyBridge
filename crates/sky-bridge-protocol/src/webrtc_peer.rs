@@ -61,6 +61,26 @@ pub(crate) struct PendingBatchWaiter {
     pub(crate) times: Option<Arc<TurnCommandTimes>>,
 }
 
+impl PendingBatchWaiter {
+    fn collect_consistent_results(&mut self, results: &[CommandResultItem]) -> bool {
+        for item in results {
+            if let Some(existing) = self.collected_results.iter_mut()
+                .find(|r| r.command_id == item.command_id)
+            {
+                if (existing.status != item.status || existing.code != item.code)
+                    && self.expected_ids.contains(&item.command_id)
+                {
+                    return false;
+                }
+                *existing = item.clone();
+            } else {
+                self.collected_results.push(item.clone());
+            }
+        }
+        true
+    }
+}
+
 pub(crate) struct TurnScope<'a> {
     pub(crate) attempt: &'a crate::og_compiler::DispatchAttempt,
     pub(crate) epoch: u64,
@@ -1480,6 +1500,13 @@ async fn handle_datachannel_message(
                     }) {
                         pending.remove(&seq);
                     }
+                    // Drop conflicting evidence before a skip can disarm cleanup.
+                    // The closed receiver marks outstanding actions uncertain.
+                    if pending.get_mut(&seq).is_some_and(|waiter| {
+                        !waiter.collect_consistent_results(&results)
+                    }) {
+                        pending.remove(&seq);
+                    }
                     let should_complete = if let Some(waiter) = pending.get_mut(&seq) {
                         // Unrelated receipts cannot cancel cleanup for an open press.
                         if results.iter().any(|item| waiter.expected_ids.contains(&item.command_id)) {
@@ -1494,17 +1521,7 @@ async fn handle_datachannel_message(
                         if let Some(times) = &waiter.times {
                             let _ = times.result.set(Instant::now());
                         }
-                        for item in &results {
-                            if let Some(existing) = waiter
-                                .collected_results
-                                .iter_mut()
-                                .find(|r| r.command_id == item.command_id)
-                            {
-                                *existing = item.clone();
-                            } else {
-                                waiter.collected_results.push(item.clone());
-                            }
-                        }
+
                         let has_abort_status = waiter.collected_results.iter().any(|r| {
                             !r.status.is_empty()
                                 && r.status != "succeeded"
@@ -2810,6 +2827,38 @@ mod session_end_tests {
         text_result(&inner, &serde_json::json!({"batch_seq": 0}), id).await;
         let summary = step.finish_with_timeout(Duration::from_millis(100)).await.unwrap();
         assert!(summary.ran_action && !summary.uncertain_action);
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_hold_results_preserve_uncertainty_and_release() {
+        let (inner, mut writes, turn) = local_task("Hold w").await;
+        let mut step = turn(10);
+        step.push_delta("hold w\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let id = &packet["updates"][0]["command_id"];
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            mpsc::unbounded_channel().0,
+            SessionHandle { inner: inner.clone() },
+        ));
+        let result = serde_json::json!({
+            "type": "computer.command.results",
+            "batch_seq": packet["batch_seq"],
+            "results": [
+                {"command_id": id, "status": "skipped"},
+                {"command_id": id, "status": "succeeded"}
+            ]
+        });
+        handle_datachannel_message(&inner, &handler, DataChannelMessage {
+            is_string: true,
+            data: result.to_string().into_bytes().into(),
+        }).await.unwrap();
+        assert!(inner.pending_batches.lock().await.is_empty());
+        let summary = step.finish_with_timeout(Duration::from_millis(100)).await.unwrap();
+        assert_eq!((summary.ran_action, summary.uncertain_action), (false, true));
+        inner.abort_in_flight().await.unwrap();
+        let cleanup: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(cleanup["updates"][0]["command"]["type"], "computer.release");
         inner.close_connection().await;
     }
 
