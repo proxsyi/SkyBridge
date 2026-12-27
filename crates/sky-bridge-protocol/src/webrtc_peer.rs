@@ -2902,17 +2902,22 @@ mod session_end_tests {
 
     #[tokio::test]
     async fn stale_receipt_without_status_is_skipped_not_run() {
-        check_action_receipt(Some("stale_context"), None, false).await;
+        check_action_receipt(Some("stale_context"), None, false, false).await;
     }
 
     #[tokio::test]
     async fn coded_receipt_without_status_cannot_confirm_execution() {
-        check_action_receipt(None, None, true).await;
-        check_action_receipt(Some("cancelled"), None, false).await;
-        check_action_receipt(Some("cancelled"), Some("ok"), false).await;
+        check_action_receipt(None, None, true, false).await;
+        check_action_receipt(Some("cancelled"), None, false, true).await;
+        check_action_receipt(Some("cancelled"), Some("ok"), false, true).await;
     }
 
-    async fn check_action_receipt(code: Option<&str>, status: Option<&str>, ran: bool) {
+    #[tokio::test]
+    async fn unknown_action_status_prevents_retry() {
+        check_action_receipt(None, Some("pending"), false, true).await;
+    }
+
+    async fn check_action_receipt(code: Option<&str>, status: Option<&str>, ran: bool, uncertain: bool) {
         let (inner, mut writes, turn) = local_task("Click the Mail icon").await;
         let mut step = turn(10);
         assert_eq!(step.push_delta("move 100,200\n").await.unwrap(), 1);
@@ -2947,7 +2952,7 @@ mod session_end_tests {
         let summary = step.finish().await.unwrap();
         assert_eq!(summary.results.len(), 1);
         assert_eq!(summary.ran_action, ran, "receipt code: {code:?}");
-        assert_eq!(summary.uncertain_action, code == Some("cancelled"));
+        assert_eq!(summary.uncertain_action, uncertain, "receipt status: {status:?}");
         assert_eq!(summary.had_stale_context, code == Some("stale_context"));
         assert_eq!(summary.skipped_or_failed_action, code == Some("stale_context"));
         inner.close_connection().await;

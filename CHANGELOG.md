@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop without replay when an action result has an unrecognized status, including a nonterminal pending reply.
+
 - Stop on conflicting results for the same pending command rather than trusting the last reply or suppressing key release.
 
 - Reject conflicting batch numbers as action evidence and keep release cleanup armed after an unrelated skip. Legacy replies without a batch number still match ordinary actions by ID.
