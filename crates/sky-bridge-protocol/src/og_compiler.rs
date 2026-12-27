@@ -39,7 +39,7 @@ pub struct OgTurnSummary {
     /// The client ran at least one command that acts on the goal. Skipped, stale, interrupted and
     /// unreported commands do not count, and neither does one that only waits or cleans up.
     pub ran_action: bool,
-    /// At least one matching action has a contradictory or statusless coded receipt.
+    /// At least one action lacks a matching result or has an ambiguous receipt.
     pub uncertain_action: bool,
     /// The client reported `skipped`, `failed`, or code `stale_context` (with any or no status)
     /// for a command this turn sent that acts on the goal. Waits, cleanup, unknown IDs, missing
@@ -635,7 +635,10 @@ impl OgTurnStreamer {
     }
 
     pub async fn finish(self) -> Result<OgTurnSummary> {
-        self.finish_with_timeout(Duration::from_secs(10)).await
+        // Allow ICE one keepalive interval to detect a lost peer after the
+        // disconnect threshold, rather than racing it with a receipt failure.
+        use crate::webrtc_peer::{ICE_DISCONNECT, ICE_KEEPALIVE};
+        self.finish_with_timeout(ICE_DISCONNECT + ICE_KEEPALIVE).await
     }
 
     pub async fn finish_with_timeout(mut self, timeout: Duration) -> Result<OgTurnSummary> {
@@ -671,10 +674,11 @@ impl OgTurnStreamer {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut receipt_succeeded = false;
-        for (seq, action_ids, rx) in std::mem::take(&mut self.pending_outcomes) {
+        for (seq, mut action_ids, rx) in std::mem::take(&mut self.pending_outcomes) {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                break;
+                summary.uncertain_action |= !action_ids.is_empty();
+                continue;
             }
             if let Ok(Ok(outcome)) = tokio::time::timeout(rem, rx).await {
                 if let (Some((seq, id)), [item]) =
@@ -693,7 +697,10 @@ impl OgTurnStreamer {
                     if item.status == "interrupted" {
                         summary.was_interrupted = true;
                     }
-                    let own_action = outcome.batch_seq == seq && action_ids.contains(&item.command_id);
+                    let own_action = outcome.batch_seq == seq && action_ids.iter()
+                        .position(|id| id == &item.command_id)
+                        .map(|index| action_ids.swap_remove(index))
+                        .is_some();
                     let uncertain = item.has_uncertain_effects();
                     summary.uncertain_action |= own_action && uncertain;
                     // Keep legacy statusless success only for code-free receipts.
@@ -707,6 +714,9 @@ impl OgTurnStreamer {
                     summary.results.push(item);
                 }
             }
+            // A batch can close on a partial response, a dropped waiter or timeout.
+            // Only matching action results clear the outstanding IDs.
+            summary.uncertain_action |= !action_ids.is_empty();
         }
 
         if self.handle.inner.abort_epoch() != self.abort_epoch {

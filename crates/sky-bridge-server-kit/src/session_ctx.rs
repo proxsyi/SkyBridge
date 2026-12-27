@@ -67,8 +67,7 @@ impl ActiveTurnExecution {
             let mut guard = self.peer_errors.lock().unwrap();
             std::mem::take(&mut *guard)
         };
-        let mut formatted_outcome =
-            format_execution_outcome(&summary.results, summary.had_stale_context);
+        let mut formatted_outcome = format_turn_outcome(&summary);
         if !peer_errors.is_empty() {
             formatted_outcome.push_str(&format!(
                 " [Client PeerError: {}]",
@@ -276,12 +275,21 @@ impl AgentSessionContext {
     }
 }
 
+const UNCERTAIN_OUTCOME: &str = "Uncertain command result; do not replay dispatched actions.";
+
+pub fn format_turn_outcome(summary: &OgTurnSummary) -> String {
+    if summary.uncertain_action {
+        return UNCERTAIN_OUTCOME.to_owned();
+    }
+    format_execution_outcome(&summary.results, summary.had_stale_context)
+}
+
 pub fn format_execution_outcome(results: &[CommandResultItem], had_stale_context: bool) -> String {
     if results.is_empty() {
         return "dispatched".to_owned();
     }
     if results.iter().any(CommandResultItem::has_uncertain_effects) {
-        return "Uncertain command result; do not replay dispatched actions.".to_owned();
+        return UNCERTAIN_OUTCOME.to_owned();
     }
     let total = results.len();
     // A stale_context code contradicts a succeeded status, so it is not evidence of success.

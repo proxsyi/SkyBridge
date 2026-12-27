@@ -16,7 +16,7 @@ pub use capabilities::{expand_tilde_path, parse_offer_notes_config, HostCapabili
 pub use frame_sampler::{AdaptiveFrameSampler, SampledTurnFrame};
 pub use resources::{ResourceSample, ResourceSampler};
 pub use session_ctx::{
-    format_execution_outcome, ActiveTurnExecution, AgentInputEvent, AgentKitBackend,
+    format_execution_outcome, format_turn_outcome, ActiveTurnExecution, AgentInputEvent, AgentKitBackend,
     AgentSessionContext, SkyBridgeAgent, TurnReceipt,
 };
 pub use trace::{
