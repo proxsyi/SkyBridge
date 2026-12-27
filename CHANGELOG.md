@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reuse owned screenshot buffers when assembling OpenAI-compatible and Realtime requests.
+
 - Keep Guardian safety events open for both review and confirmation when a resolver is attached, without extending either decision deadline.
 
 - Reject late Guardian confirmations after the originating turn is aborted, the session closes or the confirmation wait expires.
