@@ -571,8 +571,8 @@ pub struct CuaConversationHistory {
     /// Bounded record of turns evicted from `turns`.
     rolled: RolledHistory,
     pending_task_transition_notice: Option<String>,
-    /// Only the write timestamp matters. Never retain uncommitted model output.
-    pending_dispatch: Option<std::sync::Arc<sky_bridge_protocol::TurnCommandTimes>>,
+    /// Track possible delivery without retaining uncommitted model output.
+    pending_dispatch: Option<sky_bridge_protocol::og_compiler::DispatchAttempt>,
     /// Bumped by every mutating method; invalidates `prefix_cache` the instant anything the
     /// cached prefix depends on could have changed.
     cache_generation: std::cell::Cell<u64>,
@@ -709,14 +709,14 @@ impl CuaConversationHistory {
     }
 
     fn has_unrecorded_dispatch(&self) -> bool {
-        self.pending_dispatch.as_ref().is_some_and(|times| times.sent.get().is_some())
+        self.pending_dispatch.as_ref().is_some_and(|attempt| attempt.started())
     }
 
-    pub(crate) fn track_dispatch(&mut self, times: std::sync::Arc<sky_bridge_protocol::TurnCommandTimes>) {
+    pub(crate) fn track_dispatch(&mut self, attempt: sky_bridge_protocol::og_compiler::DispatchAttempt) {
         // Keep a known write across repeated replacements and retries until a
         // completed turn records the context. One warning covers all such writes.
         if !self.has_unrecorded_dispatch() {
-            self.pending_dispatch = Some(times);
+            self.pending_dispatch = Some(attempt);
         }
     }
 

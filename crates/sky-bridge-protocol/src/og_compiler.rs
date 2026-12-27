@@ -46,6 +46,21 @@ pub struct OgTurnSummary {
     pub skipped_or_failed_action: bool,
 }
 
+/// A write may reach the peer even when its future fails or is dropped.
+/// This signal prevents replay; it is not delivery or execution evidence.
+#[derive(Clone, Debug, Default)]
+pub struct DispatchAttempt(Arc<OnceLock<()>>);
+
+impl DispatchAttempt {
+    pub fn started(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn mark_started(&self) {
+        let _ = self.0.set(());
+    }
+}
+
 /// When a turn sent its first command and when its first command result arrived.
 #[derive(Debug, Default)]
 pub struct TurnCommandTimes {
@@ -75,6 +90,7 @@ pub struct OgTurnStreamer {
     turn_prefix: String,
     task_id: Option<u64>,
     command_times: Arc<TurnCommandTimes>,
+    attempt: DispatchAttempt,
     abort_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     /// Resolves a paused `Decision::Confirm`. `None` means Confirm fails
@@ -120,6 +136,7 @@ impl OgTurnStreamer {
             turn_prefix: format!("cmd_{short}"),
             task_id: None,
             command_times: Arc::default(),
+            attempt: DispatchAttempt::default(),
         }
     }
 
@@ -215,6 +232,10 @@ impl OgTurnStreamer {
         Arc::clone(&self.command_times)
     }
 
+    pub fn dispatch_attempt(&self) -> DispatchAttempt {
+        self.attempt.clone()
+    }
+
     /// A mouse press may still be active when a new model reply starts.
     pub fn has_open_press(&self) -> bool {
         !self.interrupted() && self.handle.inner.open_press.lock().unwrap().is_some()
@@ -280,6 +301,7 @@ impl OgTurnStreamer {
                 wait,
                 times,
                 Some(crate::webrtc_peer::TurnScope {
+                    attempt: &self.attempt,
                     epoch: self.abort_epoch,
                     task_id: self.task_id,
                     continuation,

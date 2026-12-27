@@ -1527,7 +1527,7 @@ impl SessionOrchestrator {
                         .with_task_id(task_id);
                 // Register before dispatch under the epoch check. A replacement can
                 // then see a prior write without letting a cancelled run edit history.
-                st.cua_history.as_mut().unwrap().track_dispatch(streamer.command_times());
+                st.cua_history.as_mut().unwrap().track_dispatch(streamer.dispatch_attempt());
                 (subgoal, enable_thinking, p, u, m, request_build_elapsed, streamer)
             };
             turn_log.request_build = Some(request_build_elapsed);
@@ -1594,8 +1594,8 @@ impl SessionOrchestrator {
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
-                    // Commands already sent may have run, so a retry could repeat them.
-                    let dispatched = streamer.command_times().sent.get().is_some();
+                    // A failed write can still reach the peer. Do not retry it.
+                    let dispatched = streamer.dispatch_attempt().started();
                     let retry_wait = if !dispatched && err.is::<RetryableRequestError>() {
                         failed_requests += 1;
                         self.cua.retry_wait(failed_requests)
