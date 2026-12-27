@@ -1,0 +1,203 @@
+use crate::config::{AgentServerConfig, CliArgs};
+use crate::cua_client::{CuaClient, CuaFrameInput, CuaStreamOutcome, FnDeltaSink};
+use clap::Parser;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
+use tokio_util::sync::CancellationToken;
+
+type Socket = WebSocketStream<TcpStream>;
+type Turn = JoinHandle<anyhow::Result<CuaStreamOutcome>>;
+
+/// Two turns overlap on one connection. Cancelling the first must stop only that response, and
+/// its late output must not reach the second.
+#[tokio::test]
+async fn realtime_provider_concurrent_turns() {
+    tokio::time::timeout(Duration::from_secs(10), concurrent_turns())
+        .await
+        .expect("realtime scenario exceeded its deadline");
+}
+
+#[allow(clippy::result_large_err)]
+async fn concurrent_turns() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+    let args = CliArgs::parse_from([
+        "omni-deepseek-cascade",
+        "--provider",
+        "openai-compatible",
+        "--cua-base-url",
+        &url,
+        "--cua-model",
+        "fixture",
+        "--voice-model",
+        "none",
+        "--env-file",
+        "/dev/null",
+    ]);
+    let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
+
+    let first_cancel = CancellationToken::new();
+    let (first, mut first_deltas) = start_turn(&client, 1, "goal-one", first_cancel.clone());
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut uri = String::new();
+    let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
+        uri = request.uri().to_string();
+        Ok(response)
+    })
+    .await
+    .unwrap();
+    assert_eq!(uri, "/realtime?model=fixture");
+
+    let first_tag = expect_create(&mut socket, &listener, "goal-one").await;
+    send(&mut socket, created("resp_first", &first_tag)).await;
+    send(&mut socket, delta("resp_first", "first-partial")).await;
+    // The first turn is now streaming, so the client knows its response ID.
+    assert_eq!(first_deltas.recv().await.as_deref(), Some("first-partial"));
+
+    let (second, mut second_deltas) =
+        start_turn(&client, 2, "goal-two", CancellationToken::new());
+    let second_tag = expect_create(&mut socket, &listener, "goal-two").await;
+    assert_ne!(first_tag, second_tag);
+    assert!(!first.is_finished(), "the turns must overlap");
+    send(&mut socket, created("resp_second", &second_tag)).await;
+
+    first_cancel.cancel();
+    let cancel = next_event(&mut socket, &listener).await;
+    assert_eq!(cancel["type"], "response.cancel");
+    assert_eq!(cancel["response_id"], "resp_first");
+    // The server has not confirmed the cancellation, and the turn must not wait for it.
+    let CuaStreamOutcome::Cancelled {
+        partial_content,
+        telemetry,
+    } = first.await.unwrap().unwrap()
+    else {
+        panic!("the first turn must be cancelled");
+    };
+    assert_eq!(partial_content, "first-partial");
+    assert_eq!(telemetry.turn_index, 1);
+
+    send(&mut socket, delta("resp_first", "first-stale")).await;
+    send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
+    send(&mut socket, delta("resp_second", "second-only")).await;
+    send(&mut socket, done("resp_second", &second_tag, "completed", "second-only")).await;
+
+    let CuaStreamOutcome::Completed {
+        raw_content,
+        telemetry,
+    } = second.await.unwrap().unwrap()
+    else {
+        panic!("the second turn must complete");
+    };
+    assert_eq!(raw_content, "second-only");
+    assert_eq!(telemetry.turn_index, 2);
+    // Both sinks are gone, so these channels end after the last delta.
+    assert_eq!(second_deltas.recv().await.as_deref(), Some("second-only"));
+    assert_eq!(second_deltas.recv().await, None);
+    assert_eq!(first_deltas.recv().await, None);
+}
+
+fn start_turn(
+    client: &CuaClient,
+    index: usize,
+    goal: &'static str,
+    cancel: CancellationToken,
+) -> (Turn, mpsc::UnboundedReceiver<String>) {
+    let client = client.clone();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let turn = tokio::spawn(async move {
+        let frame = CuaFrameInput {
+            width: 640,
+            height: 360,
+            capture_ntp_ms: 1,
+            jpeg_bytes: vec![],
+        };
+        let mut sink = FnDeltaSink(move |text: &str| -> anyhow::Result<()> {
+            sender.send(text.to_owned())?;
+            Ok(())
+        });
+        let messages = vec![json!({"role": "user", "content": goal})];
+        client
+            .stream_turn_with_thinking(index, &frame, messages, false, cancel, &mut sink)
+            .await
+    });
+    (turn, receiver)
+}
+
+/// Checks a `response.create` and returns its turn tag.
+async fn expect_create(socket: &mut Socket, listener: &TcpListener, goal: &str) -> String {
+    let event = next_event(socket, listener).await;
+    assert_eq!(event["type"], "response.create");
+    assert_eq!(event["response"]["conversation"], "none");
+    assert_eq!(event["response"]["tools"], json!([]));
+    assert!(event["response"]["input"].to_string().contains(goal));
+    let tag = event["event_id"].as_str().expect("turn tag").to_owned();
+    assert!(!tag.is_empty());
+    assert_eq!(event["response"]["metadata"]["turn"], tag.as_str());
+    tag
+}
+
+/// Next client event on the shared connection. A second connection is a failure.
+async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
+    loop {
+        let message = tokio::select! {
+            _ = listener.accept() => panic!("turns must share one connection"),
+            message = socket.next() => message.expect("client closed the socket").unwrap(),
+        };
+        match message {
+            Message::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => {}
+            _ => panic!("unexpected client frame"),
+        }
+    }
+}
+
+async fn send(socket: &mut Socket, event: Value) {
+    socket.send(Message::text(event.to_string())).await.unwrap();
+}
+
+fn created(id: &str, tag: &str) -> Value {
+    json!({
+        "type": "response.created",
+        "event_id": format!("{id}_created"),
+        "response": {
+            "id": id, "object": "realtime.response", "status": "in_progress",
+            "metadata": {"turn": tag}, "output": []
+        }
+    })
+}
+
+fn delta(id: &str, text: &str) -> Value {
+    json!({
+        "type": "response.output_text.delta",
+        "event_id": format!("{id}_{text}"),
+        "response_id": id,
+        "item_id": format!("{id}_item"),
+        "output_index": 0,
+        "content_index": 0,
+        "delta": text
+    })
+}
+
+fn done(id: &str, tag: &str, status: &str, text: &str) -> Value {
+    let item_status = if status == "completed" { "completed" } else { "incomplete" };
+    json!({
+        "type": "response.done",
+        "event_id": format!("{id}_done"),
+        "response": {
+            "id": id, "object": "realtime.response", "status": status,
+            "metadata": {"turn": tag},
+            "output": [{
+                "id": format!("{id}_item"), "type": "message", "role": "assistant",
+                "status": item_status,
+                "content": [{"type": "output_text", "text": text}]
+            }]
+        }
+    })
+}

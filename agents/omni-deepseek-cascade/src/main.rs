@@ -45,20 +45,19 @@ async fn main() -> Result<ExitCode> {
 }
 
 fn init_tracing(json_logs: bool) {
+    use tracing_subscriber::{filter::Targets, prelude::*};
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,webrtc=warn,SCTP=warn"));
-
+    // Keep raw handshakes and frames out even with module-specific trace directives.
+    let transport = Targets::new()
+        .with_default(tracing::level_filters::LevelFilter::TRACE)
+        .with_target("tungstenite", tracing::level_filters::LevelFilter::OFF)
+        .with_target("tokio_tungstenite", tracing::level_filters::LevelFilter::OFF);
+    let subscriber = tracing_subscriber::registry().with(filter).with(transport);
+    let format = tracing_subscriber::fmt::layer().with_target(true);
     if json_logs {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .json()
-            .with_target(true)
-            .try_init();
+        let _ = subscriber.with(format.json()).try_init();
     } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .compact()
-            .try_init();
+        let _ = subscriber.with(format.compact()).try_init();
     }
 }

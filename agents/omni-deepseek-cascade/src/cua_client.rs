@@ -21,11 +21,16 @@ use tokio_util::sync::CancellationToken;
 pub enum CuaClient {
     OpenAiCompat(DeepSeekCuaClient),
     Anthropic(AnthropicCuaClient),
+    Realtime(crate::realtime::RealtimeClient),
 }
 
 impl CuaClient {
     pub fn new(config: &AgentServerConfig) -> Result<Self> {
-        match config.provider.cua_wire_protocol() {
+        match config.wire_protocol() {
+            CuaWireProtocol::Realtime => {
+                config.validate()?;
+                Ok(Self::Realtime(crate::realtime::RealtimeClient::new(config)?))
+            }
             CuaWireProtocol::OpenAiCompat => Ok(Self::OpenAiCompat(DeepSeekCuaClient::new(config)?)),
             CuaWireProtocol::AnthropicMessages => {
                 Ok(Self::Anthropic(AnthropicCuaClient::new(config)?))
@@ -37,6 +42,7 @@ impl CuaClient {
         match self {
             Self::OpenAiCompat(c) => c.model(),
             Self::Anthropic(c) => c.model(),
+            Self::Realtime(c) => c.model(),
         }
     }
 
@@ -44,6 +50,7 @@ impl CuaClient {
         match self {
             Self::OpenAiCompat(c) => c.endpoint_url(),
             Self::Anthropic(c) => c.endpoint_url(),
+            Self::Realtime(c) => c.endpoint_url(),
         }
     }
 
@@ -52,6 +59,7 @@ impl CuaClient {
     pub fn retry_wait(&self, failed_requests: usize) -> Option<Duration> {
         let waits_ms: &[u64] = match self {
             Self::OpenAiCompat(_) => &[400, 800, 1400, 2000, 2800, 3600, 4500],
+            Self::Realtime(_) => return None,
             Self::Anthropic(_) => &[400, 900, 1600, 2600, 4000],
         };
         let wait_ms = waits_ms.get(failed_requests.checked_sub(1)?)?;
@@ -66,6 +74,7 @@ impl CuaClient {
         match self {
             Self::OpenAiCompat(c) => c.build_request_body_with_thinking(messages, enable_thinking),
             Self::Anthropic(c) => c.build_request_body(messages),
+            Self::Realtime(_) => crate::realtime_wire::request(messages, "trace").unwrap_or(Value::Null),
         }
     }
 
@@ -84,6 +93,9 @@ impl CuaClient {
         S: CuaDeltaSink + ?Sized,
     {
         match self {
+            Self::Realtime(c) => c.stream_turn_with_thinking(
+                turn_index, frame, messages, enable_thinking, cancel, sink,
+            ).await,
             Self::OpenAiCompat(c) => {
                 c.stream_turn_with_thinking(
                     turn_index,

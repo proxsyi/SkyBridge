@@ -1,0 +1,556 @@
+//! Shared Realtime WebSocket connection.
+//!
+//! One task owns each socket and routes events to the request that caused them.
+//! It lives only as long as a `Hub` or an unfinished `Feed` needs it. Failure
+//! reasons are fixed strings, so provider text, URLs and keys never reach a log.
+
+use crate::config::SecretApiKey;
+use anyhow::{anyhow, bail, Result};
+use futures_util::stream::SplitStream;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Url;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::time::{sleep_until, timeout, Instant};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a cancelled response may stay unfinished before the socket is retired.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUEUED_EVENTS: usize = 1024;
+const MAX_ACTIVE: usize = 16;
+const MAX_OUTBOUND: usize = 64;
+const MAX_FINISHED_IDS: usize = 256;
+const MAX_ID_BYTES: usize = 256;
+
+const CANCEL_PREFIX: &str = "skybridge-cancel-";
+
+const CLOSED: &str = "Realtime connection closed before the response finished";
+const SEND_FAILED: &str = "Realtime connection could not send";
+const MALFORMED: &str = "Realtime provider sent a malformed event";
+const AMBIGUOUS: &str = "Realtime provider sent conflicting response IDs";
+const REJECTED: &str = "Realtime provider reported an error";
+const OVERFLOW: &str = "Realtime response exceeded its buffer";
+
+type Failure = &'static str;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Clones share one lazily opened socket.
+#[derive(Clone)]
+pub(crate) struct Hub {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    endpoint: String,
+    model: String,
+    key: SecretApiKey,
+    next_serial: AtomicU64,
+    connection: Mutex<Option<Connection>>,
+}
+
+#[derive(Clone)]
+struct Connection {
+    commands: mpsc::Sender<Start>,
+    /// Carries at most one message per `Feed`, so it stays small.
+    drops: mpsc::UnboundedSender<u64>,
+}
+
+struct Start {
+    serial: u64,
+    tag: String,
+    text: Utf8Bytes,
+    events: mpsc::Sender<(usize, Value)>,
+    shared: Arc<Shared>,
+    /// Dropped unanswered only if the request was never queued for sending.
+    admitted: oneshot::Sender<Result<(), Failure>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    queued_bytes: AtomicUsize,
+    failure: OnceLock<Failure>,
+}
+
+/// Events for one response. Dropping it early cancels the response.
+pub(crate) struct Feed {
+    serial: u64,
+    events: mpsc::Receiver<(usize, Value)>,
+    shared: Arc<Shared>,
+    drops: mpsc::UnboundedSender<u64>,
+}
+
+impl Hub {
+    pub(crate) fn new(endpoint: String, model: String, key: SecretApiKey) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                endpoint,
+                model,
+                key,
+                next_serial: AtomicU64::new(0),
+                connection: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub(crate) async fn start(&self, tag: String, request: Value) -> Result<Feed> {
+        let text = serde_json::to_string(&request)
+            .map_err(|_| anyhow!("Realtime request could not be encoded"))?;
+        if text.len() > MAX_REQUEST_BYTES {
+            bail!("Realtime request is too large");
+        }
+        let text = Utf8Bytes::from(text);
+
+        // The second attempt covers a socket that ended before it accepted the
+        // request. A request that may have been sent is never repeated.
+        for _ in 0..2 {
+            let connection = self.inner.connection().await?;
+            let serial = self.inner.next_serial.fetch_add(1, Ordering::Relaxed);
+            let (events, receiver) = mpsc::channel(MAX_QUEUED_EVENTS);
+            let (admitted, admission) = oneshot::channel();
+            let shared = Arc::new(Shared::default());
+            let feed = Feed {
+                serial,
+                events: receiver,
+                shared: shared.clone(),
+                drops: connection.drops.clone(),
+            };
+            let start = Start {
+                serial,
+                tag: tag.clone(),
+                text: text.clone(),
+                events,
+                shared,
+                admitted,
+            };
+            if connection.commands.send(start).await.is_err() {
+                continue;
+            }
+            match admission.await {
+                Ok(Ok(())) => return Ok(feed),
+                Ok(Err(reason)) => bail!(reason),
+                Err(_) => continue,
+            }
+        }
+        bail!("Realtime connection closed before accepting the request")
+    }
+}
+
+impl Inner {
+    async fn connection(&self) -> Result<Connection> {
+        let mut slot = self.connection.lock().await;
+        if let Some(connection) = slot.as_ref().filter(|open| !open.commands.is_closed()) {
+            return Ok(connection.clone());
+        }
+        *slot = None;
+        let socket = self.connect().await?;
+        let (commands, command_rx) = mpsc::channel(MAX_ACTIVE);
+        let (drops, drop_rx) = mpsc::unbounded_channel();
+        // Ends once its channels close or the socket fails; every wait after
+        // that point has a deadline.
+        tokio::spawn(run(socket, command_rx, drop_rx));
+        let connection = Connection { commands, drops };
+        *slot = Some(connection.clone());
+        Ok(connection)
+    }
+
+    async fn connect(&self) -> Result<Socket> {
+        // Underlying errors can quote the URL, so they are replaced, not wrapped.
+        let mut url =
+            Url::parse(&self.endpoint).map_err(|_| anyhow!("Realtime endpoint is invalid"))?;
+        url.query_pairs_mut().append_pair("model", &self.model);
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| anyhow!("Realtime endpoint is invalid"))?;
+        if !self.key.is_empty() {
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", self.key.expose()))
+                .map_err(|_| anyhow!("Realtime API key is not a valid header value"))?;
+            value.set_sensitive(true);
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_MESSAGE_BYTES))
+            .max_write_buffer_size(2 * MAX_REQUEST_BYTES);
+        // A redirect is a failed handshake here; the key is never forwarded.
+        match timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(request, Some(config), true),
+        )
+        .await
+        {
+            Ok(Ok((socket, _))) => Ok(socket),
+            Ok(Err(_)) => bail!("Realtime connection failed"),
+            Err(_) => bail!("Realtime connection timed out"),
+        }
+    }
+}
+
+impl Feed {
+    /// Returns the next text delta or the final `response.done`.
+    pub(crate) async fn recv(&mut self) -> Result<Value> {
+        match self.events.recv().await {
+            Some((bytes, event)) => {
+                if let Some(reason) = self.shared.failure.get() {
+                    bail!(*reason);
+                }
+                self.shared.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                Ok(event)
+            }
+            None => Err(anyhow!(self.shared.failure.get().copied().unwrap_or(CLOSED))),
+        }
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        // Close first: if the request is still waiting to be accepted, the
+        // socket task sees a closed channel and never sends it.
+        self.events.close();
+        let _ = self.drops.send(self.serial);
+    }
+}
+
+async fn run(
+    socket: Socket,
+    commands: mpsc::Receiver<Start>,
+    drops: mpsc::UnboundedReceiver<u64>,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (outbound, mut queue) = mpsc::channel::<Message>(MAX_OUTBOUND);
+    // Writes run beside reads so a large request cannot stall other responses.
+    let write = async move {
+        while let Some(message) = queue.recv().await {
+            if !matches!(timeout(SEND_TIMEOUT, sink.send(message)).await, Ok(Ok(()))) {
+                return;
+            }
+        }
+        let _ = sink.close().await;
+    };
+    tokio::pin!(write);
+
+    let mut session = Session {
+        commands,
+        drops,
+        outbound,
+        active: HashMap::new(),
+        finished: VecDeque::new(),
+        next_cancel: 0,
+        open: true,
+        retiring: false,
+    };
+    let (result, writable) = tokio::select! {
+        () = &mut write => (Err(SEND_FAILED), false),
+        result = session.run(&mut stream) => (result, true),
+    };
+    session.commands.close();
+    if let Err(reason) = result {
+        for entry in session.active.values() {
+            let _ = entry.shared.failure.set(reason);
+        }
+    }
+    // Ends every feed, returns unaccepted requests and closes the write queue.
+    drop(session);
+    if writable && result.is_ok() {
+        let _ = timeout(CLOSE_TIMEOUT, write).await;
+    }
+}
+
+struct Entry {
+    serial: u64,
+    response_id: Option<String>,
+    seen: std::collections::HashSet<String>,
+    item: Option<String>,
+    /// `None` once the feed is dropped or failed; later events are discarded.
+    events: Option<mpsc::Sender<(usize, Value)>>,
+    shared: Arc<Shared>,
+    cancel_deadline: Option<Instant>,
+}
+
+struct Session {
+    commands: mpsc::Receiver<Start>,
+    drops: mpsc::UnboundedReceiver<u64>,
+    outbound: mpsc::Sender<Message>,
+    active: HashMap<String, Entry>,
+    finished: VecDeque<String>,
+    next_cancel: u64,
+    /// Whether the command channel can still yield requests.
+    open: bool,
+    /// Set when a cancellation went unanswered; new requests use a new socket.
+    retiring: bool,
+}
+
+impl Session {
+    async fn run(&mut self, stream: &mut SplitStream<Socket>) -> Result<(), Failure> {
+        loop {
+            let live = self.active.values().any(|entry| entry.events.is_some());
+            if !live && (self.retiring || (!self.open && self.active.is_empty())) {
+                return Ok(());
+            }
+            let deadline = self
+                .active
+                .values()
+                .filter_map(|entry| entry.cancel_deadline)
+                .min()
+                .filter(|_| !self.retiring);
+            tokio::select! {
+                command = self.commands.recv(), if self.open => match command {
+                    Some(start) if !self.retiring => self.admit(start)?,
+                    // Dropping it unanswered sends the caller to a new socket.
+                    Some(_) => {}
+                    None => self.open = false,
+                },
+                Some(serial) = self.drops.recv() => self.abandon(serial)?,
+                frame = stream.next() => match frame {
+                    Some(Ok(Message::Text(text))) => self.event(&text)?,
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Binary(_))) => return Err(MALFORMED),
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return Err(CLOSED),
+                },
+                () = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                    self.retiring = true;
+                    self.commands.close();
+                }
+            }
+        }
+    }
+
+    fn admit(&mut self, start: Start) -> Result<(), Failure> {
+        if start.events.is_closed() {
+            return Ok(());
+        }
+        let refusal = if self.active.contains_key(&start.tag) {
+            Some("Realtime request tag is already active")
+        } else if self.active.len() >= MAX_ACTIVE {
+            Some("Too many active Realtime responses")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            let _ = start.admitted.send(Err(reason));
+            return Ok(());
+        }
+        self.send(Message::Text(start.text))?;
+        self.active.insert(
+            start.tag,
+            Entry {
+                serial: start.serial,
+                response_id: None,
+                seen: Default::default(),
+                item: None,
+                events: Some(start.events),
+                shared: start.shared,
+                cancel_deadline: None,
+            },
+        );
+        let _ = start.admitted.send(Ok(()));
+        Ok(())
+    }
+
+    fn send(&self, message: Message) -> Result<(), Failure> {
+        self.outbound.try_send(message).map_err(|_| SEND_FAILED)
+    }
+
+    fn abandon(&mut self, serial: u64) -> Result<(), Failure> {
+        let tag = self
+            .active
+            .iter()
+            .find(|(_, entry)| entry.serial == serial)
+            .map(|(tag, _)| tag.clone());
+        match tag {
+            Some(tag) => self.cancel(&tag),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops delivery now and cancels at the provider once the ID is known.
+    /// The entry stays until `response.done` so late events have an owner.
+    fn cancel(&mut self, tag: &str) -> Result<(), Failure> {
+        let Some(entry) = self.active.get_mut(tag) else {
+            return Ok(());
+        };
+        if entry.events.take().is_none() {
+            return Ok(());
+        }
+        entry.cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
+        match entry.response_id.clone() {
+            Some(id) => self.send_cancel(&id),
+            None => Ok(()),
+        }
+    }
+
+    fn send_cancel(&mut self, response_id: &str) -> Result<(), Failure> {
+        let event_id = format!("{CANCEL_PREFIX}{}", self.next_cancel);
+        self.next_cancel += 1;
+        let event = json!({
+            "type": "response.cancel",
+            "event_id": event_id,
+            "response_id": response_id,
+        });
+        self.send(Message::text(event.to_string()))
+    }
+
+    fn fail(&mut self, tag: &str, reason: Failure) -> Result<(), Failure> {
+        if let Some(entry) = self.active.get(tag) {
+            let _ = entry.shared.failure.set(reason);
+        }
+        self.cancel(tag)
+    }
+
+    fn event(&mut self, text: &str) -> Result<(), Failure> {
+        let event: Value = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+        match event["type"].as_str() {
+            Some("response.created") => self.created(&event["response"]),
+            Some("response.output_text.delta") => {
+                let Some(tag) = self.owner(&event["response_id"]) else {
+                    let id = valid_id(&event["response_id"]).ok_or(MALFORMED)?;
+                    return if self.finished.iter().any(|old| old == id) { Ok(()) } else { Err(AMBIGUOUS) };
+                };
+                let item = valid_id(&event["item_id"]).ok_or(MALFORMED)?;
+                let id = valid_id(&event["event_id"]).ok_or(MALFORMED)?;
+                let entry = self.active.get_mut(&tag).ok_or(AMBIGUOUS)?;
+                if entry.events.is_none() { return Ok(()); }
+                if entry.seen.len() >= 16384 || !entry.seen.insert(id.to_owned())
+                    || event["output_index"] != 0 || event["content_index"] != 0
+                    || entry.item.get_or_insert_with(|| item.to_owned()) != item
+                    || !event["delta"].is_string() {
+                    return self.fail(&tag, MALFORMED);
+                }
+                self.deliver(&tag, text.len(), event)
+            }
+            Some("response.done") => {
+                let Some(tag) = self.owner(&event["response"]["id"]) else {
+                    return Ok(());
+                };
+                if event.pointer("/response/metadata/turn").and_then(Value::as_str) != Some(&tag) {
+                    return Err(AMBIGUOUS);
+                }
+                // The provider is finished, so an overflow here needs no cancel.
+                if let Some(mut entry) = self.active.remove(&tag) {
+                    if let Some(id) = entry.response_id.take() {
+                        self.finished.push_back(id);
+                        if self.finished.len() > MAX_FINISHED_IDS {
+                            // Retire before forgetting an ID: a late event must never bind to a new turn.
+                            self.retiring = true;
+                            self.commands.close();
+                        }
+                    }
+                    if !entry.offer(text.len(), event) {
+                        let _ = entry.shared.failure.set(OVERFLOW);
+                    }
+                }
+                Ok(())
+            }
+            Some("error") => self.provider_error(&event["error"]["event_id"]),
+            Some(_) => Ok(()),
+            None => Err(MALFORMED),
+        }
+    }
+
+    fn created(&mut self, response: &Value) -> Result<(), Failure> {
+        let (Some(id), Some(tag)) = (
+            valid_id(&response["id"]),
+            response["metadata"]["turn"].as_str(),
+        ) else {
+            return Err(MALFORMED);
+        };
+        let Some(entry) = self.active.get(tag) else {
+            return Err(AMBIGUOUS);
+        };
+        if let Some(known) = entry.response_id.as_deref() {
+            return if known == id { Ok(()) } else { Err(AMBIGUOUS) };
+        }
+        // An ID already used by another response cannot be routed safely.
+        if self.owner(&response["id"]).is_some() || self.finished.iter().any(|old| old == id) {
+            return Err(AMBIGUOUS);
+        }
+        let mut cancelled = false;
+        if let Some(entry) = self.active.get_mut(tag) {
+            entry.response_id = Some(id.to_owned());
+            cancelled = entry.events.is_none();
+        }
+        if cancelled {
+            self.send_cancel(id)?;
+        }
+        Ok(())
+    }
+
+    fn provider_error(&mut self, event_id: &Value) -> Result<(), Failure> {
+        // Without a request to blame, no active response can be trusted.
+        let event_id = event_id.as_str().ok_or(REJECTED)?;
+        // A cancel can lose the race with completion; that is harmless.
+        if event_id.starts_with(CANCEL_PREFIX) {
+            return Ok(());
+        }
+        let entry = self.active.get(event_id).ok_or(REJECTED)?;
+        if entry.response_id.is_some() {
+            return self.fail(event_id, REJECTED);
+        }
+        let _ = entry.shared.failure.set(REJECTED);
+        self.active.remove(event_id);
+        Ok(())
+    }
+
+    fn deliver(&mut self, tag: &str, bytes: usize, event: Value) -> Result<(), Failure> {
+        let accepted = self
+            .active
+            .get(tag)
+            .is_none_or(|entry| entry.offer(bytes, event));
+        if accepted {
+            Ok(())
+        } else {
+            self.fail(tag, OVERFLOW)
+        }
+    }
+
+    fn owner(&self, id: &Value) -> Option<String> {
+        let id = valid_id(id)?;
+        self.active
+            .iter()
+            .find(|(_, entry)| entry.response_id.as_deref() == Some(id))
+            .map(|(tag, _)| tag.clone())
+    }
+}
+
+impl Entry {
+    /// Returns false only when the feed's buffer is full.
+    fn offer(&self, bytes: usize, event: Value) -> bool {
+        let Some(events) = &self.events else {
+            return true;
+        };
+        let queued = self.shared.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if queued.saturating_add(bytes) > MAX_QUEUED_BYTES {
+            return false;
+        }
+        !matches!(
+            events.try_send((bytes, event)),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    }
+}
+
+fn valid_id(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= MAX_ID_BYTES)
+}

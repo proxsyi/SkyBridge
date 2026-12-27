@@ -22,6 +22,7 @@ base64 = "0.22"
 bytes = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-util = "0.3"
+tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
 sky-bridge-protocol = { path = "../../crates/sky-bridge-protocol" }
 sky-bridge-server-kit = { path = "../../crates/sky-bridge-server-kit" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

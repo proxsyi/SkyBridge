@@ -490,11 +490,28 @@ impl AgentServerConfig {
         &self.dashscope_http_url
     }
 
+    pub(crate) fn wire_protocol(&self) -> crate::providers::CuaWireProtocol {
+        let endpoint = self.cua_http_url();
+        if self.provider == ProviderId::OpenAiCompatible
+            && (endpoint.starts_with("wss://") || endpoint.starts_with("ws://"))
+        {
+            crate::providers::CuaWireProtocol::Realtime
+        } else {
+            self.provider.cua_wire_protocol()
+        }
+    }
+
     pub fn resolved_coord_space(&self) -> ResolvedCoordSpace {
         self.coordinate_space.resolve(self.provider, &self.cua_model)
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.wire_protocol() == crate::providers::CuaWireProtocol::Realtime {
+            chat_completions_url(self.cua_http_url())?;
+            if self.guardian.is_some() {
+                bail!("Guardian needs an HTTP review endpoint; cannot use a Realtime socket");
+            }
+        }
         if let Some(guardian) = &self.guardian {
             guardian.validate(self)?;
         }
@@ -586,6 +603,17 @@ fn chat_completions_url(raw: &str) -> Result<String> {
     // The input is left out of errors because it may contain credentials.
     let mut url = reqwest::Url::parse(raw)
         .context("SKY_BRIDGE_CUA_BASE_URL is not a valid URL, for example https://host/v1")?;
+    if matches!(url.scheme(), "ws" | "wss") {
+        let local = url.host_str().is_some_and(|h| {
+            h == "[::1]" || h.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        });
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some()
+            || url.query().is_some() || (url.scheme() == "ws" && !local)
+        {
+            bail!("Use a full wss:// endpoint without credentials, query or fragment; ws:// requires a loopback IP");
+        }
+        return Ok(url.into());
+    }
     if !matches!(url.scheme(), "http" | "https") {
         bail!("SKY_BRIDGE_CUA_BASE_URL must start with http:// or https://");
     }
@@ -945,6 +973,13 @@ mod tests {
         let result = AgentServerConfig::from_cli(CliArgs::parse_from(args));
         let _ = std::fs::remove_file(&path);
         result
+    }
+
+    #[test]
+    fn realtime_provider_preserves_explicit_socket_route() {
+        let config = config_with_env_file("", &["--provider", "openai-compatible", "--cua-base-url", "ws://127.0.0.1:8080/custom/realtime", "--cua-model", "fixture", "--voice-model", "none"]).unwrap();
+        assert_eq!(config.cua_http_url(), "ws://127.0.0.1:8080/custom/realtime");
+        assert!(crate::cua_client::CuaClient::new(&config).is_ok());
     }
 
     #[test]

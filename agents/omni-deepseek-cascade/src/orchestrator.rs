@@ -156,7 +156,11 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             offer,
             handle,
             self.config.clone(),
-            self.cua.clone(),
+            if matches!(self.cua, CuaClient::Realtime(_)) {
+                CuaClient::new(&self.config)?
+            } else {
+                self.cua.clone()
+            },
             self.sampler.clone(),
             self.spoken_intent.clone(),
             self.local_checks.clone(),
