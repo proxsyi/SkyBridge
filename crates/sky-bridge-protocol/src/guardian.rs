@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -281,6 +281,40 @@ pub trait ConfirmResolver: Send + Sync {
     /// Wait for the external decision for this specific `check_id`. May wait
     /// indefinitely; the caller enforces timeout and cancellation.
     async fn await_decision(&self, check_id: &str) -> bool;
+
+    /// As `await_decision`, with the scope in which an answer still counts.
+    /// Resolvers that acknowledge the answering side should override this and
+    /// refuse an answer once `scope.is_live()` is false.
+    async fn await_scoped_decision(&self, check_id: &str, _scope: &ConfirmScope) -> bool {
+        self.await_decision(check_id).await
+    }
+}
+
+/// Whether the check awaiting confirmation can still use an answer. Reading
+/// it does not depend on the waiting future having been polled again.
+#[derive(Clone)]
+pub struct ConfirmScope {
+    session: std::sync::Weak<crate::webrtc_peer::SessionInner>,
+    epoch: u64,
+    deadline: Instant,
+}
+
+impl ConfirmScope {
+    fn new(handle: &SessionHandle, epoch: u64, deadline: Instant) -> Self {
+        Self { session: Arc::downgrade(&handle.inner), epoch, deadline }
+    }
+
+    /// False once the turn is aborted, the session closes or the wait expires.
+    pub fn is_live(&self) -> bool {
+        self.session.upgrade().is_some_and(|session| session.turn_is_live(self.epoch))
+            && Instant::now() < self.deadline
+    }
+}
+
+struct PendingConfirmation {
+    sender: oneshot::Sender<bool>,
+    /// Absent when registered through the unscoped `await_decision`.
+    scope: Option<ConfirmScope>,
 }
 
 /// Deterministic in-process pending-confirmation primitive: one oneshot
@@ -293,10 +327,15 @@ pub trait ConfirmResolver: Send + Sync {
 /// fails closed, identical to today's Block behavior.
 #[derive(Clone, Default)]
 pub struct PendingConfirmations {
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending: Arc<Mutex<HashMap<String, PendingConfirmation>>>,
 }
 
 impl PendingConfirmations {
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self, check_id: &str) -> bool {
+        self.pending.lock().unwrap().contains_key(check_id)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -309,14 +348,47 @@ impl PendingConfirmations {
     pub fn resolve(&self, check_id: &str, allow: bool) -> bool {
         // Release the lock before sending: a woken waiter may drop its
         // registration, which takes the same lock.
-        let sender = self.pending.lock().unwrap().remove(check_id);
-        sender.is_some_and(|sender| sender.send(allow).is_ok())
+        let entry = self.pending.lock().unwrap().remove(check_id);
+        // The waiter may not have been polled since its check ended, so a live
+        // receiver alone does not mean the answer can take effect.
+        entry.is_some_and(|PendingConfirmation { sender, scope }| {
+            scope.is_none_or(|scope| scope.is_live()) && sender.send(allow).is_ok()
+        })
+    }
+
+    async fn wait(&self, check_id: &str, scope: Option<&ConfirmScope>) -> bool {
+        if scope.is_some_and(|scope| !scope.is_live()) {
+            return false;
+        }
+        let mut registration = {
+            let mut pending = self.pending.lock().unwrap();
+            // Deny a concurrent duplicate; the original waiter keeps its entry.
+            if pending.contains_key(check_id) {
+                return false;
+            }
+            let (sender, decision) = oneshot::channel();
+            pending.insert(
+                check_id.to_string(),
+                PendingConfirmation {
+                    sender,
+                    scope: scope.cloned(),
+                },
+            );
+            PendingRegistration {
+                pending: &self.pending,
+                check_id,
+                decision,
+            }
+        };
+        // A sender dropped without resolving (e.g. session torn down) must
+        // not read as allow.
+        (&mut registration.decision).await.unwrap_or(false)
     }
 }
 
 /// Removes its own map entry when the waiting future completes or is dropped.
 struct PendingRegistration<'a> {
-    pending: &'a Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    pending: &'a Mutex<HashMap<String, PendingConfirmation>>,
     check_id: &'a str,
     decision: oneshot::Receiver<bool>,
 }
@@ -329,7 +401,7 @@ impl Drop for PendingRegistration<'_> {
         if let Ok(mut pending) = self.pending.lock() {
             if pending
                 .get(self.check_id)
-                .is_some_and(oneshot::Sender::is_closed)
+                .is_some_and(|entry| entry.sender.is_closed())
             {
                 pending.remove(self.check_id);
             }
@@ -340,23 +412,11 @@ impl Drop for PendingRegistration<'_> {
 #[async_trait::async_trait]
 impl ConfirmResolver for PendingConfirmations {
     async fn await_decision(&self, check_id: &str) -> bool {
-        let mut registration = {
-            let mut pending = self.pending.lock().unwrap();
-            // Deny a concurrent duplicate; the original waiter keeps its entry.
-            if pending.contains_key(check_id) {
-                return false;
-            }
-            let (tx, decision) = oneshot::channel();
-            pending.insert(check_id.to_string(), tx);
-            PendingRegistration {
-                pending: &self.pending,
-                check_id,
-                decision,
-            }
-        };
-        // A sender dropped without resolving (e.g. session torn down) must
-        // not read as allow.
-        (&mut registration.decision).await.unwrap_or(false)
+        self.wait(check_id, None).await
+    }
+
+    async fn await_scoped_decision(&self, check_id: &str, scope: &ConfirmScope) -> bool {
+        self.wait(check_id, Some(scope)).await
     }
 }
 
@@ -407,15 +467,21 @@ pub(crate) async fn check(
     // value, so native-observable telemetry is unaffected by this addition.
     let resolved = if outcome == "confirm" {
         match confirm {
-            Some(resolver) => tokio::select! {
-                biased;
-                _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
-                settled = timeout(Duration::from_secs(10), resolver.await_decision(&id)) => match settled {
-                    Ok(true) => "allow",
-                    Ok(false) => "block",
-                    Err(_) => "timeout",
-                },
-            },
+            Some(resolver) => {
+                // One deadline for both this wait and the resolver's scope.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let scope = ConfirmScope::new(handle, epoch, deadline);
+                tokio::select! {
+                    biased;
+                    _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
+                    settled = timeout_at(deadline, resolver.await_scoped_decision(&id, &scope)) => match settled {
+                        Ok(true) if scope.is_live() => "allow",
+                        Ok(true) => "cancelled",
+                        Ok(false) => "block",
+                        Err(_) => "timeout",
+                    },
+                }
+            }
             None => "block",
         }
     } else {
