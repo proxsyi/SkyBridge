@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep early speech routing for a newer utterance when a delayed partial arrives for an older one.
+
 - Avoid copying the live screenshot URL for single-image model requests when tracing is off.
 
 - Stop without replay when an action result has an unrecognized status, including a nonterminal pending reply.
