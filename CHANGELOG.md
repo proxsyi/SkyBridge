@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report an unverified result instead of success when the model repeats `finish` with no confirmed action and no independent evidence.
+
 - Move the prepared trace request into the turn record instead of copying its screenshots again on early exits.
 
 - Move prepared screenshot history into the first HTTP request without copying it. Cache the prefix on retry and refresh the live frame each time.
