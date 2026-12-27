@@ -1,5 +1,6 @@
 //! `cargo run --release -p omni-deepseek-cascade --example reaction_bench -- --offline`
-//! runs one scripted loopback trial. `--server-port PORT` instead connects to an
+//! runs one scripted loopback trial with one bootstrap and at most two scripted
+//! model requests. `--server-port PORT` instead connects to an
 //! independently configured local test server. That server controls the model,
 //! request count, optional notes storage and any upstream costs. Only use an
 //! isolated test server with note saving disabled. No desktop input is sent.
@@ -21,10 +22,14 @@ async fn main() -> Result<()> {
     let target = (64 + (seed % 512) as i32, 64 + ((seed >> 16) % 232) as i32);
     let delay = 100 + ((seed >> 32) % 401) as u64;
     let server;
-    let (mode, port) = match args.as_slice() {
+    let (mode, port, ticket) = match args.as_slice() {
         [flag] if flag == "--offline" => {
             server = fixture::start(target, false).await?;
-            ("scripted-loopback", server.port)
+            (
+                "scripted-loopback",
+                server.port,
+                Some(server.ticket.clone()),
+            )
         }
         [flag, value] if flag == "--server-port" => {
             let port: u16 = value.parse()?;
@@ -39,11 +44,11 @@ async fn main() -> Result<()> {
                 answer.trim_end_matches(['\r', '\n']) == format!("RUN {port}"),
                 "cancelled"
             );
-            ("external-loopback", port)
+            ("external-loopback", port, None)
         }
         _ => anyhow::bail!("choose --offline or --server-port PORT"),
     };
-    let result = run::trial(port, target, delay)
+    let result = run::trial(port, ticket, target, delay)
         .await
         .map_err(|_| anyhow::anyhow!("simulator trial failed"))?;
     println!(
@@ -51,6 +56,39 @@ async fn main() -> Result<()> {
         serde_json::json!({"mode": mode, "target": target, "delay_ms": delay, "result": result, "success": result.success()})
     );
     ensure!(result.success(), "reaction criteria not met");
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixture_allowance_is_shared_and_never_refunded() -> anyhow::Result<()> {
+    use axum::{http::StatusCode, routing::post, Router};
+    let app = Router::new().route("/test", post(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+    let app = fixture::limited(app, "/test", "internal".to_owned(), 2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/test", listener.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(listener, app).await });
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    assert_eq!(
+        http.post(&url).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let send = || http.post(&url).bearer_auth("internal").send();
+    let (a, b, c) = tokio::join!(send(), send(), send());
+    let mut statuses = [a?.status(), b?.status(), c?.status()];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        ]
+    );
+    assert_eq!(send().await?.status(), StatusCode::UNAUTHORIZED);
+    task.abort();
     Ok(())
 }
 
@@ -78,7 +116,16 @@ fn rendered_hit_does_not_override_protocol_failure() {
 async fn reaction_counts_wrong_and_duplicate_even_after_a_hit() -> anyhow::Result<()> {
     let target = (448, 240);
     let server = fixture::start(target, true).await?;
-    let result = run::trial(server.port, target, 80).await?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let url = format!("http://127.0.0.1:{}/realtime/sd?dcid=0", server.port);
+    let unauthorized = http.post(&url).bearer_auth("other").send().await?;
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let result = run::trial(server.port, Some(server.ticket.clone()), target, 80).await?;
+    let replay = http.post(&url).bearer_auth(&server.ticket).send().await?;
+    assert_eq!(replay.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert!(result.done && !result.timeout);
     assert!(result.effect_ms.is_some());
     assert_eq!((result.protocol_faults, result.stale), (0, 0));

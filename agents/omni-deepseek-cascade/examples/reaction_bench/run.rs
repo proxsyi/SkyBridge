@@ -41,18 +41,25 @@ impl Report {
     }
 }
 
-pub async fn trial(port: u16, target: (i32, i32), delay_ms: u64) -> Result<Report> {
+/// `ticket` replaces the simulator's default bearer token when the server requires one.
+pub async fn trial(
+    port: u16,
+    ticket: Option<String>,
+    target: (i32, i32),
+    delay_ms: u64,
+) -> Result<Report> {
     let surface = Arc::new(Surface::new(target));
+    let mut options = SimConnectOptions {
+        base_url: format!("http://127.0.0.1:{port}"),
+        reasoning_effort: "none".to_string(),
+        ..Default::default()
+    };
+    if let Some(ticket) = ticket {
+        options.bearer_token = ticket;
+    }
     let sim = timeout(
         TASK_LIMIT,
-        SkyBridgeSimClient::connect(
-            SimConnectOptions {
-                base_url: format!("http://127.0.0.1:{port}"),
-                reasoning_effort: "none".to_string(),
-                ..Default::default()
-            },
-            surface.clone(),
-        ),
+        SkyBridgeSimClient::connect(options, surface.clone()),
     )
     .await??;
 
