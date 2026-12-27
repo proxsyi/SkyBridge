@@ -1,7 +1,10 @@
 //! One independent, tool-free review per compiled line. The protocol owns the
 //! deadline, cancellation fence, safety events and the only dispatch path.
 use crate::config::{AgentServerConfig, SecretApiKey};
-use anyhow::{ensure, Result};
+use crate::providers::CuaWireProtocol;
+use crate::realtime_socket::Hub;
+use crate::realtime_wire;
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sky_bridge_protocol::{
@@ -20,10 +23,18 @@ or effects are unclear, confirm. Return only JSON: {\"decision\":\"allow\"}, \
 {\"decision\":\"confirm\"} or {\"decision\":\"block\"}.";
 
 pub(crate) struct Reviewer {
-    http: reqwest::Client,
-    endpoint: String,
-    key: SecretApiKey,
+    transport: Transport,
     model: String,
+}
+
+enum Transport {
+    Http {
+        http: reqwest::Client,
+        endpoint: String,
+        key: SecretApiKey,
+    },
+    /// Opened by the first review and never shared with the primary client.
+    Realtime(Hub),
 }
 
 impl Reviewer {
@@ -32,17 +43,24 @@ impl Reviewer {
             return Ok(None);
         };
         settings.validate(config)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .build()?;
-        Ok(Some(Arc::new(Self {
-            http,
-            endpoint: config.cua_http_url().to_owned(),
-            key: config.api_key().clone(),
-            model: settings.model.clone(),
-        })))
+        let endpoint = config.cua_http_url().to_owned();
+        let key = config.api_key().clone();
+        let model = settings.model.clone();
+        let transport = if config.wire_protocol() == CuaWireProtocol::Realtime {
+            Transport::Realtime(Hub::new(endpoint, model.clone(), key))
+        } else {
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy()
+                .build()?;
+            Transport::Http {
+                http,
+                endpoint,
+                key,
+            }
+        };
+        Ok(Some(Arc::new(Self { transport, model })))
     }
 
     pub(crate) fn bind(
@@ -61,7 +79,15 @@ impl Reviewer {
         ensure!(!commands.is_empty() && !request.is_empty() && request.len() <= 65536);
         let evidence = json!({"request": request, "commands": commands}).to_string();
         ensure!(evidence.len() <= 128 * 1024);
-        let mut post = self.http.post(&self.endpoint).json(&json!({
+        let (http, endpoint, key) = match &self.transport {
+            Transport::Realtime(hub) => return self.decide_realtime(hub, evidence).await,
+            Transport::Http {
+                http,
+                endpoint,
+                key,
+            } => (http, endpoint, key),
+        };
+        let mut post = http.post(endpoint).json(&json!({
             "model": self.model, "stream": false, "max_tokens": 64,
             "messages": [{"role":"system", "content":POLICY}, {"role":"user", "content":evidence}],
             "response_format": {"type":"json_schema", "json_schema": {
@@ -71,8 +97,8 @@ impl Reviewer {
                 }
             }}
         }));
-        if !self.key.is_empty() {
-            post = post.bearer_auth(self.key.expose());
+        if !key.is_empty() {
+            post = post.bearer_auth(key.expose());
         }
         let mut response = post.send().await?;
         ensure!(response.status() == reqwest::StatusCode::OK);
@@ -82,6 +108,56 @@ impl Reviewer {
             bytes.extend_from_slice(&chunk);
         }
         parse_reply(&bytes, &self.model)
+    }
+
+    /// Nothing is decided until the whole response has completed. Dropping the
+    /// feed early, on cancellation or any error, cancels the response.
+    async fn decide_realtime(&self, hub: &Hub, evidence: String) -> Result<Decision> {
+        let tag = uuid::Uuid::new_v4().to_string();
+        let mut request = realtime_wire::request(
+            vec![
+                json!({"role":"system", "content":POLICY}),
+                json!({"role":"user", "content":evidence}),
+            ],
+            &tag,
+        )?;
+        request["response"]["max_output_tokens"] = json!(64);
+        let mut feed = hub.start(tag, request).await?;
+        let mut text = String::new();
+        let mut text_done = false;
+        loop {
+            let event = feed.recv().await?;
+            ensure!(event["error"].is_null() && event["refusal"].is_null());
+            match event["type"].as_str() {
+                Some("response.output_text.delta") => {
+                    let delta = event["delta"].as_str().context("review delta has no text")?;
+                    ensure!(!text_done && delta.len() <= MAX_REPLY - text.len());
+                    text.push_str(delta);
+                }
+                Some("response.output_text.done") => {
+                    ensure!(!text_done && event["text"].as_str() == Some(text.as_str()));
+                    text_done = true;
+                }
+                Some("response.done") => {
+                    // Also requires completed status and exactly this text.
+                    realtime_wire::validate_output(&event, &text)?;
+                    let response = &event["response"];
+                    let message = &response["output"][0];
+                    ensure!(response["model"].as_str() == Some(self.model.as_str()));
+                    ensure!(
+                        response["error"].is_null()
+                            && response["refusal"].is_null()
+                            && message["error"].is_null()
+                            && message["content"][0]["error"].is_null()
+                            && response["status_details"].is_null()
+                            && message["refusal"].is_null()
+                            && message["content"][0]["refusal"].is_null()
+                    );
+                    return parse_verdict(&text);
+                }
+                _ => bail!("unexpected review event"),
+            }
+        }
     }
 }
 
@@ -275,10 +351,13 @@ fn parse_reply(bytes: &[u8], model: &str) -> Result<Decision> {
         .as_deref()
         .is_none_or(|kind| kind == "chat.completion"));
     ensure!(reply.model == model && choice.index == 0 && choice.finish_reason == "stop");
-    ensure!(
-        choice.message.role == "assistant" && choice.message.content.trim_start().starts_with('{')
-    );
-    let verdict: Verdict = serde_json::from_str(&choice.message.content)?;
+    ensure!(choice.message.role == "assistant");
+    parse_verdict(&choice.message.content)
+}
+
+fn parse_verdict(content: &str) -> Result<Decision> {
+    ensure!(content.trim_start().starts_with('{'));
+    let verdict: Verdict = serde_json::from_str(content)?;
     Ok(match verdict.decision.as_str() {
         "allow" => Decision::Allow,
         "confirm" => Decision::Confirm,

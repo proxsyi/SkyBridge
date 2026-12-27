@@ -111,11 +111,12 @@ pub struct CliArgs {
     #[arg(long, env = "SKY_BRIDGE_CUA_BASE_URL", hide_env_values = true)]
     pub cua_base_url: Option<String>,
 
-    /// Opt into Guardian at the exact resolved OpenAI-compatible chat completions URL.
+    /// Opt into Guardian at the exact resolved OpenAI-compatible chat completions or Realtime URL.
     #[arg(long, requires = "guardian_model", conflicts_with = "check_model")]
     pub guardian_endpoint: Option<String>,
 
     /// Exact reviewer model ID on that service (repeat the primary ID to reuse it).
+    /// A Realtime URL requires the primary ID.
     #[arg(long, requires = "guardian_endpoint")]
     pub guardian_model: Option<String>,
 
@@ -272,13 +273,18 @@ impl GuardianConfig {
             || self.endpoint != config.cua_http_url()
             || self.endpoint.contains('#')
         {
-            bail!("Guardian endpoint must match the exact openai-compatible chat completions URL");
+            bail!("Guardian endpoint must match the exact openai-compatible chat completions or Realtime URL");
         }
         if self.model.is_empty()
             || self.model.trim() != self.model
             || self.model.contains(char::is_control)
         {
             bail!("Guardian requires an exact nonempty model ID");
+        }
+        if config.wire_protocol() == crate::providers::CuaWireProtocol::Realtime
+            && self.model != config.cua_model
+        {
+            bail!("Guardian on a Realtime socket must use the exact primary model ID");
         }
         Ok(())
     }
@@ -508,9 +514,6 @@ impl AgentServerConfig {
     pub fn validate(&self) -> Result<()> {
         if self.wire_protocol() == crate::providers::CuaWireProtocol::Realtime {
             chat_completions_url(self.cua_http_url())?;
-            if self.guardian.is_some() {
-                bail!("Guardian needs an HTTP review endpoint; cannot use a Realtime socket");
-            }
         }
         if let Some(guardian) = &self.guardian {
             guardian.validate(self)?;

@@ -6,7 +6,7 @@ For a compatible Realtime server, pass `--provider openai-compatible --cua-base-
 
 Each Skydive session opens its own connection on demand. Speech routing can request text while action output is still streaming. Requests use `response.create` with `conversation: none`, text output, no tools, and a unique `metadata.turn` echoed on creation and completion. The provider must support concurrent out-of-band responses, identified text deltas and targeted `response.cancel`. Local cancellation does not wait for acknowledgement. A lost connection fails outstanding work without replay; a fresh request may reconnect.
 
-History, feedback and still images travel with each request. The socket does not retain conversation state or stream raw microphone audio. This mode does not implement a thinking switch or HTTP Guardian review; a configured Guardian is rejected rather than silently bypassed. `--check-model` checks one image and command reply, not interruption or concurrency.
+History, feedback and still images travel with each request. The socket does not retain conversation state or stream raw microphone audio. This mode does not implement a thinking switch. Guardian is off by default and can be enabled with [a separate review socket](#guardian-over-realtime). `--check-model` checks one image and command reply, not interruption or concurrency.
 
 ### Realtime from the menu app
 
@@ -14,7 +14,7 @@ To opt in, save the exact profile URL `ws://127.0.0.1:PORT/p/MODEL/v1/realtime`.
 
 The same port must also serve `http://127.0.0.1:PORT/p/MODEL/v1/models`, listing exactly one model whose ID matches `MODEL`. This checks discovery only: it does not open the socket or prove that inference works. If the socket fails, SkyBridge does not fall back to HTTP inference.
 
-Guardian is not available for a socket profile. Leave `SKY_BRIDGE_GUARDIAN_PROFILE_URL` unset; any value blocks session startup. If you set `SKY_BRIDGE_SPEECH_PROFILE_URL`, it must exactly match the full `ws://` URL, including `/realtime`, to enable local speech. The HTTP profile URL does not match.
+To enable [Guardian](#guardian-over-realtime), set `SKY_BRIDGE_GUARDIAN_PROFILE_URL` to the exact saved `ws://` URL, including `/realtime`, before launching the menu app. Leave it unset to run without review; any other value blocks session startup. If you set `SKY_BRIDGE_SPEECH_PROFILE_URL`, it must exactly match the full `ws://` URL, including `/realtime`, to enable local speech. The HTTP profile URL does not match.
 
 Use any server that offers Chat Completions with image input. Streaming is faster but not required.
 
@@ -86,6 +86,8 @@ The model must check focus and visible tabs first. The bridge limits input, not 
 
 ## Optional Guardian
 
+The setup and reply format below are for HTTP endpoints. For `ws://` or `wss://`, see [Guardian over Realtime](#guardian-over-realtime) for the differences.
+
 Guardian is **off by default**. To enable it for every session of the standalone `openai-compatible` agent, add both CLI flags to the example above:
 
 ```sh
@@ -104,3 +106,24 @@ Each locally permitted command line adds a separate, potentially billable reques
 The service must support nonstreaming strict JSON schema output and return the exact requested model ID, a single stopped assistant choice at index zero and only a decision object in its content. The review has a 10-second deadline and a 16 KiB reply limit. Only `{"decision":"allow"}` permits that line. `block`, `confirm`, invalid or unsupported replies, errors and timeouts stop the task without retry or an interactive consent prompt. Cancellation still interrupts review. Partial typing waits for approval. Earlier actions are not undone; safety cleanup can still release held input.
 
 This is not visual verification or a review of the whole sequence. A reviewer cannot identify a target from coordinates alone, see focus or judge cumulative effects. It may reject legitimate steps or miss unsafe ones. Existing validation and client permissions still apply.
+
+### Guardian over Realtime
+
+For the standalone agent, repeat the primary socket URL and model exactly:
+
+```sh
+omni-deepseek-cascade \
+  --provider openai-compatible \
+  --cua-base-url wss://host/v1/realtime \
+  --cua-model MODEL \
+  --guardian-endpoint wss://host/v1/realtime \
+  --guardian-model MODEL
+```
+
+Unlike HTTP, Realtime does not allow a different reviewer model. Supplying just one Guardian flag or a mismatched value stops startup. For a saved profile, set `SKY_BRIDGE_GUARDIAN_PROFILE_URL` to the exact `ws://127.0.0.1:PORT/p/MODEL/v1/realtime` URL; the HTTP profile URL does not match.
+
+Reviews use their own socket, separate from the one that plans actions, so the server must accept both connections. Each review sends only the current task request and the compiled actions, as text. It includes no images, history or tools.
+
+A line is sent only if the review response has status `completed`, its `response.model` exactly matches the requested model, and its text is strict JSON containing only `{"decision":"allow"}`. A server that omits `response.model` cannot be used with Guardian. The 10-second deadline still applies.
+
+Any other decision, an incomplete or invalid reply, a lost connection or an unsupported server stops the task. SkyBridge does not retry the review, fall back to HTTP or another model, or continue without review.

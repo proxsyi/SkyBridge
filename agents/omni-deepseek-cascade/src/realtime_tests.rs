@@ -222,6 +222,52 @@ async fn realtime_text_finality_rejects_a_mismatched_tail() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn realtime_guardian_requires_complete_review() {
+    use sky_bridge_protocol::{guardian::Decision, CommandPayload};
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+            "--guardian-endpoint", &url, "--guardian-model", "fixture",
+        ]);
+        let config = AgentServerConfig::from_cli(args).unwrap();
+        let reviewer = crate::guardian::Reviewer::for_session(&config).unwrap().unwrap();
+        let check = || {
+            let guard = reviewer.bind("Type abc", CancellationToken::new());
+            tokio::spawn(async move {
+                guard.review(&[CommandPayload::Text { text: "abc".into() }]).await
+            })
+        };
+        let first = check();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let text = r#"{"decision":"allow"}"#;
+        let mut first = Some(first);
+        for (id, status, expected) in [
+            ("first", "completed", Decision::Allow),
+            ("second", "incomplete", Decision::Block),
+        ] {
+            let turn = first.take().unwrap_or_else(check);
+            let event = next_event(&mut socket, &listener).await;
+            assert_eq!(event["response"]["tools"], json!([]));
+            assert_eq!(event["response"]["conversation"], "none");
+            let input = &event["response"]["input"];
+            assert!(input.to_string().contains("Type abc"));
+            assert!(!input.to_string().contains("input_image"));
+            let tag = event["event_id"].as_str().unwrap();
+            send(&mut socket, created(id, tag)).await;
+            send(&mut socket, delta(id, text)).await;
+            let mut end = done(id, tag, status, text);
+            end["response"]["model"] = json!("fixture");
+            send(&mut socket, end).await;
+            assert_eq!(turn.await.unwrap(), expected);
+        }
+    }).await.unwrap();
+}
+
 fn created(id: &str, tag: &str) -> Value {
     json!({
         "type": "response.created",

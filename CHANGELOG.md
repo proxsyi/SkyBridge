@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow explicit Guardian review over a separate Realtime connection to the exact same endpoint and model. Missing model identity or incomplete review blocks dispatch.
+
 - Select a local Realtime model profile in the menu using its exact WebSocket URL. Invalid socket profiles stop startup instead of routing to the default server.
 
 - Realtime rejects text after the final text event and checks the completed assistant message against streamed text before accepting the last line.
