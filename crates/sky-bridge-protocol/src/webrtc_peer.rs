@@ -58,7 +58,8 @@ pub(crate) struct PendingBatchWaiter {
     pub(crate) times: Option<Arc<TurnCommandTimes>>,
 }
 
-pub(crate) struct TurnScope {
+pub(crate) struct TurnScope<'a> {
+    pub(crate) attempt: &'a crate::og_compiler::DispatchAttempt,
     pub(crate) epoch: u64,
     pub(crate) task_id: Option<u64>,
     pub(crate) continuation: bool,
@@ -335,7 +336,7 @@ impl SessionInner {
         updates: Vec<CommandUpdate>,
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
-        turn: Option<TurnScope>,
+        turn: Option<TurnScope<'_>>,
         submission: Option<(&crate::named_app::LocalInput, &crate::named_app::Target)>,
         scroll: Option<&crate::named_app::ScrollFence>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
@@ -504,6 +505,9 @@ impl SessionInner {
             unreachable!()
         };
         self.reserve_command_ids(updates, turn.as_ref());
+        if let Some(scope) = &turn {
+            scope.attempt.mark_started();
+        }
         let sent_at = Instant::now();
         if let Err(e) = self.write_text(json).await {
             if has_terminal && wait_for_results {
@@ -3262,6 +3266,29 @@ mod session_end_tests {
             ops.push(packet["updates"][0]["op"].as_str().unwrap().to_owned());
         }
         assert_eq!(ops, ["begin", "delta", "cancelled"]);
+    }
+
+    #[tokio::test]
+    async fn stalled_command_write_is_uncertain_only_after_admission() {
+        let mut inner = open_test_session().await;
+        Arc::get_mut(&mut inner).unwrap().stall_write = true;
+        let handle = SessionHandle { inner: inner.clone() };
+        let mut turn = handle.new_og_turn_streamer(10);
+        let times = turn.command_times();
+        let attempt = turn.dispatch_attempt();
+        let guard = inner.dc_send_lock.lock().await;
+        let mut send = Box::pin(turn.push_delta("press down\n"));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(times.sent.get().is_none());
+        assert!(!attempt.started());
+        drop(guard);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(inner.pending_batches.lock().await.contains_key(&2));
+        let uncertain = attempt.started();
+        drop(send);
+        inner.close_connection().await;
+        assert!(times.sent.get().is_none(), "not a successful send");
+        assert!(uncertain, "missing warning for an admitted, unresolved write");
     }
 
     #[tokio::test]

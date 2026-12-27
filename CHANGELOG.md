@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Treat an unresolved command write as potentially delivered for replay protection, without counting it as a successful send.
+
 - Warn the next model request about possible effects when a new instruction interrupts a dispatched turn before its outcome is recorded.
 
 - Stop retrying ambiguous HTTP sends to OpenAI-compatible and Anthropic model endpoints when the provider may already have accepted the request.
