@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A stream cannot append commands after its finish reason or undo a reported cutoff. Trailing usage reports remain supported.
+
 - OpenAI-compatible replies marked `incomplete` no longer authorize speech controls or the last unterminated action, even when the stream ends with `[DONE]`.
 
 - **Speech routing change:** the selected primary model now receives final transcripts including stop requests for a separate text-only routing call. This can add cost and delay. Use native controls for immediate cancellation. The public `StopPhraseClassifier` was removed; custom classifiers remain supported.

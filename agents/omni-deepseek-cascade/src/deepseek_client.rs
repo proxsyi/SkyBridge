@@ -400,7 +400,12 @@ impl DeepSeekCuaClient {
                 }
                 let before = accumulated.len();
                 saw_finish_reason |= process_sse_json_payload(
-                    data_str, started_at, &mut telemetry, &mut accumulated, sink,
+                    data_str,
+                    saw_finish_reason,
+                    started_at,
+                    &mut telemetry,
+                    &mut accumulated,
+                    sink,
                 )
                 .await
                 .map_err(|err| {
@@ -470,6 +475,7 @@ impl DeepSeekCuaClient {
 
 async fn process_sse_json_payload<S>(
     data_str: &str,
+    text_closed: bool,
     started_at: Instant,
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
@@ -481,6 +487,9 @@ where
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in CUA SSE stream")?;
     let content = "/choices/0/delta/content";
+    if text_closed && payload.pointer(content).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+        anyhow::bail!("content arrived after finish_reason");
+    }
     process_payload(&payload, content, started_at, telemetry, accumulated, sink).await
 }
 
@@ -542,7 +551,8 @@ where
     }
     let finish_reason = payload
         .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty());
     if finish_reason == Some("error") {
         anyhow::bail!("CUA provider reported finish_reason=error");
     }
@@ -826,6 +836,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn classifies_stream_endings_rejects_late_commands() {
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"content":"press a\n"},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":"press b\n"}}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        );
+        let mut sent = String::new();
+        let result = capture_sse_fixture(body, false, &mut sent).await;
+        assert_eq!(sent, "press a\n");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn late_sse_error_discards_the_entire_event() {
         let body = concat!(
             r#"data: {"choices":[{"delta":{"content":"press a\npress b\n"}}]}"#,
@@ -856,7 +880,7 @@ mod tests {
                     .await
                     .unwrap_err()
             } else {
-                process_sse_json_payload(&body, start, &mut telemetry, &mut accumulated, &mut sink)
+                process_sse_json_payload(&body, false, start, &mut telemetry, &mut accumulated, &mut sink)
                     .await
                     .unwrap_err()
             };
@@ -877,6 +901,7 @@ mod tests {
         });
         let result = process_sse_json_payload(
             r#"{"choices":[{"delta":{"content":"b\n"}}]}"#,
+            false,
             Instant::now(),
             &mut telemetry,
             &mut accumulated,

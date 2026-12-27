@@ -250,6 +250,7 @@ impl AnthropicCuaClient {
                 let before = accumulated.len();
                 match process_anthropic_sse_payload(
                     data_str,
+                    saw_stop_reason,
                     started_at,
                     &mut telemetry,
                     &mut accumulated,
@@ -363,6 +364,7 @@ enum SseProgress {
 
 async fn process_anthropic_sse_payload<S>(
     data_str: &str,
+    text_closed: bool,
     started_at: Instant,
     telemetry: &mut CuaTurnTelemetry,
     accumulated: &mut String,
@@ -393,6 +395,9 @@ where
             if payload.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
                 if let Some(text) = payload.pointer("/delta/text").and_then(Value::as_str) {
                     if !text.is_empty() {
+                        if text_closed {
+                            anyhow::bail!("Anthropic CUA SSE text followed stop_reason");
+                        }
                         check_growth(accumulated.len(), text.len(), MAX_REPLY_BYTES)?;
                         let now_ms = elapsed_ms(started_at);
                         if telemetry.ttft_ms.is_none() {
@@ -419,7 +424,7 @@ where
                 .pointer("/delta/stop_reason")
                 .and_then(Value::as_str)
             {
-                telemetry.reply_cut_off =
+                telemetry.reply_cut_off |=
                     matches!(reason, "max_tokens" | "model_context_window_exceeded" | "refusal");
                 return Ok(SseProgress::StopReason);
             }
@@ -495,6 +500,8 @@ mod tests {
             (format!("{A}{STOP}"), false, "completed:a"),
             (format!("{A}{REASON}"), false, "completed:a"),
             (format!("{A}{LIMIT}{STOP}"), false, "limit:a"),
+            (format!("{A}{LIMIT}{B}{STOP}"), false, "error"),
+            (format!("{A}{LIMIT}{REASON}{STOP}"), false, "limit:a"),
             (A.to_owned(), false, "error"),
             (format!("{A}{B}{STOP}"), true, "cancelled:a"),
             // A trailing error field invalidates the entire event before any delta reaches the sink.
@@ -562,6 +569,7 @@ mod tests {
         });
         let result = process_anthropic_sse_payload(
             r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"b\n"}}"#,
+            false,
             Instant::now(),
             &mut telemetry,
             &mut accumulated,
