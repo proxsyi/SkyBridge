@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optionally open the primary Realtime connection at session readiness. This sends no model request but may start billable connection time.
+
 - Prepare recent conversation context while waiting for a fresh screen. Ignore stale or cancelled work and never wait for the background result.
 
 - Keep a new task from appearing done during session startup and prevent a stale initial prompt from replacing newer input.
