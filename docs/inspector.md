@@ -68,6 +68,30 @@ Files recorded before `batch_seq` was added still open. Their command times say 
 
 Differences can help you decide where to look after an app update, but they can also come from what happened in each session. They do not show that the app version changed.
 
+## Compare response times
+
+`sky-inspect --compare-latency first.jsonl second.jsonl` prints the response times of both files as TSV, with the signed difference (second minus first). It needs exactly two files. Only `--from-ms` and `--to-ms` can be added, and each file is measured from its own first row.
+
+Illustrative output (not benchmark results):
+
+```text
+response_times	metric	first	second	difference
+typed_input	count	3	2	-1
+typed_input	median_us	30000	28000	-2000
+typed_input	p95_us	52000	61000	+9000
+typed_input	max_us	52000	61000	+9000
+commands	count	unavailable	2	-
+commands	median_us	unavailable	41000	-
+commands	p95_us	unavailable	75000	-
+commands	max_us	unavailable	75000	-
+```
+
+Pairing, range and memory limits are the same as in [Summary](#summary). As there, `-` means there was nothing to time and `unavailable` means command rows lack batch numbers, as in older captures or filtered exports. If either value is missing, the difference is `-`. No difference is `+0`.
+
+The files are read one after the other, once each. Nothing is printed unless both are valid.
+
+Check the counts first: with few pairs, the 95th percentile is often just the maximum. Pairs that were not timed are not shown, so run `--summary` on each file to see how many there were and why. Differences can come from what happened in each session. They do not show the cause.
+
 ## Errors
 
 Invalid JSON, missing required fields, invalid direction, I/O failures or records larger than 1 MiB including newline stop the inspector with exit code 1. Discard partial output after failure. Invalid options exit with code 2.
