@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bound session history to recent turns and a short digest. Older details may be omitted; reported command outcomes are not proof of visible success.
+
 - Add opt-in early speech routing. Tentative words may reach the selected provider when enabled; only an exact accepted final can reuse a ready label.
 
 - Allow explicit Guardian review over a separate Realtime connection to the exact same endpoint and model. Missing model identity or incomplete review blocks dispatch.

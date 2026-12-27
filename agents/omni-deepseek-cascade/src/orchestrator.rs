@@ -1771,7 +1771,7 @@ impl SessionOrchestrator {
                             user_prompt,
                             data_url,
                             raw_content,
-                            "interrupted by transient physical user input; re-observe fresh screen and retry".to_owned(),
+                            crate::cua_client::INTERRUPTED_OUTCOME,
                         );
                     }
                 }
