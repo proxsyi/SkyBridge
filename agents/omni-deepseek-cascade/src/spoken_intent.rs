@@ -175,6 +175,7 @@ mod tests {
             ("", Some("stop"), Err("malformed")),
             ("stop, because the speaker asked for it", Some("stop"), Err("request_failed")),
             ("stop", Some("length"), Err("cut_off")),
+            ("queue", Some("incomplete"), Err("cut_off")),
             // The connection closes without saying that the reply is complete.
             ("stop", None, Err("request_failed")),
         ];
