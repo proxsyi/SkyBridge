@@ -145,13 +145,18 @@ impl PersistedBridgeConfig {
             if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
                 parsed.presets.retain(|p| {
                     let u = p.url.trim();
-                    u.starts_with("http://") || u.starts_with("https://")
+                    u.starts_with("http://")
+                        || u.starts_with("https://")
+                        || is_realtime_profile_url(u)
                 });
                 if parsed.presets.is_empty() {
                     parsed.presets = Self::default().presets;
                 }
+                // Keep even an invalid WebSocket target so startup validation can
+                // reject it, rather than silently routing to the default server.
                 if !parsed.upstream_url.starts_with("http://")
                     && !parsed.upstream_url.starts_with("https://")
+                    && websocket_scheme(&parsed.upstream_url).is_none()
                 {
                     parsed.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();
                 }
@@ -361,7 +366,7 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
     let scheme = if upstream_url.starts_with("https://") {
         "https"
     } else {
-        "http"
+        websocket_scheme(&upstream_url).unwrap_or("http")
     };
 
     let trace_dir = state.trace_dir.display().to_string();
@@ -431,7 +436,7 @@ async fn handle_switch(
         if clean.is_empty() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "upstream_url must start with http:// or https://" })),
+                Json(json!({ "ok": false, "error": "upstream_url must start with http:// or https://, or be ws://127.0.0.1:PORT/p/MODEL/v1/realtime" })),
             )
                 .into_response();
         }
@@ -1022,14 +1027,27 @@ async fn handle_delete_trajectory(
     }
 }
 
+pub(crate) fn websocket_scheme(url: &str) -> Option<&'static str> {
+    let (scheme, _) = url.trim().split_once(':')?;
+    ["ws", "wss"].into_iter().find(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// The only accepted WebSocket upstream is an exact loopback Realtime profile.
+fn is_realtime_profile_url(url: &str) -> bool {
+    url.starts_with("ws://") && crate::profile_adapter::Profile::parse(url).is_some()
+}
+
 pub fn normalize_upstream_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || is_realtime_profile_url(trimmed)
+    {
         trimmed.trim_end_matches('/').to_owned()
-    } else if trimmed.contains("://") {
+    } else if trimmed.contains("://") || websocket_scheme(trimmed).is_some() {
         String::new()
     } else {
         // Default bare `host:port` to `http://host:port`
@@ -1136,6 +1154,34 @@ mod tests {
         config.refresh_preset(&reqwest::Client::new(), &url, None).await;
         assert_eq!(serde_json::to_value(config.presets).unwrap(),
             json!([{"name":"Saved","url":url,"kind":"openai-compatible"}]));
+    }
+
+    #[tokio::test]
+    async fn realtime_profile_survives_save_and_load() {
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let raw = format!("{}/p/demo/v1/realtime", relay.replacen("http://", "ws://", 1));
+        let url = normalize_upstream_url(&raw);
+        assert_eq!(url, raw);
+
+        let client = reqwest::Client::new();
+        let mut config = PersistedBridgeConfig {
+            mode: BridgeRoutingMode::Custom,
+            upstream_url: url.clone(),
+            presets: Vec::new(),
+        };
+        config.refresh_preset(&client, &url, Some("Realtime".into())).await;
+        let path = std::env::temp_dir().join(format!("skybridge-realtime-{}.json", uuid::Uuid::new_v4()));
+        config.save(&path);
+        let loaded = PersistedBridgeConfig::load_or_default(&path);
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(loaded.upstream_url, url);
+        assert_eq!(serde_json::to_value(&loaded.presets).unwrap(),
+            json!([{"name":"Realtime","url":url,"kind":"openai-compatible"}]));
+        let (healthy, _, error) = probe_upstream_health(&client, &loaded.upstream_url).await;
+        assert!(healthy, "{error:?}");
     }
 
     #[tokio::test]

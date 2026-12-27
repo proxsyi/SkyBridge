@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Select a local Realtime model profile in the menu using its exact WebSocket URL. Invalid socket profiles stop startup instead of routing to the default server.
+
 - Realtime rejects text after the final text event and checks the completed assistant message against streamed text before accepting the last line.
 
 - The standalone agent accepts explicit Realtime WebSocket endpoints for concurrent text and screenshot requests, with isolated sessions and targeted cancellation.

@@ -162,7 +162,14 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         let clean = normalize_upstream_url(url);
         if !clean.is_empty() {
             persisted.upstream_url = clean;
+        } else if admin_api::websocket_scheme(url).is_some() {
+            anyhow::bail!("Invalid Realtime profile");
         }
+    }
+    if admin_api::websocket_scheme(&persisted.upstream_url).is_some()
+        && profile_adapter::Profile::parse(&persisted.upstream_url).is_none()
+    {
+        anyhow::bail!("Invalid saved Realtime profile");
     }
     if persisted.upstream_url.is_empty() {
         persisted.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();

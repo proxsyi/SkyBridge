@@ -8,6 +8,14 @@ Each Skydive session opens its own connection on demand. Speech routing can requ
 
 History, feedback and still images travel with each request. The socket does not retain conversation state or stream raw microphone audio. This mode does not implement a thinking switch or HTTP Guardian review; a configured Guardian is rejected rather than silently bypassed. `--check-model` checks one image and command reply, not interruption or concurrency.
 
+### Realtime from the menu app
+
+To opt in, save the exact profile URL `ws://127.0.0.1:PORT/p/MODEL/v1/realtime`. Existing `http://127.0.0.1:PORT/p/MODEL/v1` profiles keep using Chat Completions. The socket behavior above applies to both the menu app and the standalone agent.
+
+The same port must also serve `http://127.0.0.1:PORT/p/MODEL/v1/models`, listing exactly one model whose ID matches `MODEL`. This checks discovery only: it does not open the socket or prove that inference works. If the socket fails, SkyBridge does not fall back to HTTP inference.
+
+Guardian is not available for a socket profile. Leave `SKY_BRIDGE_GUARDIAN_PROFILE_URL` unset; any value blocks session startup. If you set `SKY_BRIDGE_SPEECH_PROFILE_URL`, it must exactly match the full `ws://` URL, including `/realtime`, to enable local speech. The HTTP profile URL does not match.
+
 Use any server that offers Chat Completions with image input. Streaming is faster but not required.
 
 ```sh
