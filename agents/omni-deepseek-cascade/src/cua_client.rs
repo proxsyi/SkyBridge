@@ -810,14 +810,17 @@ impl CuaConversationHistory {
         let permit = PREFIX_BUILD_PERMITS.try_acquire().ok()?;
         let cancel = cancel.child_token();
         let build_cancel = cancel.clone();
-        let snapshot = self.clone();
+        // Copy only what rendering reads; turns are shared, so no image is copied here.
+        let sliding_window_images = self.sliding_window_images;
+        let turns = self.turns.clone();
+        let rolled = self.rolled.clone();
         let (sender, result) = tokio::sync::oneshot::channel();
         let task = runtime.spawn_blocking(move || {
             let _permit = permit;
             if build_cancel.is_cancelled() {
                 return;
             }
-            let messages = snapshot.build_prefix_messages_uncached();
+            let messages = Self::render_prefix_messages(sliding_window_images, &turns, &rolled);
             if !build_cancel.is_cancelled() {
                 let _ = sender.send(messages);
             }
@@ -851,15 +854,22 @@ impl CuaConversationHistory {
         true
     }
 
+    fn build_prefix_messages_uncached(&self) -> Vec<Value> {
+        Self::render_prefix_messages(self.sliding_window_images, &self.turns, &self.rolled)
+    }
+
     /// Builds the system prompt, one text summary of older turns, then the recent turns verbatim.
     /// The summary puts the rolled-up notice before the retained compact turns. It is a record
     /// of commands and reported outcomes, not proof that each command ran.
-    fn build_prefix_messages_uncached(&self) -> Vec<Value> {
-        let keep_prev_images = self
-            .sliding_window_images
-            .saturating_sub(1)
-            .min(self.turns.len());
-        let compacted_count = self.turns.len().saturating_sub(keep_prev_images);
+    ///
+    /// Shared by the synchronous and background builds, so both produce the same messages.
+    fn render_prefix_messages(
+        sliding_window_images: usize,
+        turns: &[std::sync::Arc<CompletedCuaTurn>],
+        rolled: &RolledHistory,
+    ) -> Vec<Value> {
+        let keep_prev_images = sliding_window_images.saturating_sub(1).min(turns.len());
+        let compacted_count = turns.len().saturating_sub(keep_prev_images);
 
         let mut messages = Vec::with_capacity(1 + 2 + keep_prev_images * 2);
         messages.push(json!({
@@ -867,7 +877,7 @@ impl CuaConversationHistory {
             "content": CUA_SYSTEM_PROMPT,
         }));
 
-        let rolled_notice = self.rolled.notice();
+        let rolled_notice = rolled.notice();
         if compacted_count > 0 || rolled_notice.is_some() {
             let mut summary_lines = Vec::with_capacity(compacted_count + 2);
             summary_lines.push(
@@ -875,7 +885,7 @@ impl CuaConversationHistory {
                     .to_owned(),
             );
             summary_lines.extend(rolled_notice);
-            for turn in &self.turns[..compacted_count] {
+            for turn in &turns[..compacted_count] {
                 summary_lines.push(format!(
                     "[Turn {} ({}x{}, ntp_ms={}): {} -> {}]",
                     turn.turn_index,
@@ -896,7 +906,7 @@ impl CuaConversationHistory {
             }));
         }
 
-        for turn in &self.turns[compacted_count..] {
+        for turn in &turns[compacted_count..] {
             if let Some(data_url) = turn.image_data_url.as_deref() {
                 messages.push(json!({
                     "role": "user",
@@ -1432,6 +1442,44 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[test]
+    fn prepared_prefix_queues_only_render_inputs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut history = CuaConversationHistory::new("first", 3);
+            let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+            for _ in 0..40 {
+                let (prompt, image, _) = history.build_messages(&frame);
+                history.record_completed_turn(&frame, prompt, image, "move1,1".into(), INTERRUPTED_OUTCOME);
+            }
+            let expected = history.build_prefix_messages_uncached();
+            // Keep the job queued so the worker cannot drop its snapshot before inspection.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            started.await.unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let mut job = history.prepare_prefix(&cancel).unwrap();
+            // Only the live history and job fence need the identity. A whole-history
+            // clone would also copy the current goal, context, hotkeys and notices.
+            assert_eq!(std::sync::Arc::strong_count(&history.prefix_identity), 2);
+            let (prompt, image, _) = history.build_messages(&frame);
+            history.record_completed_turn(&frame, prompt, image, "move2,2".into(), "dispatched");
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut job.task).await.unwrap().unwrap();
+            assert!(!history.adopt_prefix(&mut job));
+            assert_eq!(job.result.try_recv().unwrap(), expected);
+        });
     }
 
     #[tokio::test]

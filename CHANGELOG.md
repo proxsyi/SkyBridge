@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Avoid copying the current goal, session context, hotkeys and transition notice when preparing prior turns in the background.
+
 - Reuse owned screenshot buffers when assembling OpenAI-compatible and Realtime requests.
 
 - Keep Guardian safety events open for both review and confirmation when a resolver is attached, without extending either decision deadline.
