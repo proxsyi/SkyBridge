@@ -244,9 +244,7 @@ impl<'a> Profile<'a> {
         // Only an absent setting permits an unguarded session.
         let guardian = match guardian_url {
             None => None,
-            Some(_) if self.is_socket() => {
-                anyhow::bail!("Guardian is not supported for Realtime profiles")
-            }
+            // The reviewer reuses the session's own endpoint, socket or HTTP.
             Some(url) if url == self.base => {
                 Some(GuardianConfig::new(chat_url.clone(), self.model.to_owned()))
             }
@@ -408,6 +406,17 @@ mod guardian_tests {
         );
         // Validation checks that the reviewer uses the primary chat endpoint.
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn exact_realtime_guardian_url_enables_review_without_speech() {
+        let url = "ws://127.0.0.1:8181/p/local/v1/realtime";
+        let profile = Profile::parse(url).unwrap();
+        let config = profile.agent_config(None, Some(url)).unwrap();
+        assert_eq!(config.voice_protocol, VoiceProtocol::None);
+        assert!(config.guardian.is_some());
+        // Validation checks that the reviewer uses the same full socket.
+        config.validate().unwrap();
     }
 
     #[test]
