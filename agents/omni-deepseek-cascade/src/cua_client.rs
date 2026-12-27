@@ -1133,25 +1133,39 @@ fn sanitize_assistant_history(raw: &str) -> String {
 }
 
 pub fn summarize_commands_one_line(commands: &str) -> String {
-    let parts = commands
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("```"))
-        .collect::<Vec<_>>();
-    if parts.is_empty() {
-        "(empty)".to_owned()
-    } else {
-        let joined = parts.join(" / ");
-        if joined.len() > 160 {
-            let mut end = 160;
+    summarize_command_lines(&mut commands.lines())
+}
+
+fn summarize_command_lines<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
+    const MAX_LEN: usize = 160;
+    let mut joined = String::new();
+    let mut truncated = false;
+    for line in lines.by_ref() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("```") {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str(" / ");
+        }
+        joined.push_str(line);
+        if joined.len() > MAX_LEN {
+            let mut end = MAX_LEN;
             while !joined.is_char_boundary(end) {
                 end -= 1;
             }
-            format!("{}...", &joined[..end])
-        } else {
-            joined
+            joined.truncate(end);
+            truncated = true;
+            break;
         }
     }
+    if joined.is_empty() {
+        return "(empty)".to_owned();
+    }
+    if truncated {
+        joined.push_str("...");
+    }
+    joined
 }
 
 /// Rescale a single `og` command line from normalized `0..1000` coordinates to `width x height`
@@ -1595,6 +1609,15 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[test]
+    fn command_summary_stops_before_unused_lines() {
+        let first = "x".repeat(156);
+        let input = format!("```og\n {first} \n\n界\nunused");
+        let mut lines = input.lines();
+        assert_eq!(summarize_command_lines(&mut lines), format!("{first} / ..."));
+        assert_eq!(lines.next(), Some("unused"));
     }
 
     #[test]

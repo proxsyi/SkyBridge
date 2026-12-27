@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop scanning a command summary once its 160-character display budget is reached, instead of joining every line first. Behavior and truncation marker are unchanged; large replies no longer materialize a full joined string before truncating.
+
 - Reject a model finish based on a pre-action screen, even without an attached verifier. A stalled video feed can now produce an unverified result instead of success.
 
 - Discard only the matching speech preview when the recognizer returns an empty or stale final transcript.
