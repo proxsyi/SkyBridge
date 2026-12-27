@@ -1270,7 +1270,7 @@ impl SessionOrchestrator {
                 return Ok(());
             }
 
-            let (task_id, prev_turn_ntp_ms, action_fence_ntp_ms, turn_index, policy) = {
+            let (task_id, prev_turn_ntp_ms, action_fence_ntp_ms, turn_index, policy, prefix_job) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -1301,6 +1301,10 @@ impl SessionOrchestrator {
                         .filter(|_| self.outcome_verifier.is_some()),
                     turn_index,
                     task.input_policy.clone(),
+                    // Build the message prefix while the sampler waits for a frame.
+                    st.cua_history
+                        .as_ref()
+                        .and_then(|history| history.prepare_prefix(&cancel)),
                 )
             };
             let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
@@ -1331,6 +1335,8 @@ impl SessionOrchestrator {
                 Ok(Some(sampled)) => sampled,
                 Ok(None) => return Ok(()),
                 Err(err) => {
+                    // Release the pending job before any retry wait.
+                    drop(prefix_job);
                     // During a retry, a missing frame counts as one more failed attempt.
                     let retry_wait = if failed_requests > 0 {
                         failed_requests += 1;
@@ -1380,6 +1386,13 @@ impl SessionOrchestrator {
                 };
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
+                }
+                // Never wait for the job: an unfinished or stale one is dropped here
+                // and the messages are built from live history as usual.
+                if let Some(mut job) = prefix_job.filter(|_| !cancel.is_cancelled()) {
+                    if let Some(history) = st.cua_history.as_ref() {
+                        history.adopt_prefix(&mut job);
+                    }
                 }
                 // Method corrections inform planning, never expand dispatch permission.
                 let subgoal = match &task.method {

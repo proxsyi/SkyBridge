@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepare recent conversation context while waiting for a fresh screen. Ignore stale or cancelled work and never wait for the background result.
+
 - Keep a new task from appearing done during session startup and prevent a stale initial prompt from replacing newer input.
 
 - Bound session history to recent turns and a short digest. Older details may be omitted; reported command outcomes are not proof of visible success.
