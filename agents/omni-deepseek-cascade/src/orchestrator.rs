@@ -2551,46 +2551,62 @@ impl SessionOrchestrator {
         inbox: &mut tokio::sync::mpsc::Receiver<HeardInstruction>,
         pending: &mut Option<PendingSpeech>,
     ) {
-        let active = self.state.lock().await.active_run.is_some();
-        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
         let route = |heard: HeardInstruction, prior: Option<PendingSpeech>| async move {
             let decision = self.decide(&heard, prior.as_ref()).await;
             (heard, prior, decision)
         };
-        let first_id = first.utterance;
-        let first = route(first, previous);
-        tokio::pin!(first);
-        let second = tokio::select! {
-            biased;
-            result = &mut first => return self.apply_final(result, pending).await,
-            next = inbox.recv(), if active => next,
-        };
-        let Some(second) = second else {
-            return self.apply_final(first.await, pending).await;
-        };
-        // Recognition can finish out of order. An older final must never overtake a
-        // newer one or be classified against both sides of a replacement.
-        if second.utterance <= first_id {
-            self.apply_final(first.await, pending).await;
-            let prior = pending.take().filter(|_| self.spoken_intent.is_none());
-            return self.apply_final(route(second, prior).await, pending).await;
-        }
-        let second = route(second, None);
-        tokio::pin!(second);
-        let (heard, _, decision) = tokio::select! {
-            biased;
-            result = &mut second => {
-                if matches!(result.2, Some((SpokenIntent::StopEverything, _, _))) {
-                    return self.apply_final(result, pending).await;
+        let mut head_id = first.utterance;
+        let mut head = Box::pin(route(first, pending.take().filter(|_| self.spoken_intent.is_none())));
+        let mut speculative = false;
+        loop {
+            let active = self.state.lock().await.active_run.is_some();
+            let next = tokio::select! {
+                biased;
+                result = &mut head => return self.apply_routed(result, speculative, pending).await,
+                next = inbox.recv(), if active => next,
+            };
+            let Some(next) = next else {
+                return self.apply_routed(head.await, speculative, pending).await;
+            };
+            // A late recognition must see the result of the newer instruction first.
+            if next.utterance <= head_id {
+                self.apply_routed(head.await, speculative, pending).await;
+                let prior = pending.take().filter(|_| self.spoken_intent.is_none());
+                return self.apply_final(route(next, prior).await, pending).await;
+            }
+            let next_id = next.utterance;
+            let mut lookahead = Box::pin(route(next, None));
+            tokio::select! {
+                biased;
+                result = &mut lookahead => {
+                    if matches!(result.2, Some((SpokenIntent::StopEverything, _, _))) {
+                        pending.take();
+                        return self.apply_final(result, pending).await;
+                    }
+                    self.apply_routed(head.await, speculative, pending).await;
+                    return self.apply_routed(result, true, pending).await;
                 }
-                self.apply_final(first.await, pending).await;
-                result
+                result = &mut head => {
+                    self.apply_routed(result, speculative, pending).await;
+                    // Move the in-flight decision, preserving its request and timeout.
+                    head = lookahead;
+                    head_id = next_id;
+                    speculative = true;
+                }
             }
-            result = &mut first => {
-                self.apply_final(result, pending).await;
-                second.await
-            }
-        };
+        }
+    }
+
+    async fn apply_routed(
+        self: &Arc<Self>,
+        result: (HeardInstruction, Option<PendingSpeech>, Option<SpeechDecision>),
+        speculative: bool,
+        pending: &mut Option<PendingSpeech>,
+    ) {
+        if !speculative {
+            return self.apply_final(result, pending).await;
+        }
+        let (heard, _, decision) = result;
         // An intervening Wait requires the actual pending words. Other changes to the
         // routing context invalidate speculation too. Never retry a failed classification.
         let previous = pending.take().filter(|_| self.spoken_intent.is_none());

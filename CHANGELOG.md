@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Stop Everything responsive when the first of two overlapping speech decisions finishes and the second stalls.
+
 - Let a confirmed spoken Stop Everything interrupt active work while the preceding speech decision is still pending.
 
 - Recheck the screen timestamp before queuing a Realtime desktop request. If input retired the frame, sample once more without sending the stale request.

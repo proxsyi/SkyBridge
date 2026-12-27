@@ -3233,7 +3233,14 @@ while (read(STDIN, my $head, 9) == 9) {
                         input.held,
                         input.queued,
                     ));
+                    if let ("zq_first", Some(race)) = (input.transcript, &self.1) {
+                        race.classifying.notified().await;
+                        return SpokenIntent::Ignore;
+                    }
                     if input.transcript == "zq_slow" {
+                        if let Some(race) = &self.1 {
+                            race.classifying.notify_one();
+                        }
                         return std::future::pending().await;
                     }
                     if let (SAY_STOP_EVERYTHING, Some(race)) = (input.transcript, &self.1) {
@@ -3511,6 +3518,32 @@ while (read(STDIN, my $head, 9) == 9) {
         session.close().await;
         assert!(stopped.is_ok(), "Stop Everything waited behind earlier speech");
         assert_eq!(decisions.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_stop_overtakes_the_remaining_classifier_after_rollover() {
+        let race = Arc::new(StopRace::default());
+        race.release.notify_one();
+        let session = SpokenQueue::start_with_race(
+            &["zq_first", "zq_slow", SAY_STOP_EVERYTHING],
+            None,
+            |_, _| None,
+            Some(race),
+        ).await;
+        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
+        session.wait_for("active inference", |s| s.goals().len() == 1).await;
+        session.speak().await;
+        session.speak().await;
+        play_speech(&session.sim, &speech_sample()).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+            session.wait_for("stop during rollover", |s| {
+                task_ends(&s.events(), 1) == ["cua_task_cancelled spoken_stop"]
+            }).await;
+        }).await;
+        let count = session.decisions().len();
+        session.close().await;
+        assert!(stopped.is_ok(), "Stop Everything waited for the second classifier");
+        assert_eq!(count, 3, "each final should be classified once");
     }
 
     /// Nothing is left for a later continue.
