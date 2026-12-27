@@ -554,13 +554,16 @@ pub struct CuaConversationHistory {
     coord_space: ResolvedCoordSpace,
     sliding_window_images: usize,
     /// Most recent turns only; older ones are folded into `rolled`.
-    turns: Vec<CompletedCuaTurn>,
+    /// Shared so that cloning the history does not copy image payloads.
+    turns: Vec<std::sync::Arc<CompletedCuaTurn>>,
     /// Bounded record of turns evicted from `turns`.
     rolled: RolledHistory,
     pending_task_transition_notice: Option<String>,
     /// Bumped by every mutating method; invalidates `prefix_cache` the instant anything the
     /// cached prefix depends on could have changed.
     cache_generation: std::cell::Cell<u64>,
+    // Independent histories can have the same generation, including diverged clones.
+    prefix_identity: std::sync::Arc<()>,
     /// Cached system + compacted-history + prior-turn messages, tagged with the
     /// `cache_generation` they were built under. Task-local to this value; never persisted.
     prefix_cache: std::cell::RefCell<Option<PrefixCache>>,
@@ -575,6 +578,34 @@ struct PrefixCache {
     messages: Vec<Value>,
 }
 
+/// Process-wide bound on concurrent background prefix builds.
+static PREFIX_BUILD_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Background prefix build for one exact history state. Dropping it cancels the build.
+pub(crate) struct PrefixJob {
+    /// Holding the `Arc` keeps its address from being reused while the job lives.
+    identity: std::sync::Arc<()>,
+    generation: u64,
+    cancel: CancellationToken,
+    result: tokio::sync::oneshot::Receiver<Vec<Value>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PrefixJob {
+    #[cfg(test)]
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
+impl Drop for PrefixJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        // Removes a build that is still queued; a running one sees the token instead.
+        self.task.abort();
+    }
+}
+
 impl CuaConversationHistory {
     pub fn new(goal: impl Into<String>, sliding_window_images: usize) -> Self {
         Self {
@@ -587,6 +618,7 @@ impl CuaConversationHistory {
             rolled: RolledHistory::default(),
             pending_task_transition_notice: None,
             cache_generation: std::cell::Cell::new(0),
+            prefix_identity: std::sync::Arc::new(()),
             prefix_cache: std::cell::RefCell::new(None),
             #[cfg(test)]
             prefix_rebuild_count: std::cell::Cell::new(0),
@@ -617,6 +649,7 @@ impl CuaConversationHistory {
 
     fn bump_cache_generation(&mut self) {
         self.cache_generation.set(self.cache_generation.get() + 1);
+        self.prefix_identity = std::sync::Arc::new(());
         // The old prefix can never be served again, so free its copied images now.
         *self.prefix_cache.get_mut() = None;
     }
@@ -758,6 +791,66 @@ impl CuaConversationHistory {
         messages
     }
 
+    fn has_current_prefix(&self) -> bool {
+        self.prefix_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.generation == self.cache_generation.get())
+    }
+
+    /// Start building the prefix off the async threads. Returns `None` when there is nothing
+    /// to prepare, all build slots are busy, or no Tokio runtime is available; callers then
+    /// fall back to the normal synchronous build.
+    pub(crate) fn prepare_prefix(&self, cancel: &CancellationToken) -> Option<PrefixJob> {
+        if self.turns.is_empty() || self.has_current_prefix() || cancel.is_cancelled() {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        // Take the slot before cloning, so a rejected request costs nothing.
+        let permit = PREFIX_BUILD_PERMITS.try_acquire().ok()?;
+        let cancel = cancel.child_token();
+        let build_cancel = cancel.clone();
+        let snapshot = self.clone();
+        let (sender, result) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn_blocking(move || {
+            let _permit = permit;
+            if build_cancel.is_cancelled() {
+                return;
+            }
+            let messages = snapshot.build_prefix_messages_uncached();
+            if !build_cancel.is_cancelled() {
+                let _ = sender.send(messages);
+            }
+        });
+        Some(PrefixJob {
+            identity: self.prefix_identity.clone(),
+            generation: self.cache_generation.get(),
+            cancel,
+            result,
+            task,
+        })
+    }
+
+    /// Install a finished prefix if it was built from exactly this history state. Never waits.
+    /// A mismatched history leaves the result in `job`, so the matching one can still take it.
+    pub(crate) fn adopt_prefix(&self, job: &mut PrefixJob) -> bool {
+        if job.cancel.is_cancelled()
+            || job.generation != self.cache_generation.get()
+            || !std::sync::Arc::ptr_eq(&job.identity, &self.prefix_identity)
+            || self.has_current_prefix()
+        {
+            return false;
+        }
+        let Ok(messages) = job.result.try_recv() else {
+            return false;
+        };
+        *self.prefix_cache.borrow_mut() = Some(PrefixCache {
+            generation: job.generation,
+            messages,
+        });
+        true
+    }
+
     /// Builds the system prompt, one text summary of older turns, then the recent turns verbatim.
     /// The summary puts the rolled-up notice before the retained compact turns. It is a record
     /// of commands and reported outcomes, not proof that each command ran.
@@ -829,12 +922,20 @@ impl CuaConversationHistory {
 
     /// Notices ask for something on the next turn of one goal, so they must not reach another goal.
     fn settle_notices(&mut self) {
+        const SETTLED: [(&str, &str); 3] = [
+            (UNACTED_FINISH_NOTICE, "finish checked again"),
+            (EMPTY_REPLY_NOTICE, "no command was given"),
+            (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
+        ];
         for turn in &mut self.turns {
-            for (notice, settled) in [
-                (UNACTED_FINISH_NOTICE, "finish checked again"),
-                (EMPTY_REPLY_NOTICE, "no command was given"),
-                (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
-            ] {
+            // `make_mut` copies a shared turn, image included, so skip turns with no notice.
+            if !SETTLED.iter().any(|(notice, _)| {
+                turn.execution_outcome.contains(notice) || turn.user_prompt_text.contains(notice)
+            }) {
+                continue;
+            }
+            let turn = std::sync::Arc::make_mut(turn);
+            for (notice, settled) in SETTLED {
                 // The next turn's saved prompt repeats the notice.
                 for text in [&mut turn.execution_outcome, &mut turn.user_prompt_text] {
                     if text.contains(notice) {
@@ -862,7 +963,7 @@ impl CuaConversationHistory {
             cleaned_assistant = "# no complete command".to_owned();
         }
         let compact_commands = summarize_commands_one_line(&cleaned_assistant);
-        self.turns.push(CompletedCuaTurn {
+        self.turns.push(std::sync::Arc::new(CompletedCuaTurn {
             turn_index,
             width: frame.width,
             height: frame.height,
@@ -872,7 +973,7 @@ impl CuaConversationHistory {
             assistant_commands: cleaned_assistant,
             compact_commands,
             execution_outcome: execution_outcome.into(),
-        });
+        }));
         self.pending_task_transition_notice = None;
 
         // Turns older than the `K - 1` full slots are sent only as one-line summaries, so
@@ -881,6 +982,7 @@ impl CuaConversationHistory {
         let keep_prev_images = self.sliding_window_images.saturating_sub(1);
         let compacted_count = self.turns.len().saturating_sub(keep_prev_images);
         if let Some(old) = self.turns[..compacted_count].last_mut() {
+            let old = std::sync::Arc::make_mut(old);
             old.user_prompt_text = String::new();
             old.assistant_commands = String::new();
             old.image_data_url = None;
@@ -1313,6 +1415,44 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[tokio::test]
+    async fn prepared_prefix_matches_live_history_and_rejects_changed_goal() {
+        let mut history = CuaConversationHistory::new("first", 2);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut job = history.prepare_prefix(&cancel).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !job.is_finished() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let mut changed = history.clone();
+        changed.start_next_task_preserving_context("second", "paused");
+        assert!(!changed.adopt_prefix(&mut job));
+        assert!(history.adopt_prefix(&mut job));
+        assert_eq!(history.cached_prefix_messages(), history.build_prefix_messages_uncached());
+        assert!(history.prepare_prefix(&cancel).is_none());
+    }
+
+    #[tokio::test]
+    async fn prepared_prefix_cancelled_never_installs() {
+        let mut history = CuaConversationHistory::new("first", 2);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut job = history.prepare_prefix(&cancel).unwrap();
+        // Finish first, so only the cancellation can explain the rejection.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !job.is_finished() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let generation = history.cache_generation.get();
+        cancel.cancel();
+        assert!(!history.adopt_prefix(&mut job));
+        assert!(history.prefix_cache.borrow().is_none());
+        assert_eq!(history.cache_generation.get(), generation);
     }
 
     #[test]
