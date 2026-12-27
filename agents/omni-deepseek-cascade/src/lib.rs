@@ -2852,7 +2852,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
         const SUSPEND: &str = "Suspend what you are doing for the moment.";
-        let routed = assert_spoken_stop(SUSPEND, |backend| backend).await;
+        let routed = assert_spoken_stop(SUSPEND, false, |backend| backend).await;
         assert_eq!(routed, ["Click the center", SUSPEND], "one routing request each");
     }
 
@@ -2892,7 +2892,7 @@ mod tests {
             }
         }
 
-        let routed = assert_spoken_stop("Click again", |backend| {
+        let routed = assert_spoken_stop("Click again", false, |backend| {
             backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
         })
         .await;
@@ -3055,14 +3055,14 @@ while (read(STDIN, my $head, 9) == 9) {
             assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
             assert_eq!(authorization(rx.recv().await.unwrap()), GOAL);
             assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
-            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            play_speech(&sim, &speech).await;
             let corrected = prompt(rx.recv().await.unwrap());
             let request = authorization(rx.recv().await.unwrap());
             cancelled.cancelled().await;
             let following = prompt(rx.recv().await.unwrap());
             let clicks = executor.clicks.lock().unwrap().len();
-            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
-            sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+            play_speech(&sim, &speech).await;
+            play_speech(&sim, &speech).await;
             let replacement = prompt(rx.recv().await.unwrap());
             let next_request = authorization(rx.recv().await.unwrap());
             while routed.lock().unwrap().len() < 3 {
@@ -3365,10 +3365,7 @@ while (read(STDIN, my $head, 9) == 9) {
         /// Says the next transcript and waits until the decision was asked for.
         async fn speak(&self) {
             let before = self.decisions.lock().unwrap().len();
-            self.sim
-                .stream_audio_pcm16k_mono(&speech_sample(), true)
-                .await
-                .unwrap();
+            play_speech(&self.sim, &speech_sample()).await;
             self.wait_for("a decision", |s| s.decisions.lock().unwrap().len() > before)
                 .await;
         }
@@ -3614,6 +3611,16 @@ while (read(STDIN, my $head, 9) == 9) {
         session.close().await;
     }
 
+    // Pace against the sample clock. Sleeping after every packet accumulates scheduler
+    // delays and can exhaust the speech or command deadline on a busy test host.
+    async fn play_speech(sim: &SkyBridgeSimClient, samples: &[i16]) {
+        let start = tokio::time::Instant::now();
+        for (index, packet) in samples.chunks(160).enumerate() {
+            sim.stream_audio_pcm16k_mono(packet, false).await.unwrap();
+            tokio::time::sleep_until(start + Duration::from_millis((index as u64 + 1) * 10)).await;
+        }
+    }
+
     fn speech_sample() -> Vec<i16> {
         // 0.5 s of sound, then enough silence to end the speech.
         (0..24_000)
@@ -3624,9 +3631,16 @@ while (read(STDIN, my $head, 9) == 9) {
             .collect()
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_wait_joins_only_after_a_second_final() {
+        let routed = assert_spoken_stop("Pause now", true, |backend| backend).await;
+        assert_eq!(routed, ["Click the", "center", "Pause now"]);
+    }
+
     /// Returns the transcripts that the model was asked to route, oldest first.
     async fn assert_spoken_stop(
         second: &str,
+        split: bool,
         configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
     ) -> Vec<String> {
         capture_logs();
@@ -3643,6 +3657,7 @@ while (read(STDIN, my $head, 9) == 9) {
     print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
 }
 "#
+            .replace("\"Click the center\"", if split { "\"Click the\", \"center\"" } else { "\"Click the center\"" })
             .replace("SECOND_TRANSCRIPT", second),
         )
         .unwrap();
@@ -3660,7 +3675,18 @@ while (read(STDIN, my $head, 9) == 9) {
             post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 assert_eq!(body["model"], "test");
                 let label = routed_transcript(&body).map(|transcript| {
+                    if split && transcript == "center" {
+                        let facts: serde_json::Value = serde_json::from_str(
+                            body["messages"][1]["content"].as_str().unwrap(),
+                        ).unwrap();
+                        routes.lock().unwrap().push(transcript);
+                        return if facts["pending"] == "Click the" { "join" } else { "ignore" };
+                    }
                     let first = transcript == "Click the center";
+                    if split && transcript == "Click the" {
+                        routes.lock().unwrap().push(transcript);
+                        return "wait";
+                    }
                     routes.lock().unwrap().push(transcript);
                     if first { "instruction" } else { "pause" }
                 });
@@ -3739,17 +3765,30 @@ while (read(STDIN, my $head, 9) == 9) {
         });
         let speech = speech_sample();
 
-        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        play_speech(&sim, &speech).await;
+        if split {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while routed.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(bodies.lock().unwrap().is_empty());
+            play_speech(&sim, &speech).await;
+        }
         for _ in 0..200 {
             if executor.clicks.lock().unwrap().len() >= 2 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        assert!(executor.clicks.lock().unwrap().len() >= 2);
+        assert!(executor.clicks.lock().unwrap().len() >= 2,
+            "no completed goal; routes: {:?}, finals: {:?}", routed.lock().unwrap(),
+            lifecycle_events(sim.session_id()).iter()
+                .filter(|e| e["stage"] == "local_speech_final")
+                .map(|e| (e["utterance"].clone(), e["unix_ms"].clone())).collect::<Vec<_>>());
         assert!(bodies.lock().unwrap()[0].contains("Click the center"));
 
-        sim.stream_audio_pcm16k_mono(&speech, true).await.unwrap();
+        play_speech(&sim, &speech).await;
         tokio::time::sleep(Duration::from_millis(700)).await;
         let requests = bodies.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(1_000)).await;
@@ -3759,7 +3798,7 @@ while (read(STDIN, my $head, 9) == 9) {
         let events = lifecycle_events(sim.session_id());
         let speech: Vec<_> = events
             .iter()
-            .filter(|event| event["utterance"] == 1)
+            .filter(|event| event["utterance"] == if split { 2 } else { 1 })
             .collect();
         let stages: Vec<_> = speech
             .iter()
@@ -3775,7 +3814,10 @@ while (read(STDIN, my $head, 9) == 9) {
             ]
         );
         assert!(speech[1]["speech_ms"].as_u64().unwrap() > 0);
-        assert_eq!(speech[2]["text_chars"], "Click the center".len());
+        assert_eq!(speech[2]["text_chars"], if split { "center" } else { "Click the center" }.len());
+        if split {
+            assert_eq!(events.iter().filter(|e| e["stage"] == "instruction_received").count(), 1);
+        }
         assert_eq!(speech[3]["task_id"], 1);
         assert_eq!(task_ends(&events, 1), ["cua_task_cancelled spoken_stop"]);
         assert_no_private_text(&events, &["click the center", &second.to_lowercase()]);
