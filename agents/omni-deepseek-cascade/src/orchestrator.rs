@@ -1238,6 +1238,7 @@ impl SessionOrchestrator {
                         Some(InferenceTimeout::Total) => "Model request timed out. Actions may have taken effect.",
                         None => "Model request failed. Actions may have taken effect.",
                     },
+                    "outcome_not_verified" => "Could not verify the result. Actions may have taken effect.",
                     "command_send_failed" => "Command delivery failed.",
                     "task_update_failed" => "Task update failed.",
                     _ => "Task failed.",
@@ -1785,6 +1786,26 @@ impl SessionOrchestrator {
                     return Err(("command_send_failed", err));
                 }
             };
+            if summary.uncertain_action {
+                // Stop before the planner can reinterpret a missing success as permission to retry.
+                turn_log.outcome = "failed";
+                {
+                    let mut st = self.state.lock().await;
+                    if st.generation_epoch == epoch {
+                        if let Some(history) = st.cua_history.as_mut() {
+                            history.record_completed_turn(
+                                &cua_frame,
+                                user_prompt,
+                                data_url,
+                                "# uncertain action".to_owned(),
+                                format_execution_outcome(&summary.results, summary.had_stale_context),
+                            );
+                        }
+                    }
+                }
+                self.clean_up_failed_turn(cleanup).await;
+                return Err(("outcome_not_verified", anyhow::anyhow!("ambiguous action receipt")));
+            }
             if policy.dictation_pending() && summary.emitted_commands != 0 && !summary.ran_action {
                 self.clean_up_failed_turn(cleanup).await;
                 return Err(("draft_incomplete", anyhow::anyhow!("unconfirmed dictation step")));

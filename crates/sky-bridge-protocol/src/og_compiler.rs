@@ -39,6 +39,8 @@ pub struct OgTurnSummary {
     /// The client ran at least one command that acts on the goal. Skipped, stale, interrupted and
     /// unreported commands do not count, and neither does one that only waits or cleans up.
     pub ran_action: bool,
+    /// At least one matching action has a contradictory or statusless coded receipt.
+    pub uncertain_action: bool,
     /// The client reported `skipped`, `failed`, or code `stale_context` (with any or no status)
     /// for a command this turn sent that acts on the goal. Waits, cleanup, unknown IDs, missing
     /// results, and interrupted results without that code do not count. Independent of
@@ -692,9 +694,10 @@ impl OgTurnStreamer {
                         summary.was_interrupted = true;
                     }
                     let own_action = outcome.batch_seq == seq && action_ids.contains(&item.command_id);
-                    // Legacy peers may omit status, but a protected draft needs its exact receipt.
-                    // A stale command was skipped, whatever status came with it.
-                    summary.ran_action |= own_action && !stale && if self.pending_receipt.is_some() {
+                    let uncertain = item.has_uncertain_effects();
+                    summary.uncertain_action |= own_action && uncertain;
+                    // Keep legacy statusless success only for code-free receipts.
+                    summary.ran_action |= own_action && !stale && !uncertain && if self.pending_receipt.is_some() {
                         receipt_succeeded
                     } else {
                         matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
