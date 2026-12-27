@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Guardian safety events open for both review and confirmation when a resolver is attached, without extending either decision deadline.
+
 - Reject late Guardian confirmations after the originating turn is aborted, the session closes or the confirmation wait expires.
 
 - Compare typed-input and command response times across two metadata captures with `sky-inspect --compare-latency`.
