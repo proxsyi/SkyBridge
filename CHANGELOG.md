@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recheck the screen timestamp before queuing a Realtime desktop request. If input retired the frame, sample once more without sending the stale request.
+
 - Cancel a Realtime response while its output handler is blocked, allowing the current native write and other responses to finish.
 
 - Treat an unresolved command write as potentially delivered for replay protection, without counting it as a successful send.

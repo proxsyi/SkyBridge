@@ -203,6 +203,55 @@ async fn send(socket: &mut Socket, event: Value) {
 }
 
 #[tokio::test]
+async fn realtime_rejects_a_frame_retired_during_handshake() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+        ]);
+        let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
+        let CuaClient::Realtime(mut client) = client else { unreachable!() };
+        let floor = Arc::new(AtomicI64::new(1));
+        let current = floor.clone();
+        client.frame_floor = Some(Arc::new(move || current.load(Ordering::Acquire)));
+        let request = |capture, image: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let frame = CuaFrameInput {
+                    width: 640, height: 360, capture_ntp_ms: capture, jpeg_bytes: vec![],
+                };
+                let messages = vec![json!({"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":image}}
+                ]})];
+                let mut sink = crate::cua_client::FnDeltaSink(|_: &str| Ok(()));
+                client.stream_turn_with_thinking(
+                    1, &frame, messages, false, CancellationToken::new(), &mut sink,
+                ).await
+            })
+        };
+        let stale = request(1, "data:image/jpeg;base64,AAAA");
+        let (stream, _) = listener.accept().await.unwrap();
+        floor.store(2, Ordering::Release);
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        tokio::select! {
+            _ = socket.next() => panic!("retired frame reached the provider"),
+            result = stale => assert!(result.unwrap().is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
+        }
+        let fresh = request(2, "data:image/jpeg;base64,AQID");
+        let tag = expect_create(&mut socket, &listener, "data:image/jpeg;base64,AQID").await;
+        send(&mut socket, created("fresh", &tag)).await;
+        send(&mut socket, delta("fresh", "ok")).await;
+        send(&mut socket, done("fresh", &tag, "completed", "ok")).await;
+        assert!(matches!(fresh.await.unwrap().unwrap(), CuaStreamOutcome::Completed { .. }));
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn realtime_text_finality_rejects_a_late_command() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
