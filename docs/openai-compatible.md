@@ -20,6 +20,8 @@ To see whether your model can read images and give valid commands, [run the mode
 
 SkyBridge requests streaming but also accepts a complete JSON response. It rejects a provider error before forwarding any commands in that JSON reply or failing stream event. A later stream error cannot undo commands already sent from earlier events.
 
+In a streamed reply, a nonempty `finish_reason` closes the action text: any later event with nonempty content fails the stream, even before `[DONE]`, while a usage event is still allowed. Commands already sent are not undone.
+
 The endpoint can be a base URL or a full `/chat/completions` URL. A bare host such as `http://127.0.0.1:8000` uses `/v1/chat/completions`. There is no default endpoint or model, and redirects are not followed. Use HTTPS for any server that is not on your own machine: plain HTTP exposes screenshots and the API key to the network.
 
 **Where settings come from:** flags win over environment variables, which win over a `.env` file. Without `--env-file`, the server also reads `.env` from the current folder and the two folders above it, so an endpoint or model saved for another provider can apply here. Pass `--env-file` to use only the file you name. Exported environment variables still apply. The startup log shows the endpoint and model in use.
