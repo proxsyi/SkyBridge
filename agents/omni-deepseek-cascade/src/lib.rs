@@ -3233,6 +3233,9 @@ while (read(STDIN, my $head, 9) == 9) {
                         input.held,
                         input.queued,
                     ));
+                    if input.transcript == "zq_slow" {
+                        return std::future::pending().await;
+                    }
                     if let (SAY_STOP_EVERYTHING, Some(race)) = (input.transcript, &self.1) {
                         race.classifying.notify_one();
                         // Bounded by the server's own decision timeout.
@@ -3488,6 +3491,26 @@ while (read(STDIN, my $head, 9) == 9) {
         assert!(fence > 0 && turn["capture_ntp_ms"].as_i64().unwrap() >= fence);
         assert_no_private_text(&events, &[GOAL, "zq"]);
         session.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_stop_everything_overtakes_a_stalled_decision() {
+        let session = SpokenQueue::start(
+            &["zq_slow", SAY_STOP_EVERYTHING], None, |_, _| None,
+        ).await;
+        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
+        session.wait_for("active inference", |s| s.goals().len() == 1).await;
+        session.speak().await;
+        play_speech(&session.sim, &speech_sample()).await;
+        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
+            session.wait_for("stop before classification timeout", |s| {
+                task_ends(&s.events(), 1) == ["cua_task_cancelled spoken_stop"]
+            }).await;
+        }).await;
+        let decisions = session.decisions();
+        session.close().await;
+        assert!(stopped.is_ok(), "Stop Everything waited behind earlier speech");
+        assert_eq!(decisions.len(), 2);
     }
 
     /// Nothing is left for a later continue.
