@@ -780,13 +780,15 @@ impl CuaConversationHistory {
 
     /// Same messages as `build_cached_messages`, but moves a current prepared prefix into
     /// this one request instead of copying its images. Never fills the retry cache, so a later
-    /// call for the same turn renders the prefix again.
+    /// call for the same turn renders the prefix again. The saved URL is empty when
+    /// neither tracing nor the next turn needs a copy.
     pub(crate) fn build_once(
         &self,
         frame: &CuaFrameInput,
         method: Option<&str>,
+        tracing: bool,
     ) -> (String, String, Vec<Value>) {
-        self.assemble_live_turn(frame, method, self.take_prefix_messages())
+        self.assemble_live_turn(frame, method, self.take_prefix_messages(), tracing)
     }
 
     pub(crate) fn build_http_messages(
@@ -794,12 +796,13 @@ impl CuaConversationHistory {
         frame: &CuaFrameInput,
         method: Option<&str>,
         failed_requests: usize,
+        tracing: bool,
     ) -> (String, String, Vec<Value>) {
         // Most requests succeed. Only retain a reusable copy once a retry is needed.
         if failed_requests == 0 {
-            self.build_once(frame, method)
+            self.build_once(frame, method, tracing)
         } else {
-            self.build_cached_messages(frame, method)
+            self.assemble_live_turn(frame, method, self.cached_prefix_messages(), tracing)
         }
     }
 
@@ -808,7 +811,7 @@ impl CuaConversationHistory {
         frame: &CuaFrameInput,
         method: Option<&str>,
     ) -> (String, String, Vec<Value>) {
-        self.assemble_live_turn(frame, method, self.cached_prefix_messages())
+        self.assemble_live_turn(frame, method, self.cached_prefix_messages(), true)
     }
 
     /// Append the live user message, built from the current prompt and frame, to `messages`.
@@ -817,6 +820,7 @@ impl CuaConversationHistory {
         frame: &CuaFrameInput,
         method: Option<&str>,
         mut messages: Vec<Value>,
+        retain_url: bool,
     ) -> (String, String, Vec<Value>) {
         // Save the plain prompt in history. Only the current request gets the latest
         // correction, so repeated steering cannot accumulate conflicting directives.
@@ -831,15 +835,23 @@ impl CuaConversationHistory {
         let mut current_data_url = String::new();
         write_jpeg_url(&frame.jpeg_bytes, &mut current_data_url);
 
-        messages.push(json!({
+        let saved_url = if retain_url || self.sliding_window_images > 1 {
+            current_data_url.clone()
+        } else {
+            String::new()
+        };
+        // json! borrows expressions. Move the encoded URL into its slot instead.
+        let mut message = json!({
             "role": "user",
             "content": [
                 { "type": "text", "text": live_prompt.as_deref().unwrap_or(&current_prompt) },
-                { "type": "image_url", "image_url": { "url": current_data_url } }
+                { "type": "image_url", "image_url": { "url": null } }
             ]
-        }));
+        });
+        message["content"][1]["image_url"]["url"] = Value::String(current_data_url);
+        messages.push(message);
 
-        (current_prompt, current_data_url, messages)
+        (current_prompt, saved_url, messages)
     }
 
     /// Returns the system + compacted-history + prior-turn messages, reusing the cached
@@ -1603,6 +1615,28 @@ mod tests {
     }
 
     #[test]
+    fn single_image_dispatch_keeps_only_the_wire_image_without_tracing() {
+        let history = CuaConversationHistory::new("inspect", 1);
+        let frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1, 2],
+        };
+        let expected = history.build_messages(&frame);
+        assert_eq!(expected.1, "data:image/jpeg;base64,AQI=");
+        assert_eq!(history.build_once(&frame, None, true), expected);
+        let (prompt, saved, messages) = history.build_once(&frame, None, false);
+        assert_eq!(prompt, expected.0);
+        assert_eq!(messages, expected.2);
+        assert_eq!(messages.last().unwrap(), &json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": prompt },
+                { "type": "image_url", "image_url": { "url": expected.1 } }
+            ]
+        }));
+        assert_eq!(saved.capacity(), 0, "retained a redundant screenshot");
+    }
+
+    #[test]
     fn realtime_prefix_moves_history_and_rebuilds_only_the_live_message_on_hit() {
         let mut history = CuaConversationHistory::new("inspect", 2);
         let mut frame = CuaFrameInput {
@@ -1616,12 +1650,12 @@ mod tests {
             messages[1]["content"][1]["image_url"]["url"].as_str().unwrap().as_ptr()
         };
         let original = pointer(&history.prefix_cache.borrow().as_ref().unwrap().messages);
-        let actual = history.build_once(&frame, Some("updated"));
+        let actual = history.build_once(&frame, Some("updated"), false);
         assert_eq!(actual, expected);
         assert_eq!(pointer(&actual.2), original);
         assert!(!history.has_current_prefix());
         frame.jpeg_bytes = vec![3];
-        let fresh = history.build_once(&frame, None);
+        let fresh = history.build_once(&frame, None, false);
         assert_ne!(fresh.1, actual.1);
         assert!(!history.has_current_prefix());
         assert_eq!(fresh, history.build_messages(&frame));
@@ -1699,13 +1733,13 @@ mod tests {
             messages[1]["content"][1]["image_url"]["url"].as_str().unwrap().as_ptr()
         };
         let original = prior_image(&history.prefix_cache.borrow().as_ref().unwrap().messages);
-        let first = history.build_http_messages(&frame, Some("updated"), 0);
+        let first = history.build_http_messages(&frame, Some("updated"), 0, false);
         assert_eq!(first, expected);
         assert_eq!(prior_image(&first.2), original, "copied the prepared screenshot");
         assert!(!history.has_current_prefix());
 
         frame.jpeg_bytes = vec![3];
-        let retry = history.build_http_messages(&frame, None, 1);
+        let retry = history.build_http_messages(&frame, None, 1, false);
         assert!(history.has_current_prefix());
         assert_ne!(first.1, retry.1);
         assert_eq!(retry, history.build_messages(&frame));

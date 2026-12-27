@@ -1516,9 +1516,9 @@ impl SessionOrchestrator {
                 // the state-lock wait: the "request build" telemetry stage.
                 let build_started = Instant::now();
                 let (p, u, m) = if matches!(self.cua, CuaClient::Realtime(_)) {
-                    history.build_once(&cua_frame, method)
+                    history.build_once(&cua_frame, method, self.tracer.is_some())
                 } else {
-                    history.build_http_messages(&cua_frame, method, failed_requests)
+                    history.build_http_messages(&cua_frame, method, failed_requests, self.tracer.is_some())
                 };
                 let request_build_elapsed = build_started.elapsed();
                 if failed_requests == 0 {

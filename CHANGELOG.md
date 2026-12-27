@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Avoid copying the live screenshot URL for single-image model requests when tracing is off.
+
 - Stop without replay when an action result has an unrecognized status, including a nonterminal pending reply.
 
 - Stop on conflicting results for the same pending command rather than trusting the last reply or suppressing key release.
