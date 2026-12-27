@@ -1461,7 +1461,8 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, request_build_elapsed) = {
+            let capture = sampled.frame.capture_ntp_ms;
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, request_build_elapsed, mut streamer) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -1515,7 +1516,19 @@ impl SessionOrchestrator {
                     st.turn_peer_errors.clear();
                 }
 
-                (subgoal, enable_thinking, p, u, m, request_build_elapsed)
+                // Only the original user goal and accepted method carry authorization.
+                // Never bind history, planner guidance or retry feedback.
+                let reviewer = self
+                    .guardian
+                    .as_ref()
+                    .map(|reviewer| reviewer.bind(&subgoal, cancel.clone()));
+                let streamer =
+                    OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer)
+                        .with_task_id(task_id);
+                // Register before dispatch under the epoch check. A replacement can
+                // then see a prior write without letting a cancelled run edit history.
+                st.cua_history.as_mut().unwrap().track_dispatch(streamer.command_times());
+                (subgoal, enable_thinking, p, u, m, request_build_elapsed, streamer)
             };
             turn_log.request_build = Some(request_build_elapsed);
 
@@ -1541,16 +1554,6 @@ impl SessionOrchestrator {
                 "starting visual CUA turn"
             );
 
-            // Only the original user goal and accepted method carry authorization.
-            // Never bind history, planner guidance or retry feedback.
-            let capture = sampled.frame.capture_ntp_ms;
-            let reviewer = self
-                .guardian
-                .as_ref()
-                .map(|reviewer| reviewer.bind(&current_subgoal, cancel.clone()));
-            let mut streamer =
-                OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer)
-                    .with_task_id(task_id);
             if let Some(request) = &local {
                 streamer = streamer.with_local_request(request, prev_turn_ntp_ms);
             }

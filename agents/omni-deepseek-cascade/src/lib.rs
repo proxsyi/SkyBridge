@@ -2075,15 +2075,20 @@ mod tests {
     /// A stream cut mid-turn must not leave a key held or partial text typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_truncated_stream_releases_hold_and_cancels_typing() {
-        check_interrupted_stream(false).await;
+        check_interrupted_stream(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inference_stall_releases_hold_and_cancels_typing_without_replay() {
-        check_interrupted_stream(true).await;
+        check_interrupted_stream(true, false).await;
     }
 
-    async fn check_interrupted_stream(stall: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replacement_after_dispatch_warns_without_replaying_unfinished_text() {
+        check_interrupted_stream(true, true).await;
+    }
+
+    async fn check_interrupted_stream(stall: bool, replace: bool) {
         use sky_bridge_protocol::sim_client::ActionExecutor;
         use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
         /// Reports the hold late, so cleanup starts before the client confirms it.
@@ -2178,7 +2183,8 @@ mod tests {
         let (mut held, mut released, mut cancelled) = (false, false, false);
         let mut errors = Vec::new();
         let mut done = false;
-        let polls = if stall { 600 } else { 80 };
+        let mut replaced = false;
+        let polls = if stall && !replace { 600 } else { 80 };
         for i in 0..polls {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
@@ -2198,7 +2204,7 @@ mod tests {
                     }
                     ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
                         done |= update.upsert_tasks.iter().any(|t| t.state == TaskState::Done);
-                        if stall && done {
+                        if stall && !replace && done {
                             assert_eq!(errors, ["Model output stalled. Actions may have taken effect."]);
                         }
                     }
@@ -2208,20 +2214,31 @@ mod tests {
                     _ => {}
                 }
             }
+            drop(rx);
+            if replace && held && !replaced {
+                assert!(!done && errors.is_empty());
+                assert_eq!(requests.load(Ordering::SeqCst), 1);
+                sim.send_text_prompt("Check the current screen").await.unwrap();
+                replaced = true;
+            }
             if held && released && cancelled && done {
                 break;
             }
         }
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert!(done);
-        let expected = if stall {
-            "Model output stalled. Actions may have taken effect."
+        if replace {
+            assert!(replaced && errors.is_empty());
         } else {
-            "Model request failed. Actions may have taken effect."
-        };
-        assert_eq!(errors, [expected]);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(done);
+            let expected = if stall {
+                "Model output stalled. Actions may have taken effect."
+            } else {
+                "Model request failed. Actions may have taken effect."
+            };
+            assert_eq!(errors, [expected]);
 
-        sim.send_text_prompt("Check the current screen").await.unwrap();
+            sim.send_text_prompt("Check the current screen").await.unwrap();
+        }
         let body = tokio::time::timeout(Duration::from_secs(5), async {
             let mut frames = tokio::time::interval(Duration::from_millis(30));
             let mut shade = 90u8;
@@ -2241,7 +2258,11 @@ mod tests {
         assert!(body.contains("Check the current screen"));
         assert!(!body.contains("unfinished words"));
         assert!(
-            body.contains("Stream failed after dispatch; effects uncertain, do not replay"),
+            body.contains(if replace {
+                "Interrupted after dispatch; effects uncertain, do not replay"
+            } else {
+                "Stream failed after dispatch; effects uncertain, do not replay"
+            }),
             "follow-up request must warn about the interrupted turn"
         );
         assert_eq!((held, released, cancelled), (true, true, true));

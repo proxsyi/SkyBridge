@@ -571,6 +571,8 @@ pub struct CuaConversationHistory {
     /// Bounded record of turns evicted from `turns`.
     rolled: RolledHistory,
     pending_task_transition_notice: Option<String>,
+    /// Only the write timestamp matters. Never retain uncommitted model output.
+    pending_dispatch: Option<std::sync::Arc<sky_bridge_protocol::TurnCommandTimes>>,
     /// Bumped by every mutating method; invalidates `prefix_cache` the instant anything the
     /// cached prefix depends on could have changed.
     cache_generation: std::cell::Cell<u64>,
@@ -640,6 +642,7 @@ impl CuaConversationHistory {
             turns: Vec::new(),
             rolled: RolledHistory::default(),
             pending_task_transition_notice: None,
+            pending_dispatch: None,
             cache_generation: std::cell::Cell::new(0),
             prefix_identity: std::sync::Arc::new(()),
             prefix_cache: std::cell::RefCell::new(None),
@@ -705,6 +708,18 @@ impl CuaConversationHistory {
         self.turns.last().map_or(1, |turn| turn.turn_index + 1)
     }
 
+    fn has_unrecorded_dispatch(&self) -> bool {
+        self.pending_dispatch.as_ref().is_some_and(|times| times.sent.get().is_some())
+    }
+
+    pub(crate) fn track_dispatch(&mut self, times: std::sync::Arc<sky_bridge_protocol::TurnCommandTimes>) {
+        // Keep a known write across repeated replacements and retries until a
+        // completed turn records the context. One warning covers all such writes.
+        if !self.has_unrecorded_dispatch() {
+            self.pending_dispatch = Some(times);
+        }
+    }
+
     /// Build the exact dimension-grounded turn prompt for the attached screenshot.
     pub fn build_turn_prompt(&self, width: u32, height: u32) -> String {
         let mut sections = Vec::with_capacity(7);
@@ -716,6 +731,9 @@ impl CuaConversationHistory {
         }
         if let Some(notice) = self.pending_task_transition_notice.as_deref() {
             sections.push(notice.to_owned());
+        }
+        if self.has_unrecorded_dispatch() {
+            sections.push("[Interrupted after dispatch; effects uncertain, do not replay. Check the current screen.]".to_owned());
         }
         sections.push(format!("Task Goal: {}", self.goal));
         if let Some(ctx) = self.session_context.as_deref() {
@@ -1038,6 +1056,7 @@ impl CuaConversationHistory {
             execution_outcome: execution_outcome.into(),
         }));
         self.pending_task_transition_notice = None;
+        self.pending_dispatch = None;
 
         // Turns older than the `K - 1` full slots are sent only as one-line summaries, so
         // replace their full payloads to free the allocations (`clear` would keep them).
