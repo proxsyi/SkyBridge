@@ -1389,9 +1389,8 @@ impl SessionOrchestrator {
                 (
                     task.task_id,
                     task.last_turn_ntp_ms,
-                    // A verifier may judge this frame, so it must show the result of every action.
-                    task.action_fence_ntp_ms
-                        .filter(|_| self.outcome_verifier.is_some()),
+                    // A finish needs a post-action frame even without an attached verifier.
+                    task.action_fence_ntp_ms,
                     turn_index,
                     task.input_policy.clone(),
                     // Build the message prefix while the sampler waits for a frame.
@@ -1835,7 +1834,7 @@ impl SessionOrchestrator {
                 let Some(task) = st.current_task.as_mut() else {
                     return Ok(());
                 };
-                if self.outcome_verifier.is_some() && summary.emitted_commands != 0 {
+                if summary.emitted_commands != 0 {
                     // Recorded here so interrupted turns are covered too.
                     let latest_ntp_ms = self
                         .handle
@@ -2269,7 +2268,7 @@ impl SessionOrchestrator {
                         }
                     }
                     task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
-                    if self.outcome_verifier.is_some() {
+                    if summary.emitted_commands != 0 || self.outcome_verifier.is_some() {
                         task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(post_exec_ntp_ms));
                     }
                 } else {
@@ -2298,7 +2297,7 @@ impl SessionOrchestrator {
     }
 
     /// Completes the task, but only after an attached verifier confirms the result. Without one,
-    /// only a reported success completes it; silence fails it. No command is ever resent from here.
+    /// require a reported success on a fresh frame. No command is ever resent from here.
     async fn complete_verified_task(
         &self,
         epoch: u64,
@@ -2308,10 +2307,7 @@ impl SessionOrchestrator {
         reason: &'static str,
         cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> std::result::Result<(), RunFailure> {
-        let Some(verifier) = self.outcome_verifier.as_deref() else {
-            if reported_success {
-                return self.complete_task_if_current(epoch, reason).await;
-            }
+        if !reported_success && self.outcome_verifier.is_none() {
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -2346,7 +2342,9 @@ impl SessionOrchestrator {
                 && Some(frame.capture_ntp_ms) > fence_ntp_ms
                 && frame.capture_ntp_ms >= self.handle.min_fresh_ntp_ms()
         };
-        let outcome = if is_fresh() {
+        let outcome = if !is_fresh() {
+            "stale_frame"
+        } else if let Some(verifier) = self.outcome_verifier.as_deref() {
             let check = verifier.verify_with_evidence(
                 VerificationInput {
                     request: &goal,
@@ -2375,12 +2373,13 @@ impl SessionOrchestrator {
                 Err(_) => "timed_out",
             }
         } else {
-            "stale_frame"
+            // Freshness is necessary, not independent proof that the goal was met.
+            "reported"
         };
         if cancel.is_cancelled() {
             return Ok(());
         }
-        if outcome == "verified" {
+        if matches!(outcome, "verified" | "reported") {
             // Checks the epoch again in the same step that marks the task completed.
             return self.complete_task_if_current(epoch, reason).await;
         }
@@ -2950,9 +2949,6 @@ impl SessionOrchestrator {
 
     /// A stopped turn never recorded its own fence, though its commands may have run.
     fn fence_stopped_commands(&self, st: &mut OrchestratorState) {
-        if self.outcome_verifier.is_none() {
-            return;
-        }
         let stopped_ntp_ms = compute_post_exec_causal_ntp_ms(
             0,
             self.handle

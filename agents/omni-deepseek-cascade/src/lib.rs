@@ -2623,6 +2623,15 @@ mod tests {
     /// failure, even though an action ran and newer frames arrived.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_injected_verifier_rejects_finish() {
+        check_unverified_click(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn webrtc_e2e_finish_on_pre_click_frame_is_not_success() {
+        check_unverified_click(true).await;
+    }
+
+    async fn check_unverified_click(frozen: bool) {
         use sky_bridge_protocol::outcome_verifier::{
             OutcomeVerifier, VerificationInput, VerificationOutcome,
         };
@@ -2690,9 +2699,8 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = build_gateway_config(&cfg);
         let verifier = Arc::new(RejectingVerifier::default());
-        let backend = CascadeOrchestratorBackend::new(cfg)
-            .unwrap()
-            .with_outcome_verifier(verifier.clone());
+        let backend = CascadeOrchestratorBackend::new(cfg).unwrap();
+        let backend = if frozen { backend } else { backend.with_outcome_verifier(verifier.clone()) };
         let router = axum_router(Arc::new(backend), gateway);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2711,9 +2719,15 @@ mod tests {
         );
         let camera = sim.clone();
         let video = tokio::spawn(async move {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             for i in 0u32.. {
                 let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
-                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                if frozen {
+                    let _ = camera.send_video_frame_rgb24_at_unix_ns(640, 360, &rgb, stamp, None).await;
+                } else {
+                    let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                }
                 tokio::time::sleep(Duration::from_millis(33)).await;
             }
         });
@@ -2756,13 +2770,18 @@ mod tests {
         assert_eq!(executor.clicks.lock().unwrap().len(), 1, "one click, no replay");
         assert_eq!(requests.load(Ordering::SeqCst), 2, "one action turn, one finish turn");
         assert_eq!(captures.len(), 2);
-        assert!(captures[1] > captures[0], "finish must be based on a newer frame");
+        if frozen {
+            assert_eq!(captures[1], captures[0], "expected a pre-click fallback frame");
+            assert!(verifier.0.lock().unwrap().is_empty());
+        } else {
+            assert!(captures[1] > captures[0], "finish must be based on a newer frame");
+            assert_eq!(*verifier.0.lock().unwrap(), [GOAL], "verified once with the original request");
+        }
         assert_eq!(
             (errors, done_reason),
             (vec![NOT_VERIFIED.to_owned()], Some(NOT_VERIFIED.to_owned())),
             "an unverified finish must fail publicly before Done"
         );
-        assert_eq!(*verifier.0.lock().unwrap(), [GOAL], "verified once with the original request");
     }
 
     /// Two empty replies after a successful action fail the task, because the model never
