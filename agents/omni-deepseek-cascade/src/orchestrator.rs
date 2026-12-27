@@ -565,6 +565,8 @@ struct HeardInstruction {
     prepared: Option<PreparedIntent>,
 }
 
+type SpeechDecision = (SpokenIntent, DecisionFence, PreviewKey);
+
 /// The latest incomplete final. It does nothing unless the very next final completes it.
 struct PendingSpeech {
     /// The utterance, and the state its `Wait` decision was made against.
@@ -596,7 +598,7 @@ impl PendingSpeech {
     }
 }
 
-/// Hands transcripts to a task that decides and applies them one at a time, in order. The speech
+/// Applies finals in order except for a confirmed Stop Everything during active work. The speech
 /// worker must stay free to handle a cancellation while a decision is pending.
 struct WeakSpeechHandler {
     target: Weak<SessionOrchestrator>,
@@ -626,16 +628,9 @@ impl WeakSpeechHandler {
                     pending = None;
                     continue;
                 };
-                let Some(heard) = next else {
-                    break;
-                };
-                let Some(orch) = session.upgrade() else {
-                    break;
-                };
-                let utterance = heard.utterance;
-                if orch.handle_spoken_instruction(heard, &mut pending).await.is_err() {
-                    warn!(session_id = %orch.session_id, utterance, "error processing spoken instruction");
-                }
+                let Some(first) = next else { break };
+                let Some(orch) = session.upgrade() else { break };
+                orch.route_finals(first, &mut heard, &mut pending).await;
             }
         });
         let speculative =
@@ -2548,17 +2543,98 @@ impl SessionOrchestrator {
         }
     }
 
+    // Look ahead by one final during active work. Only a clear-all decision supersedes
+    // every older intent: a pause must not discard a pending Stop Everything.
+    async fn route_finals(
+        self: &Arc<Self>,
+        first: HeardInstruction,
+        inbox: &mut tokio::sync::mpsc::Receiver<HeardInstruction>,
+        pending: &mut Option<PendingSpeech>,
+    ) {
+        let active = self.state.lock().await.active_run.is_some();
+        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
+        let route = |heard: HeardInstruction, prior: Option<PendingSpeech>| async move {
+            let decision = self.decide(&heard, prior.as_ref()).await;
+            (heard, prior, decision)
+        };
+        let first_id = first.utterance;
+        let first = route(first, previous);
+        tokio::pin!(first);
+        let second = tokio::select! {
+            biased;
+            result = &mut first => return self.apply_final(result, pending).await,
+            next = inbox.recv(), if active => next,
+        };
+        let Some(second) = second else {
+            return self.apply_final(first.await, pending).await;
+        };
+        // Recognition can finish out of order. An older final must never overtake a
+        // newer one or be classified against both sides of a replacement.
+        if second.utterance <= first_id {
+            self.apply_final(first.await, pending).await;
+            let prior = pending.take().filter(|_| self.spoken_intent.is_none());
+            return self.apply_final(route(second, prior).await, pending).await;
+        }
+        let second = route(second, None);
+        tokio::pin!(second);
+        let (heard, _, decision) = tokio::select! {
+            biased;
+            result = &mut second => {
+                if matches!(result.2, Some((SpokenIntent::StopEverything, _, _))) {
+                    return self.apply_final(result, pending).await;
+                }
+                self.apply_final(first.await, pending).await;
+                result
+            }
+            result = &mut first => {
+                self.apply_final(result, pending).await;
+                second.await
+            }
+        };
+        // An intervening Wait requires the actual pending words. Other changes to the
+        // routing context invalidate speculation too. Never retry a failed classification.
+        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
+        let Some((intent, fence, key)) = decision else { return };
+        if heard.arrived.elapsed() > MAX_DECISION_WAIT {
+            if !heard.superseded.is_cancelled() {
+                self.report_refusal(SPEECH_NOT_ROUTED).await;
+            }
+            return;
+        }
+        let valid = {
+            let st = self.state.lock().await;
+            if st.closed || heard.superseded.is_cancelled() { return; }
+            let stops = matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything);
+            (stops && fence.still_applies(&st, true)) || (previous.is_none()
+                && st.preview_key(heard.utterance, heard.epoch, &heard.text) == key)
+        };
+        let decision = if valid {
+            Some((intent, fence, key))
+        } else {
+            self.decide(&heard, previous.as_ref()).await
+        };
+        self.apply_final((heard, previous, decision), pending).await;
+    }
+
+    async fn apply_final(
+        self: &Arc<Self>,
+        (heard, previous, decision): (HeardInstruction, Option<PendingSpeech>, Option<SpeechDecision>),
+        pending: &mut Option<PendingSpeech>,
+    ) {
+        let Some(decision) = decision else { return };
+        let utterance = heard.utterance;
+        if self.handle_spoken_instruction(heard, previous, decision, pending).await.is_err() {
+            warn!(session_id = %self.session_id, utterance, "error processing spoken instruction");
+        }
+    }
+
     async fn handle_spoken_instruction(
         self: &Arc<Self>,
         heard: HeardInstruction,
+        previous: Option<PendingSpeech>,
+        (mut intent, decided, key): SpeechDecision,
         pending: &mut Option<PendingSpeech>,
     ) -> Result<()> {
-        // Every final uses up the pending one, whatever is decided. A custom classifier is never
-        // shown it, so it cannot ask to join.
-        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
-        let Some((mut intent, decided, key)) = self.decide(&heard, previous.as_ref()).await else {
-            return Ok(());
-        };
         let HeardInstruction {
             utterance,
             epoch,

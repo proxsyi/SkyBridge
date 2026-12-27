@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let a confirmed spoken Stop Everything interrupt active work while the preceding speech decision is still pending.
+
 - Recheck the screen timestamp before queuing a Realtime desktop request. If input retired the frame, sample once more without sending the stale request.
 
 - Cancel a Realtime response while its output handler is blocked, allowing the current native write and other responses to finish.
