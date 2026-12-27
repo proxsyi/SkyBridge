@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Warn when actions may already have taken effect before a model timeout, while preserving the timeout reason and native failure code.
+
 - Allow an explicitly confirmed, keyless loopback vision model in the Rust reaction benchmark, limited to two local HTTP requests per trial.
 
 - Restrict the offline reaction fixture to one authenticated simulator admission and two authenticated scripted model requests per run.
