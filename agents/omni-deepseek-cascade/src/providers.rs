@@ -191,6 +191,7 @@ impl VoiceProtocol {
 pub enum CuaWireProtocol {
     #[default]
     OpenAiCompat,
+    Realtime,
     AnthropicMessages,
 }
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The standalone agent accepts explicit Realtime WebSocket endpoints for concurrent text and screenshot requests, with isolated sessions and targeted cancellation.
+
 - A stream cannot append commands after its finish reason or undo a reported cutoff. Trailing usage reports remain supported.
 
 - OpenAI-compatible replies marked `incomplete` no longer authorize speech controls or the last unterminated action, even when the stream ends with `[DONE]`.

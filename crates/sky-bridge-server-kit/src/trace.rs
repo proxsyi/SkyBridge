@@ -380,7 +380,10 @@ impl TraceWorkerState {
                 }
             }
             Value::Object(map) => {
-                if let Some(Value::String(url_str)) = map.get("url") {
+                for field in ["url", "image_url"] {
+                    let Some(Value::String(url_str)) = map.get_mut(field) else {
+                        continue;
+                    };
                     if let Some(b64) = url_str.strip_prefix("data:image/jpeg;base64,") {
                         let key = (fnv1a64(url_str.as_bytes()), url_str.len());
                         let replacement = if let Some(cached) = self.cua_frame_cache.get(&key) {
@@ -396,8 +399,7 @@ impl TraceWorkerState {
                         } else {
                             format!("video://cua_frames.mp4#unparsed_b64_len={}", b64.len())
                         };
-                        map.insert("url".to_owned(), Value::String(replacement));
-                        return;
+                        *url_str = replacement;
                     }
                 }
                 for (_, child) in map.iter_mut() {
@@ -1630,6 +1632,22 @@ fn format_utc_compact(unix_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn realtime_provider_trace_replaces_inline_screenshot() {
+        let mut worker = TraceWorkerState::new("fixture".into(), PathBuf::new(), vec![]);
+        let url = "data:image/jpeg;base64,YWJj";
+        let reference = "video://cua_frames.mp4#frame=1";
+        worker.cua_frame_cache.insert((fnv1a64(url.as_bytes()), url.len()), StoredVideoFrameRef {
+            video_ref: reference.into(), frame_index: 1, video_time_sec: 0.0,
+            capture_ntp_ms: None, width: 1, height: 1, jpeg_bytes: 3,
+        });
+        let mut body = serde_json::json!({"response":{"input":[{"content":[{
+            "type":"input_image", "image_url":url
+        }]}]}});
+        worker.rewrite_image_urls_in_value(&mut body).await;
+        assert_eq!(body["response"]["input"][0]["content"][0]["image_url"], reference);
+    }
 
     #[cfg(unix)]
     fn stalled_encoder() -> VideoStreamEncoder {

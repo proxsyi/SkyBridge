@@ -86,12 +86,14 @@ pub struct ProviderCapabilities {
 }
 
 impl ProviderCapabilities {
-    /// Same selector as CuaClient::new. Both adapters send history and stills per turn;
-    /// neither sends a remote cancellation command or receives a stop acknowledgement.
+    /// Default HTTP capabilities before an explicit socket endpoint is selected.
     pub fn configured(provider: ProviderId) -> Self {
-        let adapter = provider.cua_wire_protocol();
+        Self::for_adapter(provider, provider.cua_wire_protocol())
+    }
+
+    fn for_adapter(provider: ProviderId, adapter: CuaWireProtocol) -> Self {
         match adapter {
-            CuaWireProtocol::OpenAiCompat | CuaWireProtocol::AnthropicMessages => Self {
+            CuaWireProtocol::OpenAiCompat | CuaWireProtocol::Realtime | CuaWireProtocol::AnthropicMessages => Self {
                 provider,
                 adapter,
                 vision: Unknown,
@@ -111,6 +113,7 @@ impl ProviderCapabilities {
         match self.adapter {
             CuaWireProtocol::OpenAiCompat => "OpenAI-compatible Chat Completions",
             CuaWireProtocol::AnthropicMessages => "Anthropic Messages",
+            CuaWireProtocol::Realtime => "Realtime WebSocket",
         }
     }
 }
@@ -159,7 +162,7 @@ pub async fn check_model_with_capabilities(config: &AgentServerConfig) -> Result
         vision: vision.0,
         output_streaming: streaming.0,
         actions: actions.0,
-        ..ProviderCapabilities::configured(config.provider)
+        ..ProviderCapabilities::for_adapter(config.provider, config.wire_protocol())
     };
     let passed = [&answers, &vision, &actions]
         .iter()
@@ -183,7 +186,9 @@ pub async fn check_model_with_capabilities(config: &AgentServerConfig) -> Result
          Cancellation: {} - remote stop {}\n",
         capabilities.persistent_session_context.label(),
         capabilities.native_multimodal_streaming.label(),
-        if capabilities.cancellation.local_abort {
+        if matches!(client, CuaClient::Realtime(_)) {
+            "local abort and targeted cancellation request"
+        } else if capabilities.cancellation.local_abort {
             "local only"
         } else {
             "no local abort"

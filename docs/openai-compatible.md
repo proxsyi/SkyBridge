@@ -1,5 +1,13 @@
 # OpenAI-compatible servers
 
+## Realtime sockets (standalone agent)
+
+For a compatible Realtime server, pass `--provider openai-compatible --cua-base-url wss://host/v1/realtime --cua-model MODEL`. Use the full socket path without credentials, query or fragment. The agent adds the model query parameter and uses the optional provider key as a bearer token. Plain `ws://` is restricted to loopback IPs. HTTP endpoints keep using Chat Completions.
+
+Each Skydive session opens its own connection on demand. Speech routing can request text while action output is still streaming. Requests use `response.create` with `conversation: none`, text output, no tools, and a unique `metadata.turn` echoed on creation and completion. The provider must support concurrent out-of-band responses, identified text deltas and targeted `response.cancel`. Local cancellation does not wait for acknowledgement. A lost connection fails outstanding work without replay; a fresh request may reconnect.
+
+History, feedback and still images travel with each request. The socket does not retain conversation state or stream raw microphone audio. This mode does not implement a thinking switch or HTTP Guardian review; a configured Guardian is rejected rather than silently bypassed. `--check-model` checks one image and command reply, not interruption or concurrency.
+
 Use any server that offers Chat Completions with image input. Streaming is faster but not required.
 
 ```sh

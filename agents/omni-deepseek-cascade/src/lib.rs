@@ -8,6 +8,11 @@ pub mod model_check;
 pub mod model_trace;
 pub mod orchestrator;
 pub mod providers;
+mod realtime;
+mod realtime_socket;
+mod realtime_wire;
+#[cfg(test)]
+mod realtime_tests;
 mod resource_log;
 pub mod spoken_intent;
 
