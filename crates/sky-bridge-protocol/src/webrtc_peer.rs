@@ -285,6 +285,10 @@ impl SessionInner {
         }
     }
 
+    pub(crate) fn turn_is_live(&self, epoch: u64) -> bool {
+        !self.closed.load(Ordering::Acquire) && !*self.stop_writes.borrow() && self.abort_epoch() == epoch
+    }
+
     pub(crate) fn abort_epoch(&self) -> u64 {
         self.abort_epoch.load(Ordering::Acquire)
     }
@@ -3105,7 +3109,7 @@ mod session_end_tests {
         };
         let confirmations = Arc::new(PendingConfirmations::new());
         let mut turn = crate::OgTurnStreamer::guarded(handle.clone(), 10, Arc::new(ConfirmOnly))
-            .with_confirm_resolver(confirmations);
+            .with_confirm_resolver(confirmations.clone());
         let mut send = Box::pin(turn.push_delta("click left\n"));
         let started = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::select! {
@@ -3117,8 +3121,12 @@ mod session_end_tests {
         .unwrap();
         let start: serde_json::Value = serde_json::from_str(&started).unwrap();
         assert_eq!(start["type"], "computer.safety.started");
-        // Cancellation mid-pause must fail closed, never read as allow.
+        let id = start["check_id"].as_str().unwrap();
+        // Poll through registration but leave the waiter suspended across the abort.
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(confirmations.is_pending(id));
         handle.abort_in_flight().await.unwrap();
+        assert!(!confirmations.resolve(id, true), "acknowledged a cancelled check");
         drop(send);
         assert!(turn.finish().await.is_err());
         let finished = tokio::time::timeout(Duration::from_secs(1), writes.recv())

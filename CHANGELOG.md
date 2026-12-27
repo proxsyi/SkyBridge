@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject late Guardian confirmations after the originating turn is aborted, the session closes or the confirmation wait expires.
+
 - Compare typed-input and command response times across two metadata captures with `sky-inspect --compare-latency`.
 
 - Let the primary speech router wait for one incomplete instruction and explicitly join the next final within five seconds. Rust callers matching `SpokenIntent` exhaustively must handle `Wait` and `Join`.
