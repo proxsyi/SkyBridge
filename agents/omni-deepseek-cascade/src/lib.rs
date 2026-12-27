@@ -2105,12 +2105,20 @@ mod tests {
         let mock_addr = mock.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
+        let (followup_tx, mut followup_rx) = tokio::sync::mpsc::channel::<String>(1);
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(move |_body: axum::body::Bytes| {
-                seen.fetch_add(1, Ordering::SeqCst);
+            post(move |body: axum::body::Bytes| {
+                let followup = seen.fetch_add(1, Ordering::SeqCst) > 0 && !stall;
+                if followup {
+                    // Only the first follow-up body matters, so a full channel is fine.
+                    let _ = followup_tx.try_send(String::from_utf8_lossy(&body).into_owned());
+                }
                 async move {
                     let mut items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"hold command\\ntext unfinished words\"}}]}\n\n")];
+                    if followup {
+                        items = vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")];
+                    }
                     if stall {
                         items.extend([(2_000, ": keepalive\n\ndata: {\"choices\":[]}\n\n"); 12]);
                     }
@@ -2193,7 +2201,7 @@ mod tests {
                     _ => {}
                 }
             }
-            if held && released && cancelled && (!stall || done) {
+            if held && released && cancelled && done {
                 break;
             }
         }
@@ -2201,6 +2209,34 @@ mod tests {
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert_eq!(errors, ["Model output stalled."]);
             assert!(done);
+        } else {
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(done);
+            assert_eq!(errors, ["Model request failed. Actions may have taken effect."]);
+
+            sim.send_text_prompt("Check the current screen").await.unwrap();
+            let body = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut frames = tokio::time::interval(Duration::from_millis(30));
+                let mut shade = 90u8;
+                loop {
+                    tokio::select! {
+                        body = followup_rx.recv() => break body.unwrap(),
+                        _ = frames.tick() => {
+                            shade = 90 + (shade + 1) % 8;
+                            let next = vec![shade; 640 * 360 * 3];
+                            let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("follow-up request was not sent");
+            assert!(body.contains("Check the current screen"));
+            assert!(!body.contains("unfinished words"));
+            assert!(
+                body.contains("Stream failed after dispatch; effects uncertain, do not replay"),
+                "follow-up request must warn about the interrupted turn"
+            );
         }
         assert_eq!((held, released, cancelled), (true, true, true));
         assert!(executor.typed_text.lock().unwrap().is_empty());

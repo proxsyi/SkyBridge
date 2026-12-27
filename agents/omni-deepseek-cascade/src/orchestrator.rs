@@ -1185,12 +1185,18 @@ impl SessionOrchestrator {
                         Some(timeout) => timeout.message(),
                         None => "Model request failed.",
                     },
+                    "model_turn_uncertain" => match err.downcast_ref::<InferenceTimeout>() {
+                        Some(timeout) => timeout.message(),
+                        None => "Model request failed. Actions may have taken effect.",
+                    },
                     "command_send_failed" => "Command delivery failed.",
                     "task_update_failed" => "Task update failed.",
                     _ => "Task failed.",
                 };
                 warn!(session_id = %orch.session_id, epoch, reason = code, "CUA execution loop ended with error");
-                orch.fail_task_if_current(epoch, code, message).await;
+                // Preserve the native failure code; only the explanation changes.
+                let wire_code = if code == "model_turn_uncertain" { "model_turn_failed" } else { code };
+                orch.fail_task_if_current(epoch, wire_code, message).await;
             } else if orch.start_next_queued(epoch).await.is_err() {
                 warn!(session_id = %orch.session_id, "could not start the next queued item");
             }
@@ -1528,7 +1534,9 @@ impl SessionOrchestrator {
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
-                    let retry_wait = if err.is::<RetryableRequestError>() {
+                    // Commands already sent may have run, so a retry could repeat them.
+                    let dispatched = streamer.command_times().sent.get().is_some();
+                    let retry_wait = if !dispatched && err.is::<RetryableRequestError>() {
                         failed_requests += 1;
                         self.cua.retry_wait(failed_requests)
                     } else {
@@ -1587,12 +1595,27 @@ impl SessionOrchestrator {
                         continue;
                     }
                     turn_log.outcome = "failed";
+                    if dispatched {
+                        // Record before cleanup, which can wait on a stalled peer. A newer
+                        // run owns the history once the epoch changes, but cleanup still runs.
+                        let mut st = self.state.lock().await;
+                        if st.generation_epoch == epoch {
+                            if let Some(history) = st.cua_history.as_mut() {
+                                history.record_interrupted_dispatch(&cua_frame, user_prompt, data_url);
+                            }
+                        }
+                    }
                     self.clean_up_failed_turn(cleanup).await;
                     if let Some(timeout) = err.downcast_ref::<InferenceTimeout>() {
                         warn!(session_id = %self.session_id, task_id, turn = turn_index,
                             phase = ?timeout, "model inference timed out");
                     }
-                    return Err(("model_turn_failed", err));
+                    let code = if dispatched {
+                        "model_turn_uncertain"
+                    } else {
+                        "model_turn_failed"
+                    };
+                    return Err((code, err));
                 }
             };
             failed_requests = 0;
