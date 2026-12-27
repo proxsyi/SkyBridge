@@ -136,10 +136,9 @@ pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     /// needs no override; the default does nothing.
     async fn on_partial_preview(&self, _utterance: u32, _epoch: u64, _text: &str) {}
 
-    /// Pending speech was discarded or the helper failed, so anything prepared
-    /// from earlier previews is void. May be called with nothing prepared, and
-    /// more than once for the same speech.
-    async fn on_preview_discard(&self) {}
+    /// An ignored final invalidates only its own preview. A gap, discard or
+    /// helper failure invalidates all previews (`None`).
+    async fn on_preview_discard(&self, _utterance: Option<u32>) {}
 }
 
 /// One decoded event from a speech recognizer backend, independent of its wire
@@ -655,7 +654,7 @@ impl LocalSpeech {
                     self.warned_loading = true;
                 }
                 if let Some(handler) = previews {
-                    handler.on_preview_discard().await;
+                    handler.on_preview_discard(None).await;
                 }
                 self.drop_speech().await;
                 self.ignore(samples);
@@ -678,7 +677,7 @@ impl LocalSpeech {
                 Segment::End => self.end_speech().await,
                 Segment::TooLong => {
                     if let Some(handler) = previews {
-                        handler.on_preview_discard().await;
+                        handler.on_preview_discard(None).await;
                     }
                     warn!("ignored speech that was too long to be one instruction");
                     self.send_discard_current().await;
@@ -746,6 +745,26 @@ impl LocalSpeech {
         self.segmenter.drop_sentence();
         // Keep the tail of discarded speech muted even if the segmenter is not speaking.
         self.segmenter.muted |= active;
+    }
+
+    async fn deliver_event(&mut self, event: RecognizerEvent, handler: &dyn SpokenInstructionHandler) {
+        let failed = matches!(event, RecognizerEvent::Error(_));
+        let final_id = match &event {
+            RecognizerEvent::Final { id, .. } => Some(*id),
+            _ => None,
+        };
+        match self.accept_event(event) {
+            SpeechOutcome::Instruction { utterance, epoch, text } => {
+                handler.on_spoken_instruction(utterance, epoch, text).await;
+            }
+            SpeechOutcome::Preview { utterance, epoch, text } => {
+                handler.on_partial_preview(utterance, epoch, &text).await;
+            }
+            SpeechOutcome::None if failed || final_id.is_some() => {
+                handler.on_preview_discard(final_id).await;
+            }
+            SpeechOutcome::None => {}
+        }
     }
 
     /// What one recognizer event produced, for the caller to act on. Only
@@ -850,6 +869,14 @@ enum SpeechOutcome {
     Instruction { utterance: u32, epoch: u64, text: String },
 }
 
+#[cfg(test)]
+pub(crate) async fn deliver_empty_final(handler: &dyn SpokenInstructionHandler, id: u32) {
+    let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+    let now = Instant::now();
+    speech.waiting.push_back(Waiting { id, ended: now, asked: now, epoch: 3 });
+    speech.deliver_event(RecognizerEvent::Final { id, text: String::new() }, handler).await;
+}
+
 async fn run_local_speech(
     session_id: String,
     path: PathBuf,
@@ -871,30 +898,18 @@ async fn run_local_speech(
                 Command::Audio(samples, queued, epoch) => speech.audio(&samples, queued, epoch, Some(handler.as_ref())).await,
                 // Void previews first: telling the helper can block on a full pipe.
                 Command::Discard => {
-                    handler.on_preview_discard().await;
+                    handler.on_preview_discard(None).await;
                     speech.discard().await;
                 }
                 // The inbox turns a discard into a gap when audio was still queued.
                 Command::Gap(at) => {
-                    handler.on_preview_discard().await;
+                    handler.on_preview_discard(None).await;
                     speech.gap(at).await;
                 }
                 Command::Shutdown => break,
             },
             reply = next_recognizer_event(&mut speech.helper) => match reply {
-                Some(event) => {
-                    let terminal = matches!(event, RecognizerEvent::Final { .. } | RecognizerEvent::Error(_));
-                    match speech.accept_event(event) {
-                        SpeechOutcome::Instruction { utterance, epoch, text } => {
-                            handler.on_spoken_instruction(utterance, epoch, text).await;
-                        }
-                        SpeechOutcome::Preview { utterance, epoch, text } => {
-                            handler.on_partial_preview(utterance, epoch, &text).await;
-                        }
-                        SpeechOutcome::None if terminal => handler.on_preview_discard().await,
-                        SpeechOutcome::None => {}
-                    }
-                },
+                Some(event) => speech.deliver_event(event, handler.as_ref()).await,
                 None => speech.helper_failed("the helper exited"),
             },
             _ = tokio::time::sleep_until(gap), if speaking => {
@@ -904,7 +919,7 @@ async fn run_local_speech(
         }
         // Any branch can lose the helper; only a final lowers the count.
         if speech.failures > failures {
-            handler.on_preview_discard().await;
+            handler.on_preview_discard(None).await;
         }
     }
 }
