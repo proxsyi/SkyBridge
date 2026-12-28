@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow Rust hosts to attach a trusted confirmation resolver to Guardian-enabled agent sessions. Standalone and menu defaults still deny unresolved proposals.
+
 - Let a trusted local Guardian confirmation resolver inspect the exact proposed commands before answering. No new approval channel is enabled.
 
 - Describe the model capability check as a generated image and a command parsing test, not input into a focused app.
