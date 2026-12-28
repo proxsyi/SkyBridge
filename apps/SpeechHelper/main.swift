@@ -1,6 +1,7 @@
 // Converts speech to text on this Mac. Input and output are described in
 // agents/omni-deepseek-cascade/src/local_speech.rs, which decides when speech starts and ends.
 import AVFoundation
+import CoreAudio
 import Foundation
 import Speech
 
@@ -8,7 +9,35 @@ struct Frame: Sendable {
   let tag: UInt8
   let id: UInt32
   let audio: Data
+  let blocked: Bool
 }
+
+// Query output activity only. No audio samples, application names or process IDs leave Core Audio.
+@available(macOS 14.2, *)
+func outputMayBeActive() -> Bool {
+  let system = AudioObjectID(kAudioObjectSystemObject)
+  var list = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+    mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+  var size: UInt32 = 0
+  let stride = MemoryLayout<AudioObjectID>.stride
+  guard AudioObjectGetPropertyDataSize(system, &list, 0, nil, &size) == noErr,
+        size > 0, size <= 65536, Int(size) % stride == 0 else { return true }
+  var objects = [AudioObjectID](repeating: 0, count: Int(size) / stride)
+  let status = objects.withUnsafeMutableBytes {
+    AudioObjectGetPropertyData(system, &list, 0, nil, &size, $0.baseAddress!)
+  }
+  guard status == noErr, Int(size) == objects.count * stride else { return true }
+  var output = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningOutput,
+    mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+  for object in objects {
+    var running: UInt32 = 0
+    var bytes = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(object, &output, 0, nil, &bytes, &running) == noErr,
+          bytes == MemoryLayout<UInt32>.size, running == 0 else { return true }
+  }
+  return false
+}
+
 
 /// Writes one reply at a time. At most one preview waits, so a slow reader never builds a backlog.
 final class Output: @unchecked Sendable {
@@ -90,15 +119,22 @@ func readExactly(_ count: Int) -> Data? {
 }
 
 /// Reads on its own thread so audio is never held up by recognition.
+@available(macOS 26.0, *)
 func frames() -> AsyncStream<Frame> {
   let (stream, continuation) = AsyncStream.makeStream(of: Frame.self, bufferingPolicy: .bufferingOldest(512))
+  let guardPlayback = ProcessInfo.processInfo.environment["SKY_BRIDGE_PLAYBACK_GUARD"] == "1"
   Thread.detachNewThread {
+    var blockedID: UInt32?
     while let header = readExactly(9) {
       let bytes = [UInt8](header)
       let number = { (at: Int) in (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[at + $1]) << (8 * $1) } }
       let length = Int(number(5))
       guard length <= 1 << 20, let audio = readExactly(length) else { break }
-      let frame = Frame(tag: bytes[0], id: number(1), audio: audio)
+      // Sample at ingress, not after a potentially slow recognition pass. A single
+      // overlap retires the whole utterance, including any later quiet suffix.
+      let id = number(1)
+      if blockedID != id { blockedID = guardPlayback && outputMayBeActive() ? id : nil }
+      let frame = Frame(tag: bytes[0], id: id, audio: blockedID == id ? Data() : audio, blocked: blockedID == id)
       // Never splice speech across a dropped frame while a final is being analyzed.
       guard case .enqueued = continuation.yield(frame) else { fail("speech input backlog") }
     }
@@ -252,6 +288,13 @@ func run() async throws {
     if let old = current, old.id != frame.id {
       await old.discard()
       current = nil
+    }
+    if frame.blocked {
+      await current?.discard()
+      current = nil
+      // Rust retires the matching speculative preview on an empty final.
+      if frame.tag == UInt8(ascii: "e") { reply(["id": Int(frame.id), "text": ""]) }
+      continue
     }
     switch frame.tag {
     case UInt8(ascii: "a"):

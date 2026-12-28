@@ -15,8 +15,11 @@ cargo build --release -p omni-deepseek-cascade
 | --- | --- | --- | --- |
 | Turn on | `--voice-model local` | `SKY_BRIDGE_VOICE_MODEL=local` | `none` (off) |
 | Helper program | `--speech-helper` | `SKY_BRIDGE_SPEECH_HELPER` | `sky-bridge-speech` next to the server program |
+| Playback guard | | `SKY_BRIDGE_PLAYBACK_GUARD=1` on the bridge process (bundled Mac helper) | Off |
 | Language | | `SKY_BRIDGE_SPEECH_LOCALE`, such as `en-US` | Your Mac's language |
 | [Early routing](#early-routing-optional) | | `SKY_BRIDGE_SPECULATIVE_ROUTING=1` | Off |
+
+The optional playback guard discards the whole utterance if Core Audio reports output activity or a query fails while the helper reads its frames. It does not record output. Silent streams (including a client holding output open) can suppress all voice commands, **including spoken Stop**. Keep manual stop available. This is not source separation: short playback between samples, audio delayed in transit, external speakers and earlier speculative previews are not covered. Use typed input when isolation is required.
 
 Set the language as an environment variable; it is not read from a `.env` file. macOS may download the language the first time. Speech results that take longer than 5 seconds are ignored, so instructions spoken during that download can be lost.
 

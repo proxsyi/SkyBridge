@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an opt-in macOS playback guard for local speech. Discard utterances overlapping detected output activity, including silent streams. Off by default; it can suppress spoken Stop.
+
 - Let a selected compatible HTTP endpoint receive an explicit reasoning-off option for vision turns. Other endpoints keep their existing request format.
 
 - Reject a Guardian-reviewed command if input changes while the batch waits in the send queue. The rejected batch consumes no sequence number.
