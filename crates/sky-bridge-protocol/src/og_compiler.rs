@@ -94,6 +94,7 @@ pub struct OgTurnStreamer {
     command_times: Arc<TurnCommandTimes>,
     attempt: DispatchAttempt,
     abort_epoch: u64,
+    reviewed_input_epoch: Option<u64>,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     /// Resolves a paused `Decision::Confirm`. `None` means Confirm fails
     /// closed exactly like Block (no human-facing trigger wired in yet).
@@ -118,6 +119,7 @@ impl OgTurnStreamer {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         Self {
             abort_epoch: handle.inner.abort_epoch(),
+            reviewed_input_epoch: None,
             guardian: None,
             confirm: None,
             policy: Default::default(),
@@ -305,6 +307,7 @@ impl OgTurnStreamer {
                 Some(crate::webrtc_peer::TurnScope {
                     attempt: &self.attempt,
                     epoch: self.abort_epoch,
+                    reviewed_input_epoch: self.reviewed_input_epoch,
                     task_id: self.task_id,
                     continuation,
                 }),
@@ -500,6 +503,8 @@ impl OgTurnStreamer {
             crate::named_app::InputBlocked
         );
         if let Some(guardian) = &self.guardian {
+            // Bind every batch of this line to the input state before review.
+            self.reviewed_input_epoch = Some(self.handle.inner.input_epoch());
             crate::guardian::check(
                 &self.handle,
                 self.abort_epoch,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject a Guardian-reviewed command if input changes while the batch waits in the send queue. The rejected batch consumes no sequence number.
+
 - Reject Guardian approvals if input is interrupted or reported stale during review, confirmation or the final safety update.
 
 - Stop scanning a command summary once its 160-character display budget is reached, instead of joining every line first. Behavior and truncation marker are unchanged; large replies no longer materialize a full joined string before truncating.
