@@ -23,7 +23,7 @@ The agent server logs one event for each step of an instruction, from arrival to
 | Action generation | `cua_turn_done` | `first_line_ms` and `emitted_commands`. |
 | Dispatch | `first_command_sent` | First command of the turn. Later ones are only counted. |
 | Acknowledgment | `cua_turn_done` | `first_result_ms` and `command_results`. |
-| End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled`, `failed` or `retried` (the model request failed and [can be tried again](reconnection.md)). |
+| End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled`, `failed` or `retried` (the agent will [try the turn again](reconnection.md) if still active). |
 | End of a task | `cua_task_completed`, `cua_task_failed`, `cua_task_cancelled`, `cua_task_replaced` | Each task logs exactly one of these, with a `reason`. |
 
 The [optional Guardian](openai-compatible.md#optional-guardian) uses `computer.safety.started` and `computer.safety.finished` wire events. `guardian_decision` links to those events by `check_id`. It reports the review verdict, local resolution and whole milliseconds from the completed start write to the verdict (`review_ms`). `confirmation_ms` is present only for a confirm verdict with a resolver. Neither duration includes the final wire write. A local allow does not prove delivery, dispatch or execution: the turn and input must still be current. Dropping a check before it reports a decision can leave no timing row.
@@ -71,7 +71,7 @@ All durations are in milliseconds and come from a clock that never jumps. `unix_
 
 When a task is cancelled or replaced, the `cua_turn_done` of its last turn can come just after the task's end. `turn` counts through the whole session, but a number can repeat, such as after a turn that finished a task, was cancelled or returned nothing. Match turns on `task_id` and `turn` together.
 
-A failed model request logs its own `cua_turn_start` and a `cua_turn_done` with outcome `retried`. The next attempt has the same `task_id` and `turn`. The wait between two attempts is in neither event. If the task ends during that wait, `retried` is its last outcome.
+`retried` does not prove a request reached the provider. Realtime can reject an outdated screen after `cua_turn_start` but before sending. An HTTP retry can also run out of time waiting for a frame before `cua_turn_start`. The next attempt keeps the same `task_id` and `turn`. HTTP backoff is outside the turn timings. If the task ends during backoff, there may be no next attempt.
 
 ## Privacy
 
