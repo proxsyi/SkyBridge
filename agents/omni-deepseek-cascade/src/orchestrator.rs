@@ -647,8 +647,10 @@ impl WeakSpeechHandler {
                 orch.route_finals(first, &mut heard, &mut pending).await;
             }
         });
-        let speculative =
-            std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").is_ok_and(|value| value == "1");
+        // A later playback overlap can invalidate the entire utterance. A preview
+        // already sent to the provider cannot be recalled.
+        let speculative = std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").as_deref() == Ok("1")
+            && std::env::var("SKY_BRIDGE_PLAYBACK_GUARD").as_deref() != Ok("1");
         Self {
             target,
             undecided,
@@ -4149,6 +4151,25 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn playback_guard_prevents_speculative_routing() {
+        // Isolate the two launch settings from other tests in this process.
+        if let Ok(guard) = std::env::var("SKY_TEST_PREVIEW_GUARD") {
+            let handler = WeakSpeechHandler::spawn(Weak::new());
+            assert_eq!(handler.preview.is_some(), guard == "0");
+            return;
+        }
+        for guard in ["0", "1"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("playback_guard_prevents_speculative_routing")
+                .env("SKY_TEST_PREVIEW_GUARD", guard)
+                .env("SKY_BRIDGE_PLAYBACK_GUARD", guard)
+                .env("SKY_BRIDGE_SPECULATIVE_ROUTING", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "guard={guard}: {}", String::from_utf8_lossy(&result.stdout));
+        }
+    }
 
     fn handler_with_preview() -> WeakSpeechHandler {
         let key = PreviewKey {
