@@ -154,6 +154,17 @@ impl SessionHandle {
         self.inner.frames.wait_fresh_after(after_ntp_ms, timeout).await
     }
 
+    /// Give a lost peer time to disconnect before reporting a video stall. Even a
+    /// repeated timestamp indicates traffic, but never authorizes another action.
+    pub async fn wait_for_video_or_disconnect_timeout(&self) {
+        use crate::webrtc_peer::{ICE_DISCONNECT, ICE_KEEPALIVE};
+        let _ = tokio::time::timeout(
+            ICE_DISCONNECT + ICE_KEEPALIVE,
+            self.inner.frames.wait_for_arrival(),
+        )
+        .await;
+    }
+
     /// Advance the post-interruption frame fence to `latest_seen_ntp_ms + 51`.
     pub fn mark_nack_fence(&self) -> i64 {
         self.inner.frames.mark_nack_fence()

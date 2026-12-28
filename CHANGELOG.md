@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resample once when video still predates an action. If the screen remains stale, stop before another model request.
+
 - Wait for fresh video across a brief capture gap after Continue or steering instead of failing the resumed task or planning from a stale picture.
 
 - Allow Rust hosts to attach a trusted confirmation resolver to Guardian-enabled agent sessions. Standalone and menu defaults still deny unresolved proposals.

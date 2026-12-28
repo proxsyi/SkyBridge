@@ -2672,7 +2672,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn webrtc_e2e_finish_on_pre_click_frame_is_not_success() {
+    async fn webrtc_e2e_no_inference_on_pre_click_fallback() {
         check_unverified_click(true).await;
     }
 
@@ -2763,11 +2763,17 @@ mod tests {
             .unwrap(),
         );
         let camera = sim.clone();
+        let clicks = executor.clone();
         let video = tokio::spawn(async move {
+            let mut delayed = false;
             let stamp = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             for i in 0u32.. {
                 let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
+                if !frozen && !delayed && !clicks.clicks.lock().unwrap().is_empty() {
+                    delayed = true;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                }
                 if frozen {
                     let _ = camera.send_video_frame_rgb24_at_unix_ns(640, 360, &rgb, stamp, None).await;
                 } else {
@@ -2813,10 +2819,10 @@ mod tests {
         mock_task.abort();
 
         assert_eq!(executor.clicks.lock().unwrap().len(), 1, "one click, no replay");
-        assert_eq!(requests.load(Ordering::SeqCst), 2, "one action turn, one finish turn");
-        assert_eq!(captures.len(), 2);
+        let turns = if frozen { 1 } else { 2 };
+        assert_eq!(requests.load(Ordering::SeqCst), turns, "no inference on stale video");
+        assert_eq!(captures.len(), turns);
         if frozen {
-            assert_eq!(captures[1], captures[0], "expected a pre-click fallback frame");
             assert!(verifier.0.lock().unwrap().is_empty());
         } else {
             assert!(captures[1] > captures[0], "finish must be based on a newer frame");
