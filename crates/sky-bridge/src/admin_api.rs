@@ -260,7 +260,32 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
             "/admin/v1/trajectories/{folder}/files/{filename}",
             get(handle_get_trajectory_file),
         )
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(profile_stop_router(state.target.clone()))
+}
+
+fn profile_stop_router(target: Arc<RwLock<DynamicUpstreamTarget>>) -> Router {
+    Router::new().route("/admin/v1/profile-stop", post(handle_profile_stop)).with_state(target)
+}
+
+async fn handle_profile_stop(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    State(target): State<Arc<RwLock<DynamicUpstreamTarget>>>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN)
+        || !headers.get("x-skybridge-stop").is_some_and(|value| value == "1")
+    {
+        return StatusCode::FORBIDDEN;
+    }
+    // Serialize with profile switches, not with slow health or settings requests.
+    let current = target.read().unwrap();
+    if configured_capability_subject(current.mode, current.upstream_url.trim()).is_err() {
+        return StatusCode::CONFLICT;
+    }
+    current.generation.retire();
+    // Session close is asynchronous. An admitted action may already be in flight.
+    StatusCode::ACCEPTED
 }
 
 async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Option<f64>, Option<String>) {
@@ -323,9 +348,11 @@ fn is_system_hosts_route_installed() -> bool {
 }
 
 async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
-    let (mode, upstream_url) = {
+    let (mode, upstream_url, profile_stopped) = {
         let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone())
+        let stopped = configured_capability_subject(g.mode, g.upstream_url.trim())
+            .ok().map(|_| g.generation.retired());
+        (g.mode, g.upstream_url.clone(), stopped)
     };
     let (healthy, rtt_ms, err_msg) = if mode == BridgeRoutingMode::Custom {
         probe_upstream_health(&state.probe_client, &upstream_url).await
@@ -390,6 +417,7 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             "mode": mode,
             "upstream_url": upstream_url,
             "upstream_scheme": scheme,
+            "profile_stopped": profile_stopped,
             "upstream_healthy": healthy,
             "upstream_rtt_ms": rtt_ms,
             "upstream_error": err_msg,
@@ -1196,6 +1224,44 @@ mod tests {
             json!([{"name":"Realtime","url":url,"kind":"openai-compatible"}]));
         let (healthy, _, error) = probe_upstream_health(&client, &loaded.upstream_url).await;
         assert!(healthy, "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn profile_stop_disconnects_and_blocks_reconnect_until_restart() {
+        use sky_bridge_protocol::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let url = format!("{relay}/p/demo/v1");
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, url.clone())));
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target.clone())).await;
+        let sim = SkyBridgeSimClient::connect(SimConnectOptions { base_url: gateway.clone(), ..Default::default() },
+            Arc::new(RecordingActionExecutor::default())).await.unwrap();
+        let peer = target.read().unwrap().generation.test_handle();
+        assert!(peer.is_connected());
+        let admin = serve(profile_stop_router(target.clone())
+            .layer(axum::Extension(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9876)))))).await;
+        let client = reqwest::Client::new();
+        let stop = || client.post(format!("{admin}/admin/v1/profile-stop")).header("x-skybridge-stop", "1");
+        assert_eq!(stop().header(header::ORIGIN, "https://example.invalid").send().await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(!target.read().unwrap().generation.retired());
+        assert_eq!(stop().send().await.unwrap().status(), StatusCode::ACCEPTED);
+        {
+            let mut current = target.write().unwrap();
+            assert!(current.generation.retired());
+            assert_eq!(current.mode, BridgeRoutingMode::Custom);
+            assert_eq!(current.upstream_url, url);
+            current.switch(BridgeRoutingMode::Official, String::new());
+            current.switch(BridgeRoutingMode::Custom, url);
+        }
+        let offer = client.post(format!("{gateway}/realtime/sd?dcid=1")).send().await.unwrap();
+        assert_eq!(offer.status(), StatusCode::LOCKED);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while peer.is_connected() || peer.downgrade().upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let _ = sim.close().await;
     }
 
     #[tokio::test]
