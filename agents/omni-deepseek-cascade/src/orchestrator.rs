@@ -18,6 +18,7 @@ use sky_bridge_protocol::{
     BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
     SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
+use sky_bridge_protocol::guardian::ConfirmResolver;
 use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
 use sky_bridge_protocol::outcome_verifier::{
     NoopOutcomeVerifier, OutcomeVerifier, VerificationEvidence, VerificationInput,
@@ -61,6 +62,7 @@ pub struct CascadeOrchestratorBackend {
     /// See `sky_bridge_protocol::outcome_verifier`.
     outcome_verifier: Arc<dyn OutcomeVerifier>,
     verifier_attached: bool,
+    guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -80,6 +82,7 @@ impl CascadeOrchestratorBackend {
             local_checks: None,
             outcome_verifier: Arc::new(NoopOutcomeVerifier),
             verifier_attached: false,
+            guardian_confirm: None,
         })
     }
 
@@ -120,6 +123,15 @@ impl CascadeOrchestratorBackend {
         classifier: Arc<dyn SpokenIntentClassifier>,
     ) -> Self {
         self.spoken_intent = Some(classifier);
+        self
+    }
+
+    /// Attach a trusted in-process decision source for Guardian Confirm only.
+    /// Shared across sessions: correlate each answer by check ID and live scope.
+    /// Does not enable Guardian, override a block, or grant native permissions.
+    #[must_use]
+    pub fn with_guardian_confirm_resolver(mut self, resolver: Arc<dyn ConfirmResolver>) -> Self {
+        self.guardian_confirm = Some(resolver);
         self
     }
 
@@ -167,6 +179,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.spoken_intent.clone(),
             self.local_checks.clone(),
             self.verifier_attached.then(|| self.outcome_verifier.clone()),
+            self.guardian_confirm.clone(),
         )?;
         info!(
             stage = "session_initialized",
@@ -540,6 +553,7 @@ pub struct SessionOrchestrator {
     /// Holds screen pixels, so it is never shared between sessions.
     encoder: SessionJpeg,
     guardian: Option<Arc<crate::guardian::Reviewer>>,
+    guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
     /// `None` asks `cua`.
@@ -746,6 +760,7 @@ impl SessionOrchestrator {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -759,6 +774,7 @@ impl SessionOrchestrator {
         spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
         local_checks: Option<LocalChecks>,
         outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
+        guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -801,6 +817,7 @@ impl SessionOrchestrator {
             sampler,
             encoder: SessionJpeg::default(),
             guardian,
+            guardian_confirm,
             tracer,
             spoken_intent,
             local_checks,
@@ -1538,9 +1555,12 @@ impl SessionOrchestrator {
                     .guardian
                     .as_ref()
                     .map(|reviewer| reviewer.bind(&subgoal, cancel.clone()));
-                let streamer =
+                let mut streamer =
                     OgTurnStreamer::for_task(self.handle.clone(), capture, policy.clone(), reviewer)
                         .with_task_id(task_id);
+                if let (Some(_), Some(resolver)) = (&self.guardian, &self.guardian_confirm) {
+                    streamer = streamer.with_confirm_resolver(resolver.clone());
+                }
                 // Register before dispatch under the epoch check. A replacement can
                 // then see a prior write without letting a cancelled run edit history.
                 st.cua_history.as_mut().unwrap().track_dispatch(streamer.dispatch_attempt());

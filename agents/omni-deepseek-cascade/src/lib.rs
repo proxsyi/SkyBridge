@@ -1922,7 +1922,17 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn guardian_model_reviews_compiled_actions_before_dispatch() {
+        check_guardian_dispatch(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guardian_session_resolves_each_proposal_independently() {
+        check_guardian_dispatch(true).await;
+    }
+
+    async fn check_guardian_dispatch(attached: bool) {
         use clap::Parser;
+        use sky_bridge_protocol::guardian::{ConfirmResolver, ConfirmScope};
         use serde_json::{json, Value};
         use sky_bridge_protocol::CommandPayload;
 
@@ -1939,7 +1949,7 @@ mod tests {
                     requests.push(body);
                     let content = match requests.len() {
                         1 => "text hello\nclick left\npress return\n",
-                        2 => r#"{"decision":"allow"}"#,
+                        2 if !attached => r#"{"decision":"allow"}"#,
                         _ => r#"{"decision":"confirm"}"#,
                     };
                     axum::Json(json!({
@@ -1977,7 +1987,35 @@ mod tests {
         ])
         .unwrap();
         let cfg = AgentServerConfig::from_cli(args).unwrap();
-        let (addr, _, server) = spawn_ephemeral_server(cfg).await.unwrap();
+        #[derive(Default)]
+        struct Decisions(std::sync::Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl ConfirmResolver for Decisions {
+            async fn await_decision(&self, _: &str) -> bool { false }
+
+            async fn await_proposal(
+                &self,
+                id: &str,
+                scope: &ConfirmScope,
+                commands: &[CommandPayload],
+            ) -> bool {
+                assert!(scope.is_live());
+                self.0.lock().unwrap().push(id.to_owned());
+                matches!(commands, [CommandPayload::Text { text }] if text == "hello")
+            }
+        }
+        let decisions = Arc::new(Decisions::default());
+        let gateway = build_gateway_config(&cfg);
+        let mut backend = CascadeOrchestratorBackend::new(cfg).unwrap();
+        if attached {
+            backend = backend.with_guardian_confirm_resolver(decisions.clone());
+        }
+        let router = axum_router(Arc::new(backend), gateway);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let first = if attached { "confirm" } else { "allow" };
+        let mut checks = Vec::new();
         let sim = SkyBridgeSimClient::connect(
             SimConnectOptions {
                 base_url: format!("http://{addr}"),
@@ -1999,12 +2037,15 @@ mod tests {
                 tokio::select! {
                     _ = frames.tick() => { sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap(); },
                     event = rx.recv() => match event.unwrap() {
-                        ServerWireEvent::ComputerSafetyFinished { outcome, .. } => outcomes.push(outcome),
+                        ServerWireEvent::ComputerSafetyFinished { outcome, check_id, .. } => {
+                            checks.push(check_id);
+                            outcomes.push(outcome);
+                        },
                         ServerWireEvent::ComputerCommands { updates, .. } => for update in updates {
                             match update {
                                 CommandUpdate::Ready { command: CommandPayload::Inspect {}, .. } => {},
                                 CommandUpdate::Ready { command, .. } => {
-                                    assert_eq!(outcomes, ["allow"]);
+                                    assert_eq!(outcomes, [first]);
                                     actions.push(command);
                                 }
                                 _ => panic!("unexpected partial command"),
@@ -2022,7 +2063,11 @@ mod tests {
         server.abort();
         service.abort();
         assert!(failed);
-        assert_eq!(outcomes, ["allow", "confirm"]);
+        assert_eq!(outcomes, [first, "confirm"]);
+        if attached {
+            assert_ne!(checks[0], checks[1]);
+            assert_eq!(*decisions.0.lock().unwrap(), checks);
+        }
         assert_eq!(
             actions,
             [CommandPayload::Text {
