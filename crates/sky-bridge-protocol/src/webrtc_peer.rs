@@ -3295,6 +3295,15 @@ mod session_end_tests {
 
     #[tokio::test]
     async fn guardian_confirm_pending_resolution_stops_on_abort() {
+        check_retired_confirmation(false).await;
+    }
+
+    #[tokio::test]
+    async fn guardian_confirm_rejects_input_change_before_abort() {
+        check_retired_confirmation(true).await;
+    }
+
+    async fn check_retired_confirmation(input_changed: bool) {
         use crate::guardian::{Decision, PendingConfirmations};
         struct ConfirmOnly;
         #[async_trait::async_trait]
@@ -3327,9 +3336,16 @@ mod session_end_tests {
         // Poll through registration but leave the waiter suspended across the abort.
         assert!(futures_util::poll!(&mut send).is_pending());
         assert!(confirmations.is_pending(id));
-        handle.abort_in_flight().await.unwrap();
-        assert!(!confirmations.resolve(id, true), "acknowledged a cancelled check");
-        drop(send);
+        if input_changed {
+            // An input nack advances this before the handler can abort the turn.
+            inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+            assert!(!confirmations.resolve(id, true), "accepted a stale confirmation");
+            assert!(send.await.is_err());
+        } else {
+            handle.abort_in_flight().await.unwrap();
+            assert!(!confirmations.resolve(id, true), "acknowledged a cancelled check");
+            drop(send);
+        }
         assert!(turn.finish().await.is_err());
         let finished = tokio::time::timeout(Duration::from_secs(1), writes.recv())
             .await
@@ -3338,7 +3354,7 @@ mod session_end_tests {
         let end: serde_json::Value = serde_json::from_str(&finished).unwrap();
         assert_eq!(end["type"], "computer.safety.finished");
         assert_eq!(end["check_id"], start["check_id"]);
-        assert_eq!(end["outcome"], "cancelled");
+        assert_eq!(end["outcome"], if input_changed { "confirm" } else { "cancelled" });
         assert!(writes.try_recv().is_err());
         inner.close_connection().await;
     }

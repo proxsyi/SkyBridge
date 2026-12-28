@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject Guardian approvals if input is interrupted or reported stale during review, confirmation or the final safety update.
+
 - Stop scanning a command summary once its 160-character display budget is reached, instead of joining every line first. Behavior and truncation marker are unchanged; large replies no longer materialize a full joined string before truncating.
 
 - Reject a model finish based on a pre-action screen, even without an attached verifier. A stalled video feed can now produce an unverified result instead of success.
