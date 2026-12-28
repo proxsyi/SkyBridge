@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Never forward the Mac menu’s stop request to a redirect destination.
+
 - Stop managed HTTP and Realtime model sessions from the Mac menu without speech. New managed sessions stay blocked until the bridge daemon restarts. This does not stop external servers, change routing or undo actions already sent.
 
 - Avoid retaining a full oversized command line in the compact history summary.
