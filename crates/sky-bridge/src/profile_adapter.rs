@@ -221,6 +221,15 @@ impl<'a> Profile<'a> {
         }
     }
 
+    // Share the exact endpoint check with status. Never expose the configured URL.
+    pub(crate) fn guardian_target(&self) -> anyhow::Result<Option<&str>> {
+        match std::env::var_os("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
+            None => Ok(None),
+            Some(url) if url == self.base => Ok(Some(self.base)),
+            Some(_) => anyhow::bail!("Guardian URL must exactly match the saved profile"),
+        }
+    }
+
     /// Build the same `AgentServerConfig` a session on this profile would use. Exposed
     /// crate-wide so the admin API's capability check reuses this exact construction
     /// (and `model_check::check_model`) instead of duplicating it.
@@ -286,12 +295,7 @@ impl<'a> Profile<'a> {
         let bundled = std::env::var_os("SKY_BRIDGE_BUNDLED_SPEECH").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         let speech_url = self.speech_target(setting.as_deref(), bundled);
-        let guardian_url = match std::env::var("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
-            Ok(url) => Some(url),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("Guardian URL must be UTF-8"),
-        };
-        let config = self.agent_config(speech_url, guardian_url.as_deref())?;
+        let config = self.agent_config(speech_url, self.guardian_target()?)?;
         config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
         #[allow(deprecated)]

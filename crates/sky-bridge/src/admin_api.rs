@@ -348,12 +348,17 @@ fn is_system_hosts_route_installed() -> bool {
 }
 
 async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
-    let (mode, upstream_url, profile_stopped) = {
+    let (mode, upstream_url, retired) = {
         let g = state.target.read().unwrap();
-        let stopped = configured_capability_subject(g.mode, g.upstream_url.trim())
-            .ok().map(|_| g.generation.retired());
-        (g.mode, g.upstream_url.clone(), stopped)
+        (g.mode, g.upstream_url.clone(), g.generation.retired())
     };
+    let profile = configured_capability_subject(mode, upstream_url.trim()).ok();
+    let profile_stopped = profile.as_ref().map(|_| retired);
+    let guardian_profile = profile.map(|profile| match profile.guardian_target() {
+        Ok(None) => "off",
+        Ok(Some(_)) => "configured",
+        Err(_) => "invalid",
+    });
     let (healthy, rtt_ms, err_msg) = if mode == BridgeRoutingMode::Custom {
         probe_upstream_health(&state.probe_client, &upstream_url).await
     } else {
@@ -418,6 +423,7 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             "upstream_url": upstream_url,
             "upstream_scheme": scheme,
             "profile_stopped": profile_stopped,
+            "guardian_profile": guardian_profile,
             "upstream_healthy": healthy,
             "upstream_rtt_ms": rtt_ms,
             "upstream_error": err_msg,
