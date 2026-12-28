@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give Realtime up to five seconds at default settings to replace a screen invalidated during connection setup. A brief video gap no longer ends the task immediately. No request is replayed.
+
 - Keep the channel capture Start or Stop warning in Mac Settings until the bridge reports the requested state or a new request is made. A status check that still contradicts the request no longer clears it.
 
 - Start and stop opt-in DataChannel metadata capture from Mac Settings. Stop ends capture for open sessions; Start covers only new ones, so no file spans a gap. A directory must still be set at launch, and only model profile sessions hosted by the bridge are covered.

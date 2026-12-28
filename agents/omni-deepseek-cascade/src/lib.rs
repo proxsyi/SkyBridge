@@ -668,6 +668,124 @@ mod tests {
         server_task.abort();
     }
 
+    /// The user moves the mouse while the first Realtime handshake is open, and the app sends no
+    /// video for a while. The retired screen must not be sent, and the task must wait for a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn realtime_resample_after_video_gap() {
+        use crate::config::CliArgs;
+        use crate::realtime_tests::{created, delta, done, next_event, send};
+        use clap::Parser;
+        use futures_util::StreamExt;
+
+        async fn until(what: &str, ready: impl Fn() -> bool) {
+            for _ in 0..500 {
+                if ready() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("timed out waiting: {what}");
+        }
+
+        capture_logs();
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", provider.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--no-model-trace",
+            "--api-key", "loopback-only", "--env-file", "/dev/null",
+        ]);
+        let mut cfg = AgentServerConfig::from_cli(args).unwrap();
+        cfg.fresh_frame_timeout_ms = DEFAULT_FRESH_FRAME_TIMEOUT_MS;
+        let (router, _backend, tracker) = build_router(cfg, true).unwrap();
+        let tracker = tracker.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, router).await });
+        let executor = Arc::new(RecordingActionExecutor::default());
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions {
+                base_url: format!("http://{addr}"),
+                ..SimConnectOptions::default()
+            },
+            executor.clone(),
+        )
+        .await
+        .unwrap();
+        until("session tracked", || !tracker.open_sessions().is_empty()).await;
+        let handle = tracker.open_sessions().pop().unwrap();
+        let events = || lifecycle_events(sim.session_id());
+        let stage_count =
+            |stage: &str| events().iter().filter(|event| event["stage"] == stage).count();
+
+        let rgb = vec![40u8; 640 * 360 * 3];
+        let retired = sim
+            .send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        until("first frame", || handle.latest_frame_unfiltered().is_some()).await;
+        sim.send_text_prompt("Press F1").await.unwrap();
+
+        // Hold the WebSocket upgrade until the sampled frame has been retired.
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), provider.accept())
+            .await
+            .expect("the agent never connected")
+            .unwrap();
+        until("first sample", || stage_count("cua_turn_start") == 1).await;
+        sim.send_input_nack().await.unwrap();
+        until("frame retired", || handle.min_fresh_ntp_ms() > retired).await;
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        until("refusal", || stage_count("cua_turn_done") == 1).await;
+
+        // Longer than the usual fresh frame timeout, shorter than the 5 s startup window.
+        let early = tokio::time::timeout(Duration::from_secs(2), socket.next()).await;
+        assert!(early.is_err(), "the provider got a message during the video gap");
+        assert_eq!(
+            task_ends(&events(), 1),
+            Vec::<String>::new(),
+            "the task ended during the video gap"
+        );
+
+        let rgb = vec![160u8; 640 * 360 * 3];
+        let fresh = sim
+            .send_video_frame_rgb24(640, 360, &rgb, None)
+            .await
+            .unwrap();
+        let request =
+            tokio::time::timeout(Duration::from_secs(5), next_event(&mut socket, &provider))
+                .await
+                .expect("no request after video returned");
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request.to_string().matches("\"input_image\"").count(), 1);
+        let shown: Vec<_> = events()
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_start")
+            .map(|event| event["capture_ntp_ms"].as_i64().unwrap())
+            .collect();
+        assert_eq!(shown, [retired, fresh]);
+
+        let tag = request["event_id"].as_str().unwrap();
+        send(&mut socket, created("fresh", tag)).await;
+        send(&mut socket, delta("fresh", "press f1\n")).await;
+        send(&mut socket, done("fresh", tag, "completed", "press f1\n")).await;
+        until("recovered turn", || stage_count("cua_turn_done") >= 2).await;
+        let outcomes: Vec<_> = events()
+            .iter()
+            .filter(|event| event["stage"] == "cua_turn_done")
+            .map(|event| event["outcome"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(outcomes[..2], ["retried", "completed"]);
+        // The app runs the command only because it names the fresh frame.
+        assert!(executor.updates.lock().await.iter().any(|(_, update)| matches!(
+            update,
+            CommandUpdate::Ready { input_video_capture_ntp_ms: Some(ntp), command, .. }
+                if *ntp == fresh
+                    && matches!(command, sky_bridge_protocol::CommandPayload::Press { .. })
+        )));
+        let _ = sim.close().await;
+        server_task.abort();
+    }
+
     /// The model server returns HTTP 503. A new instruction and then a stop arrive while
     /// the loop waits to try again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
