@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the channel capture Start or Stop warning in Mac Settings until the bridge reports the requested state or a new request is made. A status check that still contradicts the request no longer clears it.
+
 - Start and stop opt-in DataChannel metadata capture from Mac Settings. Stop ends capture for open sessions; Start covers only new ones, so no file spans a gap. A directory must still be set at launch, and only model profile sessions hosted by the bridge are covered.
 
 - Move opt-in DataChannel metadata writes off the peer path. A full queue ends that session’s capture with a warning; queued rows can be lost at process exit. Existing files are never reopened for append.
