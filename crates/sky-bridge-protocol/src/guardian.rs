@@ -288,6 +288,19 @@ pub trait ConfirmResolver: Send + Sync {
     async fn await_scoped_decision(&self, check_id: &str, _scope: &ConfirmScope) -> bool {
         self.await_decision(check_id).await
     }
+
+    /// Present the exact reviewed batch to a trusted local decision surface.
+    /// Commands may contain private text: do not log or forward them. Bind the
+    /// answer to this check and scope. Existing ID-based resolvers retain their
+    /// scoped cancellation behavior without copying the batch.
+    async fn await_proposal(
+        &self,
+        check_id: &str,
+        scope: &ConfirmScope,
+        _commands: &[CommandPayload],
+    ) -> bool {
+        self.await_scoped_decision(check_id, scope).await
+    }
 }
 
 /// Whether the check awaiting confirmation can still use an answer. Reading
@@ -488,7 +501,7 @@ pub(crate) async fn check(
                 tokio::select! {
                     biased;
                     _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
-                    settled = timeout_at(deadline, resolver.await_scoped_decision(&id, &scope)) => match settled {
+                    settled = timeout_at(deadline, resolver.await_proposal(&id, &scope, commands)) => match settled {
                         Ok(true) if scope.is_live() => "allow",
                         Ok(true) => "cancelled",
                         Ok(false) => "block",
