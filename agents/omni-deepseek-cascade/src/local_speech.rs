@@ -437,7 +437,7 @@ impl Helper {
         let mut command = tokio::process::Command::new(path);
         // The helper has no use for provider keys, so it only gets what it needs to run.
         command.env_clear();
-        for key in ["HOME", "PATH", "TMPDIR", "LANG", "SKY_BRIDGE_SPEECH_LOCALE"] {
+        for key in ["HOME", "PATH", "TMPDIR", "LANG", "SKY_BRIDGE_SPEECH_LOCALE", "SKY_BRIDGE_PLAYBACK_GUARD"] {
             if let Some(value) = std::env::var_os(key) {
                 command.env(key, value);
             }
