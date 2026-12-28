@@ -84,6 +84,7 @@ impl PendingBatchWaiter {
 pub(crate) struct TurnScope<'a> {
     pub(crate) attempt: &'a crate::og_compiler::DispatchAttempt,
     pub(crate) epoch: u64,
+    pub(crate) reviewed_input_epoch: Option<u64>,
     pub(crate) task_id: Option<u64>,
     pub(crate) continuation: bool,
 }
@@ -461,7 +462,10 @@ impl SessionInner {
                     }]
                 );
         // No await between this last focus/input check and sequence allocation.
-        if scroll.is_some_and(|fence| !fence.current(self)) {
+        if scroll.is_some_and(|fence| !fence.current(self))
+            || turn.as_ref().and_then(|scope| scope.reviewed_input_epoch)
+                .is_some_and(|epoch| epoch != self.input_epoch())
+        {
             return Err(crate::named_app::InputBlocked.into());
         }
         let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
@@ -3249,6 +3253,44 @@ mod session_end_tests {
         assert_eq!(batch["updates"][0]["command"]["text"], "abc");
         assert!(writes.try_recv().is_err());
         turn.abort().await.unwrap();
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn guardian_confirm_cannot_outlive_input_at_admission() {
+        use crate::guardian::{ConfirmResolver, Decision};
+        struct Allow;
+        #[async_trait::async_trait]
+        impl ConfirmResolver for Allow {
+            async fn await_decision(&self, _: &str) -> bool { true }
+        }
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner: inner.clone() };
+        let mut turn = crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Confirm)))
+            .with_confirm_resolver(Arc::new(Allow));
+        let pending = inner.pending_batches.lock().await;
+        let mut send = Box::pin(turn.push_delta("text abc\n"));
+        // Hold registration until the reviewed command owns the send queue.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                assert!(futures_util::poll!(&mut send).is_pending());
+                if inner.in_flight_begins.try_lock().is_err() { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        for kind in ["computer.safety.started", "computer.safety.finished"] {
+            let event: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+            assert_eq!(event["type"], kind);
+        }
+        let seq = inner.next_batch_seq.load(Ordering::SeqCst);
+        inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+        drop(pending);
+        assert!(send.await.is_err(), "admitted stale approved text");
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), seq);
+        assert!(writes.try_recv().is_err());
+        assert!(inner.pending_batches.lock().await.is_empty());
         inner.close_connection().await;
     }
 
