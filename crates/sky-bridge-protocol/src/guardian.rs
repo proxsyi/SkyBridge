@@ -296,18 +296,20 @@ pub trait ConfirmResolver: Send + Sync {
 pub struct ConfirmScope {
     session: std::sync::Weak<crate::webrtc_peer::SessionInner>,
     epoch: u64,
+    input_epoch: u64,
     deadline: Instant,
 }
 
 impl ConfirmScope {
-    fn new(handle: &SessionHandle, epoch: u64, deadline: Instant) -> Self {
-        Self { session: Arc::downgrade(&handle.inner), epoch, deadline }
+    fn new(handle: &SessionHandle, epoch: u64, input_epoch: u64, deadline: Instant) -> Self {
+        Self { session: Arc::downgrade(&handle.inner), epoch, input_epoch, deadline }
     }
 
-    /// False once the turn is aborted, the session closes or the wait expires.
+    /// Invalidated by input interference, abort, session closure or expiry.
     pub fn is_live(&self) -> bool {
-        self.session.upgrade().is_some_and(|session| session.turn_is_live(self.epoch))
-            && Instant::now() < self.deadline
+        self.session.upgrade().is_some_and(|session| {
+            session.turn_is_live(self.epoch) && session.input_epoch() == self.input_epoch
+        }) && Instant::now() < self.deadline
     }
 }
 
@@ -427,6 +429,8 @@ pub(crate) async fn check(
     confirm: Option<&dyn ConfirmResolver>,
     commands: &[CommandPayload],
 ) -> Result<()> {
+    // Input interference can precede turn cancellation, including during review.
+    let input_epoch = handle.inner.input_epoch();
     // A single owner pairs the wire events even if the caller drops its future.
     // It has no commands and cannot authorize or dispatch anything itself.
     let (started, ready) = tokio::sync::oneshot::channel();
@@ -480,7 +484,7 @@ pub(crate) async fn check(
                 // One deadline for both this wait and the resolver's scope,
                 // capped by the total so a late verdict cannot extend it.
                 let deadline = (Instant::now() + phase_limit).min(start + total_limit);
-                let scope = ConfirmScope::new(handle, epoch, deadline);
+                let scope = ConfirmScope::new(handle, epoch, input_epoch, deadline);
                 tokio::select! {
                     biased;
                     _ = handle.inner.wait_for_turn_end(epoch) => "cancelled",
@@ -506,7 +510,9 @@ pub(crate) async fn check(
         resolved == "allow" && (outcome == "allow" || outcome == "confirm"),
         "Guardian: {outcome}"
     );
-    ensure!(handle.inner.abort_epoch() == epoch, "Guardian: epoch advanced");
+    // The safety-finished write may have yielded after the resolver returned.
+    ensure!(handle.inner.turn_is_live(epoch), "Guardian: turn ended");
+    ensure!(handle.inner.input_epoch() == input_epoch, "Guardian: input changed");
     Ok(())
 }
 
