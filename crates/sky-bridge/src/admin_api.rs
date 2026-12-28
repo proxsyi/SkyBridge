@@ -797,9 +797,9 @@ async fn handle_capabilities_status(
     let (model, reason, configured) = match subject {
         Ok(profile) => match profile.agent_config(None, None) {
             Ok(cfg) => (
-                Some(cfg.cua_model),
+                Some(cfg.cua_model.clone()),
                 None,
-                Some(model_check::ProviderCapabilities::configured(cfg.provider)),
+                Some(model_check::ProviderCapabilities::for_config(&cfg)),
             ),
             Err(err) => (None, Some(err.to_string()), None),
         },

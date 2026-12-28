@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report the selected Realtime adapter in capability status even before the first model check.
+
 - Stop Realtime commands and Guardian decisions from responses that start with contradictory status information. An explicit creation status must be `in_progress`.
 
 - Reject Realtime completions with conflicting or unknown response IDs so a later answer cannot override an ambiguous failure.
