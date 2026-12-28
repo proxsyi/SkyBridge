@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move opt-in DataChannel metadata writes off the peer path. A full queue ends that session’s capture with a warning; queued rows can be lost at process exit. Existing files are never reopened for append.
+
 - Show Guardian configuration for the selected managed model profile separately from the saved preference in Mac Settings.
 
 - Never forward the Mac menu’s stop request to a redirect destination.
