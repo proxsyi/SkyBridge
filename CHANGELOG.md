@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop managed HTTP and Realtime model sessions from the Mac menu without speech. New managed sessions stay blocked until the bridge daemon restarts. This does not stop external servers, change routing or undo actions already sent.
+
 - Avoid retaining a full oversized command line in the compact history summary.
 
 - Show cumulative local gateway bytes sent and received in bridge resource diagnostics.

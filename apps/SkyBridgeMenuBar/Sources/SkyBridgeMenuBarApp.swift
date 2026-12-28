@@ -26,6 +26,7 @@ struct BridgeStatusResponse: Codable {
     let upstream_url: String
     let upstream_scheme: String
     let upstream_healthy: Bool
+    let profile_stopped: Bool?
     let upstream_rtt_ms: Double?
     let upstream_error: String?
     let presets: [BridgePreset]
@@ -388,6 +389,7 @@ final class BridgeViewModel: ObservableObject {
         guard bridgeOnline, let st = status else {
             return "point.3.connected.trianglepath.dotted"
         }
+        if st.profile_stopped == true { return "stop.circle.fill" }
         if needsFirstTimeBootstrap(st) || (st.mode == "custom" && !st.customRouteReady) {
             return "exclamationmark.shield.fill"
         }
@@ -409,6 +411,29 @@ final class BridgeViewModel: ObservableObject {
             return apiCount
         }
         return trajectoryStore.sessions.count
+    }
+
+    func stopProfiles() async {
+        let failure = "Stop not confirmed. End the session in Skydive."
+        guard let url = URL(string: "\(adminBaseURL)/admin/v1/profile-stop"),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(url.host?.lowercased() ?? "")
+        else { bannerMessage = failure; return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 2
+        request.setValue("1", forHTTPHeaderField: "X-SkyBridge-Stop")
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 202 else {
+                bannerMessage = failure
+                return
+            }
+            bannerMessage = "Stop requested. Actions already sent may still finish."
+            await refreshStatus()
+        } catch {
+            bannerMessage = failure
+        }
     }
 
     func refreshStatus() async {
@@ -1079,6 +1104,21 @@ struct BridgePopoverView: View {
                 customEndpointCard(st: st)
             }
 
+            if !vm.bridgeOnline || vm.status?.profile_stopped != nil {
+                if vm.bridgeOnline && vm.status?.profile_stopped == true {
+                    Label("Model sessions blocked until the bridge daemon restarts.", systemImage: "stop.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else {
+                    Button(role: .destructive) {
+                        Task { await vm.stopProfiles() }
+                    } label: {
+                        Label("Stop All Bridge Model Sessions", systemImage: "stop.circle.fill")
+                    }
+                    .help("Disconnect managed sessions and block new ones until the bridge daemon restarts. Does not stop passthrough servers.")
+                }
+            }
+
             trajectoryLauncherCard
 
             if let msg = vm.bannerMessage {
@@ -1138,11 +1178,13 @@ struct BridgePopoverView: View {
     private func vpnHeroSwitchCard(st: BridgeStatusResponse) -> some View {
         let isCustomOn = (st.mode == "custom")
         let title: String = {
+            if st.profile_stopped == true { return "Model Sessions Blocked" }
             if !isCustomOn { return "Official OpenAI Direct" }
             if !st.customRouteReady { return "Routing inactive" }
             return "Custom Server Active"
         }()
         let pillText: String = {
+            if st.profile_stopped == true { return "Stopped" }
             if !isCustomOn { return "OFF" }
             if vm.needsFirstTimeBootstrap(st) { return "Setup" }
             if !st.customRouteReady {
@@ -1156,6 +1198,7 @@ struct BridgePopoverView: View {
             return "Waiting"
         }()
         let pillColor: Color = {
+            if st.profile_stopped == true { return .red }
             if !isCustomOn { return .secondary }
             return st.customRouteReady && st.upstream_healthy ? .green : .orange
         }()

@@ -42,7 +42,14 @@ impl DynamicUpstreamTarget {
 
     pub fn switch(&mut self, mode: BridgeRoutingMode, upstream_url: String) {
         if self.mode != mode || self.upstream_url != upstream_url {
-            std::mem::take(&mut self.generation).retire();
+            // A retired *current* generation is a manual stop. Keep it latched
+            // across switches, including one already waiting on discovery.
+            let previous = std::mem::take(&mut self.generation);
+            if previous.retired() {
+                self.generation.retire();
+            } else {
+                previous.retire();
+            }
         }
         self.mode = mode;
         self.upstream_url = upstream_url;
@@ -155,6 +162,9 @@ async fn handle_dynamic_signaling(
 
     if let Some(profile) = crate::profile_adapter::Profile::parse(&upstream_url) {
         use tower::ServiceExt;
+        if generation.retired() {
+            return StatusCode::LOCKED.into_response();
+        }
         if profile.verify().await.is_err() {
             return (StatusCode::SERVICE_UNAVAILABLE, "Profile model unavailable").into_response();
         }
@@ -163,7 +173,7 @@ async fn handle_dynamic_signaling(
         };
         {
             let current = state.target.read().unwrap();
-            if current.mode != BridgeRoutingMode::Custom || !Arc::ptr_eq(&current.generation, &generation) {
+            if current.mode != BridgeRoutingMode::Custom || generation.retired() || !Arc::ptr_eq(&current.generation, &generation) {
                 return StatusCode::CONFLICT.into_response();
             }
         }
