@@ -254,6 +254,46 @@ async fn realtime_rejects_a_frame_retired_during_handshake() {
 }
 
 #[tokio::test]
+async fn realtime_rejects_contradictory_output() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+        ]);
+        let config = AgentServerConfig::from_cli(args).unwrap();
+        let mut outcomes = Vec::new();
+        for id in ["start", "chunk", "tail"] {
+            let client = CuaClient::new(&config).unwrap();
+            let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = &mut tokio_tungstenite::accept_async(stream).await.unwrap();
+            let tag = expect_create(ws, &listener, "one").await;
+            let text = if id == "tail" { "press a" } else { "press a\n" };
+            let mut start = created(id, &tag);
+            let mut chunk = delta(id, text);
+            let mut end = done(id, &tag, "completed", text);
+            match id {
+                "start" => start["response"]["error"] = json!({"message":"private"}),
+                "chunk" => chunk["error"] = json!({"message":"private"}),
+                _ => end["response"]["output"][0]["content"][0]["refusal"] = json!("private"),
+            }
+            send(ws, start).await;
+            send(ws, chunk).await;
+            send(ws, end).await;
+            let result = turn.await.unwrap();
+            let mut delivered_line = false;
+            while let Some(delta) = deltas.recv().await {
+                delivered_line |= delta.contains('\n');
+            }
+            outcomes.push((result.is_err(), delivered_line));
+        }
+        assert_eq!(outcomes, [(true, false); 3]);
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn realtime_text_finality_rejects_a_late_command() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject Realtime commands carried by error-marked text events and do not finish a turn on contradictory refusal or error metadata. Commands already sent cannot be undone.
+
 - Stop Realtime requests and block pending Guardian reviews on provider errors that cite an unissued cancellation ID. A late error for a real cancellation still leaves other responses running.
 
 - Give Realtime up to five seconds at default settings to replace a screen invalidated during connection setup. A brief video gap no longer ends the task immediately. No request is replayed.
