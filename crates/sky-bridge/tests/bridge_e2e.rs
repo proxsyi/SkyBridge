@@ -395,6 +395,16 @@ async fn capability_check_is_on_demand_and_cached_through_a_configured_model_pro
         .unwrap();
     let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
 
+    let status: Value = http_client
+        .get(format!("http://{}/admin/v1/status", daemon.admin_addr))
+        .send().await.unwrap().json().await.unwrap();
+    let expected = match std::env::var_os("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
+        None => "off",
+        Some(value) if value == format!("http://{mock_addr}/p/demo/v1").as_str() => "configured",
+        Some(_) => "invalid",
+    };
+    assert_eq!(status["guardian_profile"], expected);
+
     let status0: Value = http_client
         .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
         .send()

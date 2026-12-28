@@ -90,6 +90,8 @@ The model must check focus and visible tabs first. The bridge limits input, not 
 
 ## Optional Guardian
 
+Settings shows the bridge daemon’s Guardian configuration separately from the saved preference. For managed profiles, `GET /admin/v1/status` reports `guardian_profile`: `off` (unset), `configured` (exact match), or `invalid` (session startup blocked). Other routes return `null`. This is not a reviewer health check, proof of consent or an indication that sessions can start while manually stopped. The preference alone never enables model calls.
+
 The setup and reply format below are for HTTP endpoints. For `ws://` or `wss://`, see [Guardian over Realtime](#guardian-over-realtime) for the differences.
 
 Guardian is **off by default**. To enable it for every session of the standalone `openai-compatible` agent, add both CLI flags to the example above:

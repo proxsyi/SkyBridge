@@ -27,6 +27,7 @@ struct BridgeStatusResponse: Codable {
     let upstream_scheme: String
     let upstream_healthy: Bool
     let profile_stopped: Bool?
+    let guardian_profile: String?
     let upstream_rtt_ms: Double?
     let upstream_error: String?
     let presets: [BridgePreset]
@@ -1030,6 +1031,19 @@ private struct BridgeSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {
+                if vm.bridgeOnline, let status = vm.status {
+                    switch status.guardian_profile {
+                    case "configured":
+                        Text("Guardian configured for this model profile.")
+                    case "off":
+                        Text("Guardian is off for this model profile.")
+                    case "invalid":
+                        Text("Guardian settings don’t match this profile. New sessions are blocked.")
+                            .foregroundStyle(.red)
+                    default:
+                        Text("Guardian status unavailable for this connection.")
+                    }
+                }
                 Toggle("Guardian preference", isOn: Binding(
                     get: { aiChecks.preferences?.guardian ?? false },
                     set: { aiChecks.save(enabled: $0, adminBaseURL: vm.adminBaseURL) }
