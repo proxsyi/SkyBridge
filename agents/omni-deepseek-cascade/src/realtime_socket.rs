@@ -5,6 +5,7 @@
 //! reasons are fixed strings, so provider text, URLs and keys never reach a log.
 
 use crate::config::SecretApiKey;
+use crate::realtime_wire::rejected;
 use anyhow::{anyhow, bail, Result};
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
@@ -453,7 +454,16 @@ impl Session {
     fn event(&mut self, text: &str) -> Result<(), Failure> {
         let event: Value = serde_json::from_str(text).map_err(|_| MALFORMED)?;
         match event["type"].as_str() {
-            Some("response.created") => self.created(&event["response"]),
+            Some("response.created") => {
+                let response = &event["response"];
+                self.created(response)?;
+                if rejected(&event) || rejected(response) {
+                    // Bind first so the cancellation targets only this response.
+                    let tag = response["metadata"]["turn"].as_str().ok_or(MALFORMED)?;
+                    return self.fail(tag, REJECTED);
+                }
+                Ok(())
+            }
             Some(kind @ ("response.output_text.delta" | "response.output_text.done")) => {
                 let ends = kind == "response.output_text.done";
                 let field = if ends { "text" } else { "delta" };
@@ -463,6 +473,9 @@ impl Session {
                 };
                 let entry = self.active.get_mut(&tag).ok_or(AMBIGUOUS)?;
                 if entry.events.is_none() { return Ok(()); }
+                if rejected(&event) {
+                    return self.fail(&tag, REJECTED);
+                }
                 let (Some(item), Some(id)) =
                     (valid_id(&event["item_id"]), valid_id(&event["event_id"]))
                 else {
@@ -501,7 +514,9 @@ impl Session {
                         final_item.and_then(valid_id) != Some(item)
                             && event["response"]["status"] == "completed"
                     });
-                    if mismatched {
+                    if rejected(&event) || rejected(&event["response"]) {
+                        let _ = entry.shared.failure.set(REJECTED);
+                    } else if mismatched {
                         let _ = entry.shared.failure.set(MALFORMED);
                     } else if !entry.offer(text.len(), event) {
                         let _ = entry.shared.failure.set(OVERFLOW);

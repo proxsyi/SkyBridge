@@ -127,7 +127,6 @@ impl Reviewer {
         let mut text_done = false;
         loop {
             let event = feed.recv().await?;
-            ensure!(event["error"].is_null() && event["refusal"].is_null());
             match event["type"].as_str() {
                 Some("response.output_text.delta") => {
                     let delta = event["delta"].as_str().context("review delta has no text")?;
@@ -142,17 +141,7 @@ impl Reviewer {
                     // Also requires completed status and exactly this text.
                     realtime_wire::validate_output(&event, &text)?;
                     let response = &event["response"];
-                    let message = &response["output"][0];
                     ensure!(response["model"].as_str() == Some(self.model.as_str()));
-                    ensure!(
-                        response["error"].is_null()
-                            && response["refusal"].is_null()
-                            && message["error"].is_null()
-                            && message["content"][0]["error"].is_null()
-                            && response["status_details"].is_null()
-                            && message["refusal"].is_null()
-                            && message["content"][0]["refusal"].is_null()
-                    );
                     return parse_verdict(&text);
                 }
                 _ => bail!("unexpected review event"),

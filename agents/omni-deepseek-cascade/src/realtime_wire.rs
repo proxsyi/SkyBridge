@@ -59,6 +59,10 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
     Ok(event)
 }
 
+pub(crate) fn rejected(value: &Value) -> bool {
+    !value["error"].is_null() || !value["refusal"].is_null()
+}
+
 /// Check that a completed `response.done` holds one assistant text message, and that its text
 /// is exactly what the deltas added up to.
 pub(crate) fn validate_output(event: &Value, accumulated: &str) -> Result<()> {
@@ -90,6 +94,9 @@ pub(crate) fn validate_output(event: &Value, accumulated: &str) -> Result<()> {
     else {
         bail!("realtime output message does not have exactly one content part");
     };
+    if rejected(message) || rejected(part) || !response["status_details"].is_null() {
+        bail!("realtime output contains an error or refusal");
+    }
     if !is(part, "type", "output_text") {
         bail!("realtime output content part is not text");
     }
