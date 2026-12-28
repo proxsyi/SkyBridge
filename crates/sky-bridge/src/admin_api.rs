@@ -18,6 +18,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sky_bridge_agent_server::model_check;
+use sky_bridge_protocol::webrtc_peer::{channel_capture_status, set_channel_capture};
 use sky_bridge_protocol::RunningSplitProxy;
 use sky_bridge_server_kit::{unix_now_ms, ResourceSample, ResourceSampler};
 use std::collections::HashSet;
@@ -248,6 +249,10 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
         .route(
             "/admin/v1/ai-checks",
             get(handle_get_ai_checks).post(handle_set_ai_check),
+        )
+        .route(
+            "/admin/v1/channel-capture",
+            get(handle_get_channel_capture).post(handle_set_channel_capture),
         )
         .route("/admin/v1/capabilities", get(handle_capabilities_status))
         .route("/admin/v1/capabilities/check", post(handle_capabilities_check))
@@ -615,6 +620,66 @@ fn parse_json_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> 
     serde_json::from_slice(bytes).ok()
 }
 
+/// Accept a settings change only from a local, non-browser JSON request.
+fn parse_local_update<T: serde::de::DeserializeOwned>(
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+    invalid: &'static str,
+) -> Result<T, (StatusCode, &'static str)> {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+        return Err((StatusCode::FORBIDDEN, "Local app requests only."));
+    }
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json.",
+        ));
+    }
+    body.ok()
+        .and_then(|bytes| parse_json_object(&bytes))
+        .ok_or((StatusCode::BAD_REQUEST, invalid))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelCaptureUpdate {
+    recording: bool,
+}
+
+async fn handle_get_channel_capture(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+        return settings_error(StatusCode::FORBIDDEN, "Local app requests only.");
+    }
+    Json(channel_capture_status()).into_response()
+}
+
+/// The directory can only be set at launch, so a request can never choose where files go.
+async fn handle_set_channel_capture(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let update: ChannelCaptureUpdate =
+        match parse_local_update(peer, &headers, body, "Invalid capture request.") {
+            Ok(update) => update,
+            Err((status, message)) => return settings_error(status, message),
+        };
+    if update.recording && !channel_capture_status().available {
+        return settings_error(StatusCode::CONFLICT, "No capture directory was set at launch.");
+    }
+    set_channel_capture(update.recording);
+    Json(channel_capture_status()).into_response()
+}
+
 impl AiCheckPreferences {
     fn path(config_path: &Path) -> PathBuf {
         config_path.with_file_name("ai-checks.json")
@@ -655,7 +720,7 @@ impl AiCheckPreferences {
     }
 }
 
-fn ai_checks_error(status: StatusCode, message: &'static str) -> Response {
+fn settings_error(status: StatusCode, message: &'static str) -> Response {
     (status, Json(json!({ "ok": false, "error": message }))).into_response()
 }
 
@@ -665,14 +730,14 @@ async fn handle_get_ai_checks(
     headers: HeaderMap,
 ) -> Response {
     if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
-        return ai_checks_error(StatusCode::FORBIDDEN, "Local app requests only.");
+        return settings_error(StatusCode::FORBIDDEN, "Local app requests only.");
     }
     let _guard = state.persisted.lock().await;
     match AiCheckPreferences::load(&AiCheckPreferences::path(&state.config_path)) {
         Ok(preferences) => Json(preferences).into_response(),
         Err(err) => {
             warn!(kind = ?err.kind(), "could not read AI check preferences");
-            ai_checks_error(
+            settings_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "AI check preferences could not be read.",
             )
@@ -686,26 +751,11 @@ async fn handle_set_ai_check(
     headers: HeaderMap,
     body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
-    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
-        return ai_checks_error(StatusCode::FORBIDDEN, "Local app requests only.");
-    }
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
-        return ai_checks_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Content-Type must be application/json.",
-        );
-    }
-    let Some(update) = body
-        .ok()
-        .and_then(|bytes| parse_json_object::<AiCheckUpdate>(&bytes))
-    else {
-        return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request.");
-    };
+    let update: AiCheckUpdate =
+        match parse_local_update(peer, &headers, body, "Invalid AI check request.") {
+            Ok(update) => update,
+            Err((status, message)) => return settings_error(status, message),
+        };
 
     // The config lock covers the whole read, change and write.
     let _guard = state.persisted.lock().await;
@@ -714,7 +764,7 @@ async fn handle_set_ai_check(
         Ok(preferences) => preferences,
         Err(err) => {
             warn!(kind = ?err.kind(), "could not read AI check preferences");
-            return ai_checks_error(
+            return settings_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "AI check preferences could not be read.",
             );
@@ -722,12 +772,12 @@ async fn handle_set_ai_check(
     };
     // Preserve the legacy fields on disk and in responses for older clients.
     if update.role != "guardian" {
-        return ai_checks_error(StatusCode::BAD_REQUEST, "Invalid AI check request.");
+        return settings_error(StatusCode::BAD_REQUEST, "Invalid AI check request.");
     }
     preferences.guardian = update.enabled;
     if let Err(err) = preferences.save(&path) {
         warn!(kind = ?err.kind(), "could not save AI check preferences");
-        return ai_checks_error(
+        return settings_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "AI check preferences could not be saved.",
         );

@@ -415,17 +415,6 @@ final class BridgeViewModel: ObservableObject {
     }
 
     func stopProfiles() async {
-        final class RejectRedirects: NSObject, URLSessionTaskDelegate {
-            func urlSession(
-                _ session: URLSession, task: URLSessionTask,
-                willPerformHTTPRedirection response: HTTPURLResponse,
-                newRequest request: URLRequest,
-                completionHandler: @escaping @Sendable (URLRequest?) -> Void
-            ) {
-                completionHandler(nil)
-            }
-        }
-
         let failure = "Stop not confirmed. End the session in Skydive."
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/profile-stop"),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -991,9 +980,100 @@ private final class AIChecksModel: ObservableObject {
     }
 }
 
+/// Keeps local control requests from being forwarded to another destination.
+private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+private struct ChannelCaptureStatus: Decodable {
+    let available: Bool
+    let recording: Bool
+    let files: Int
+    let incomplete: Bool
+}
+
+private struct ChannelCaptureUpdate: Encodable {
+    let recording: Bool
+}
+
+/// Shows what the bridge reports. A change counts only once the bridge confirms it.
+@MainActor
+private final class ChannelCaptureModel: ObservableObject {
+    @Published private(set) var status: ChannelCaptureStatus?
+    @Published private(set) var isChanging = false
+    @Published private(set) var failure: String?
+
+    private var generation = 0
+
+    func refresh(adminBaseURL: String) async {
+        guard !isChanging else { return }
+        generation += 1
+        let current = generation
+        let loaded = await Self.request(adminBaseURL: adminBaseURL)
+        // A change made meanwhile has the newer answer.
+        guard current == generation, !Task.isCancelled else { return }
+        status = loaded
+        // The reported state now answers whether the last change took effect.
+        if loaded != nil { failure = nil }
+    }
+
+    func set(recording: Bool, adminBaseURL: String) {
+        guard !isChanging else { return }
+        isChanging = true
+        failure = nil
+        generation += 1
+        Task {
+            let confirmed = await Self.request(
+                adminBaseURL: adminBaseURL,
+                update: ChannelCaptureUpdate(recording: recording)
+            )
+            status = confirmed
+            if confirmed?.recording != recording {
+                failure = recording
+                    ? "Start not confirmed."
+                    : "Stop not confirmed. Recording may still be on."
+            }
+            isChanging = false
+        }
+    }
+
+    private static func request(
+        adminBaseURL: String,
+        update: ChannelCaptureUpdate? = nil
+    ) async -> ChannelCaptureStatus? {
+        guard let url = URL(string: "\(adminBaseURL)/admin/v1/channel-capture"),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(url.host?.lowercased() ?? "")
+        else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 2
+        do {
+            if let update {
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONEncoder().encode(update)
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req, delegate: RejectRedirects())
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try JSONDecoder().decode(ChannelCaptureStatus.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+}
+
 private struct BridgeSettingsView: View {
     @ObservedObject var vm: BridgeViewModel
     @StateObject private var aiChecks = AIChecksModel()
+    @StateObject private var channelCapture = ChannelCaptureModel()
     @AppStorage("DisableLocalSpeech") private var speechDisabled = false
     @State private var loginError: String?
 
@@ -1068,6 +1148,46 @@ private struct BridgeSettingsView: View {
                 Text("This saves a preference only. It does not turn on review or change your active profile.")
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Section {
+                HStack {
+                    if let capture = channelCapture.status {
+                        if !capture.available {
+                            Text("Off. No recording folder was set at launch.")
+                        } else if capture.recording {
+                            Text("Recording. Session files: \(capture.files)")
+                        } else {
+                            Text("Stopped. Session files: \(capture.files)")
+                        }
+                    } else {
+                        Text("Recording status unavailable.")
+                    }
+                    Spacer()
+                    // Stop stays available while the status is unknown.
+                    if let capture = channelCapture.status, !capture.recording {
+                        Button("Start") {
+                            channelCapture.set(recording: true, adminBaseURL: vm.adminBaseURL)
+                        }
+                        .disabled(!capture.available || channelCapture.isChanging)
+                    } else {
+                        Button("Stop") {
+                            channelCapture.set(recording: false, adminBaseURL: vm.adminBaseURL)
+                        }
+                        .disabled(channelCapture.isChanging)
+                    }
+                }
+                if channelCapture.status?.incomplete == true {
+                    Text("Some sessions were not fully recorded. Check the bridge log.")
+                        .font(.callout)
+                }
+                if let failure = channelCapture.failure {
+                    Text(failure).foregroundStyle(.red).font(.callout)
+                }
+            } header: {
+                Text("Channel inspection")
+            } footer: {
+                Text("Records event types, sizes and times on this Mac, not message content. Only model profile sessions run by this bridge are covered, not external servers. Start applies to new sessions. Stop ends recording for open sessions, and they do not resume. To allow recording, launch the bridge with SKY_BRIDGE_CHANNEL_METADATA_DIR set to a private folder. While it is set, recording is on each time the bridge starts.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440, height: 580)
@@ -1078,6 +1198,13 @@ private struct BridgeSettingsView: View {
         // Loads on open, and again whenever the bridge goes offline or returns.
         .task(id: vm.bridgeOnline) {
             await aiChecks.load(adminBaseURL: vm.adminBaseURL)
+        }
+        // Recording can fail or restart with the bridge while this window is open.
+        .task(id: vm.bridgeOnline) {
+            while !Task.isCancelled {
+                await channelCapture.refresh(adminBaseURL: vm.adminBaseURL)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
         }
     }
 
