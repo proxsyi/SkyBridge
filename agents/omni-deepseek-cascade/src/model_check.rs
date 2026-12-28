@@ -91,6 +91,11 @@ impl ProviderCapabilities {
         Self::for_adapter(provider, provider.cua_wire_protocol())
     }
 
+    /// Use the session endpoint, not just the provider's default transport.
+    pub fn for_config(config: &AgentServerConfig) -> Self {
+        Self::for_adapter(config.provider, config.wire_protocol())
+    }
+
     fn for_adapter(provider: ProviderId, adapter: CuaWireProtocol) -> Self {
         match adapter {
             CuaWireProtocol::OpenAiCompat | CuaWireProtocol::Realtime | CuaWireProtocol::AnthropicMessages => Self {
@@ -162,7 +167,7 @@ pub async fn check_model_with_capabilities(config: &AgentServerConfig) -> Result
         vision: vision.0,
         output_streaming: streaming.0,
         actions: actions.0,
-        ..ProviderCapabilities::for_adapter(config.provider, config.wire_protocol())
+        ..ProviderCapabilities::for_config(config)
     };
     let passed = [&answers, &vision, &actions]
         .iter()
