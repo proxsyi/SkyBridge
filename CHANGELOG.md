@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Avoid retaining a full oversized command line in the compact history summary.
+
 - Show cumulative local gateway bytes sent and received in bridge resource diagnostics.
 
 - Report Guardian review and confirmation times separately without logging proposed actions.
