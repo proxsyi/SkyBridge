@@ -97,6 +97,7 @@ enum CommandOwner {
 
 pub(crate) struct SessionInner {
     pub(crate) session_id: String,
+    metadata: Option<ChannelCapture>,
     pub(crate) frames: FrameBuffer,
     pub(crate) dc: Arc<RTCDataChannel>,
     pub(crate) dc_open: AtomicBool,
@@ -178,6 +179,12 @@ pub fn parse_offer_video_ssrc(offer_sdp: &str) -> Option<u32> {
 pub(crate) struct TurnPreempted;
 
 impl SessionInner {
+    fn record_metadata(&self, direction: &'static str, raw: &str) {
+        if let Some(capture) = &self.metadata {
+            capture.record(direction, raw);
+        }
+    }
+
     /// Closes the connection and drops its callbacks. They hold this session, which holds the
     /// connection, so without this no session would ever leave memory.
     async fn close_connection(&self) {
@@ -272,7 +279,7 @@ impl SessionInner {
         if self.closed.load(Ordering::Acquire) {
             bail!("WebRTC session closed before event send");
         }
-        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        self.record_metadata("server_to_client", &json);
         self.write_text(json)
             .await
             .context("RTCDataChannel::send_text failed")
@@ -525,7 +532,7 @@ impl SessionInner {
             bytes = json.len(),
             "Outbound skydive-events computer.commands"
         );
-        dump_datachannel_wire(&self.session_id, "server_to_client", &json);
+        self.record_metadata("server_to_client", &json);
         // dc_send_lock serializes reservations through publication. Invalidate a
         // reused ID before the peer can see it; a failed or dropped write proves nothing.
         let ServerWireEvent::ComputerCommands { updates, .. } = &wire else {
@@ -1173,6 +1180,7 @@ pub async fn accept_webrtc_session(
     let initial_video_ssrc = parse_offer_video_ssrc(&offer_sdp).unwrap_or(0);
     let inner = Arc::new(SessionInner {
         session_id: session_id.clone(),
+        metadata: ChannelCapture::configured(&session_id),
         frames: FrameBuffer::new(),
         dc: Arc::clone(&dc),
         dc_open: AtomicBool::new(false),
@@ -1423,7 +1431,7 @@ async fn handle_datachannel_message(
     }
     let text = std::str::from_utf8(&msg.data)?;
     trace!(session_id = %inner.session_id, bytes = text.len(), "Inbound skydive-events frame");
-    dump_datachannel_wire(&inner.session_id, "client_to_server", text);
+    inner.record_metadata("client_to_server", text);
     let wire: ClientWireEvent = serde_json::from_str(text)
         .map_err(|_| anyhow!("invalid client DataChannel event"))?;
 
@@ -1717,42 +1725,98 @@ fn confirmed_press_stays_open_until_skipped_or_released() {
     assert_eq!(press, None);
 }
 
-fn dump_datachannel_wire(session_id: &str, direction: &'static str, raw_json: &str) {
-    use std::io::Write;
-    let Ok(dir) = std::env::var("SKY_BRIDGE_CHANNEL_METADATA_DIR") else {
-        return;
-    };
-    if dir.trim().is_empty() {
-        return;
+type MetadataSender = std::sync::mpsc::SyncSender<MetadataRow>;
+
+struct ChannelCapture {
+    target: Arc<MetadataTarget>,
+    sender: StdMutex<Option<MetadataSender>>,
+}
+
+struct MetadataTarget {
+    path: std::path::PathBuf,
+    file: OnceLock<std::io::Result<std::fs::File>>,
+    failed: AtomicBool,
+}
+
+struct MetadataRow {
+    target: Arc<MetadataTarget>,
+    line: Vec<u8>,
+}
+
+impl MetadataRow {
+    // One worker owns all file operations, including opening each session file.
+    fn append(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = self.target.file.get_or_init(|| {
+            let path = &self.target.path;
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.create_new(true).write(true).open(path)
+        }).as_ref().map_err(|err| err.kind())?;
+        file.write_all(&self.line)
     }
-    let ts_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64;
-    let Ok(mut line) = serde_json::to_vec(&channel_metadata(ts_us, direction, raw_json)) else {
-        return;
-    };
-    line.push(b'\n');
-    let dir = std::path::Path::new(&dir);
-    if std::fs::create_dir_all(dir).is_err() {
-        warn!("Cannot create channel metadata directory");
-        return;
+}
+
+impl ChannelCapture {
+    fn configured(session_id: &str) -> Option<Self> {
+        let dir = std::env::var("SKY_BRIDGE_CHANNEL_METADATA_DIR").ok()?;
+        if dir.trim().is_empty() {
+            return None;
+        }
+        static WRITER: OnceLock<Option<MetadataSender>> = OnceLock::new();
+        let sender = WRITER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<MetadataRow>(256);
+            let started = std::thread::Builder::new().name("channel-metadata".into()).spawn(move || {
+                for row in rx {
+                    if !row.target.failed.load(Ordering::Acquire) && row.append().is_err() {
+                        row.target.failed.store(true, Ordering::Release);
+                        warn!("Channel metadata write failed; session capture stopped");
+                    }
+                }
+            });
+            if started.is_err() {
+                warn!("Cannot start channel metadata writer");
+                return None;
+            }
+            Some(tx)
+        }).as_ref()?;
+        Some(Self::new(dir.as_ref(), session_id, sender.clone()))
     }
-    // Session IDs are locally generated, not taken from the peer's offer.
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+
+    fn new(dir: &std::path::Path, session_id: &str, sender: MetadataSender) -> Self {
+        Self {
+            target: Arc::new(MetadataTarget {
+                path: dir.join(format!("channel_metadata_{session_id}.jsonl")),
+                file: OnceLock::new(),
+                failed: AtomicBool::new(false),
+            }),
+            sender: StdMutex::new(Some(sender)),
+        }
     }
-    if options
-        .create(true)
-        .append(true)
-        .open(dir.join(format!("channel_metadata_{session_id}.jsonl")))
-        .and_then(|mut file| file.write_all(&line))
-        .is_err()
-    {
-        warn!("Cannot append channel metadata");
+
+    fn record(&self, direction: &'static str, raw_json: &str) {
+        if self.target.failed.load(Ordering::Acquire) || self.sender.lock().unwrap().is_none() {
+            return;
+        }
+        let ts_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+        let Ok(mut line) = serde_json::to_vec(&channel_metadata(ts_us, direction, raw_json)) else {
+            return;
+        };
+        line.push(b'\n');
+        // Serialize admission only. Stop on overflow rather than silently pairing
+        // later replies across a hole. Already queued rows can still drain.
+        let mut sender = self.sender.lock().unwrap();
+        let Some(tx) = sender.as_ref() else { return };
+        if tx.try_send(MetadataRow { target: self.target.clone(), line }).is_err() {
+            *sender = None;
+            drop(sender);
+            warn!("Channel metadata queue unavailable; session capture stopped");
+        }
     }
 }
 
@@ -1948,7 +2012,7 @@ async fn close_with_notice(
                     frame_token_totals: None,
                 };
                 if let Ok(json) = serde_json::to_string(&event) {
-                    dump_datachannel_wire(&inner.session_id, "server_to_client", &json);
+                    inner.record_metadata("server_to_client", &json);
                     let _ = inner.dc.send_text(json).await;
                 }
             };
@@ -1966,6 +2030,26 @@ async fn close_with_notice(
 #[cfg(test)]
 mod channel_capture_tests {
     use super::*;
+
+    #[test]
+    fn stalled_writer_keeps_only_the_redacted_prefix() {
+        let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let capture = ChannelCapture::new(&dir, "local", tx);
+        let private = r#"{"type":"input.text.append","text":"secret"}"#;
+        capture.record("client_to_server", private);
+        capture.record("client_to_server", "overflow");
+        let row = rx.try_recv().unwrap();
+        assert!(!dir.exists());
+        assert!(!std::str::from_utf8(&row.line).unwrap().contains("secret"));
+        capture.record("client_to_server", "later");
+        assert!(rx.try_recv().is_err());
+        row.append().unwrap();
+        let bytes = std::fs::read(dir.join("channel_metadata_local.jsonl")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved, channel_metadata(saved["ts_unix_us"].as_u64().unwrap(), "client_to_server", private));
+    }
 
     #[test]
     fn typed_input_is_metadata_only() {
@@ -2071,6 +2155,7 @@ mod session_end_tests {
         let dc = pc.create_data_channel("test", None).await.unwrap();
         let inner = Arc::new(SessionInner {
             session_id: "test".into(),
+            metadata: None,
             frames: FrameBuffer::new(),
             dc,
             dc_open: AtomicBool::new(true),
