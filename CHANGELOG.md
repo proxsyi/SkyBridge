@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop Realtime commands and Guardian decisions from responses that start with contradictory status information. An explicit creation status must be `in_progress`.
+
 - Reject Realtime completions with conflicting or unknown response IDs so a later answer cannot override an ambiguous failure.
 
 - Reject Anthropic stream events marked with errors or refusals before forwarding commands or accepting completion.

@@ -457,7 +457,13 @@ impl Session {
             Some("response.created") => {
                 let response = &event["response"];
                 self.created(response)?;
-                if rejected(&event) || rejected(response) {
+                // Some compatible servers omit status, but an explicit terminal
+                // state cannot start a stream of executable text.
+                if rejected(&event)
+                    || rejected(response)
+                    || response.get("status").is_some_and(|status| status != "in_progress")
+                    || !response["status_details"].is_null()
+                {
                     // Bind first so the cancellation targets only this response.
                     let tag = response["metadata"]["turn"].as_str().ok_or(MALFORMED)?;
                     return self.fail(tag, REJECTED);

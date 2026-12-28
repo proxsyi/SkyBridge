@@ -266,7 +266,7 @@ async fn realtime_rejects_contradictory_output() {
         ]);
         let config = AgentServerConfig::from_cli(args).unwrap();
         let mut outcomes = Vec::new();
-        for id in ["start", "chunk", "tail"] {
+        for id in ["start", "chunk", "tail", "failed", "cancelled", "details"] {
             let client = CuaClient::new(&config).unwrap();
             let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
             let (stream, _) = listener.accept().await.unwrap();
@@ -277,6 +277,8 @@ async fn realtime_rejects_contradictory_output() {
             let mut chunk = delta(id, text);
             let mut end = done(id, &tag, "completed", text);
             match id {
+                "failed" | "cancelled" => start["response"]["status"] = json!(id),
+                "details" => start["response"]["status_details"] = json!({"type":"failed"}),
                 "start" => start["response"]["error"] = json!({"message":"private"}),
                 "chunk" => chunk["error"] = json!({"message":"private"}),
                 _ => end["response"]["output"][0]["content"][0]["refusal"] = json!("private"),
@@ -291,7 +293,7 @@ async fn realtime_rejects_contradictory_output() {
             }
             outcomes.push((result.is_err(), delivered_line));
         }
-        assert_eq!(outcomes, [(true, false); 3]);
+        assert_eq!(outcomes, [(true, false); 6]);
     }).await.unwrap();
 }
 
