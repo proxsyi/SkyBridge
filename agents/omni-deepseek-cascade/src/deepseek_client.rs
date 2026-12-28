@@ -67,6 +67,7 @@ pub struct DeepSeekCuaClient {
     api_key: SecretApiKey,
     model: String,
     vendor: OpenAiCompatVendor,
+    profile_reasoning_off: bool,
     /// Set while OpenRouter says the model cannot run without reasoning.
     reasoning_required: Arc<AtomicBool>,
 }
@@ -96,6 +97,18 @@ impl DeepSeekCuaClient {
         model: String,
         vendor: OpenAiCompatVendor,
     ) -> Result<Self> {
+        let selected = std::env::var("SKY_BRIDGE_REASONING_OFF_ENDPOINT").ok();
+        Self::with_profile_options(endpoint_url, api_key, model, vendor, selected.as_deref())
+    }
+
+    fn with_profile_options(
+        endpoint_url: String,
+        api_key: SecretApiKey,
+        model: String,
+        vendor: OpenAiCompatVendor,
+        selected: Option<&str>,
+    ) -> Result<Self> {
+        let profile_reasoning_off = !endpoint_url.is_empty() && selected == Some(endpoint_url.as_str());
         let http = reqwest::Client::builder()
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
@@ -112,6 +125,7 @@ impl DeepSeekCuaClient {
             api_key,
             model,
             vendor,
+            profile_reasoning_off,
             reasoning_required: Arc::default(),
         })
     }
@@ -201,6 +215,9 @@ impl DeepSeekCuaClient {
             }
             OpenAiCompatVendor::OpenAi | OpenAiCompatVendor::Gemini => {
                 body["stream_options"] = json!({ "include_usage": true });
+            }
+            OpenAiCompatVendor::Generic if self.profile_reasoning_off && !enable_thinking => {
+                body["model_options"] = json!({"reasoning": {"enabled": false}});
             }
             OpenAiCompatVendor::Generic => {}
         }
@@ -623,6 +640,20 @@ mod tests {
     use crate::cua_client::FnDeltaSink;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn profile_reasoning_off_is_scoped_to_the_selected_http_endpoint() {
+        let endpoint = "http://127.0.0.1:9/p/test/v1/chat/completions";
+        let make = |selected| DeepSeekCuaClient::with_profile_options(
+            endpoint.into(), Default::default(), "test".into(), OpenAiCompatVendor::Generic, selected,
+        ).unwrap();
+        let other = make(Some("http://127.0.0.1:9/p/other/v1/chat/completions"));
+        assert!(other.build_request_body(Vec::new()).get("model_options").is_none());
+        let client = make(Some(endpoint));
+        let body = client.build_request_body(Vec::new());
+        assert_eq!(body["model_options"], json!({"reasoning":{"enabled":false}}));
+        assert!(client.build_request_body_with_thinking(Vec::new(), true).get("model_options").is_none());
+    }
 
     #[test]
     fn vision_envelope_preserves_http_image_storage() {

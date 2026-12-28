@@ -44,6 +44,8 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 **Where settings come from:** flags win over environment variables, which win over a `.env` file. Without `--env-file`, the server also reads `.env` from the current folder and the two folders above it, so an endpoint or model saved for another provider can apply here. Pass `--env-file` to use only the file you name. Exported environment variables still apply. The startup log shows the endpoint and model in use.
 
+**Optional reasoning control:** For a generic Chat Completions server that supports `model_options.reasoning.enabled`, set `SKY_BRIDGE_REASONING_OFF_ENDPOINT` to its exact resolved chat URL, including `/chat/completions`, before startup. Do not include credentials. The vision client sends `false` for turns with thinking off. Explicit high-effort turns leave the provider default alone. Unset, unmatched, vendor-specific and Realtime requests are unchanged. This does not configure Guardian or guarantee provider behavior.
+
 **API key:** `--api-key` and an exported `SKY_BRIDGE_API_KEY` (not one in a `.env` file) win over `OPENAI_COMPATIBLE_API_KEY`, which the `local` provider also uses. Unset `SKY_BRIDGE_API_KEY` if it belongs to another service. The old `CUA_MODEL` setting is ignored by this provider. The endpoint is logged without its query string, and query values of six or more bytes are removed from server error messages in their original and decoded forms. A separate API key is still safer than one in the URL.
 
 `auto` recognizes only some model families. If clicks land in the wrong place, set `pixels` or `norm1000` to match the model.
