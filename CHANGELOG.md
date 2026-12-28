@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Avoid rescanning earlier HTTP response text when measuring time to the first complete line.
+
 - Reject OpenAI-compatible HTTP chunks and whole replies marked with a refusal or nested error before forwarding their commands.
 
 - Reject Realtime commands carried by error-marked text events and do not finish a turn on contradictory refusal or error metadata. Commands already sent cannot be undone.

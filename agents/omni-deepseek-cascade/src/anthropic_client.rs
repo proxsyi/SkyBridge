@@ -401,7 +401,7 @@ where
                         }
                         telemetry.chunk_count += 1;
                         accumulated.push_str(text);
-                        if telemetry.first_line_ms.is_none() && accumulated.contains('\n') {
+                        if telemetry.first_line_ms.is_none() && text.contains('\n') {
                             telemetry.first_line_ms = Some(now_ms);
                         }
                         sink.on_delta(text).await?;
