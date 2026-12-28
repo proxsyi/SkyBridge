@@ -26,7 +26,7 @@ The agent server logs one event for each step of an instruction, from arrival to
 | End of a turn | `cua_turn_done` | `outcome` is `completed`, `interrupted` (mouse or keyboard use), `cancelled`, `failed` or `retried` (the model request failed and [can be tried again](reconnection.md)). |
 | End of a task | `cua_task_completed`, `cua_task_failed`, `cua_task_cancelled`, `cua_task_replaced` | Each task logs exactly one of these, with a `reason`. |
 
-The [optional Guardian](openai-compatible.md#optional-guardian) uses `computer.safety.started` and `computer.safety.finished` wire events. There is no separate Guardian latency log; review time can delay command dispatch.
+The [optional Guardian](openai-compatible.md#optional-guardian) uses `computer.safety.started` and `computer.safety.finished` wire events. `guardian_decision` links to those events by `check_id`. It reports the review verdict, local resolution and whole milliseconds from the completed start write to the verdict (`review_ms`). `confirmation_ms` is present only for a confirm verdict with a resolver. Neither duration includes the final wire write. A local allow does not prove delivery, dispatch or execution: the turn and input must still be current. Dropping a check before it reports a decision can leave no timing row.
 
 Each `cua_turn_start` also sends a `computer.inspect.started` wire event carrying that turn's `input_video_capture_ntp_ms`, the same value logged in the `capture_ntp_ms` field. This is a liveness signal only: it tells the native app a frame is being analyzed so a slow model response (model latency, not connection loss) does not read as a stalled connection. It carries no new state and does not affect dispatch, retries or `cua_turn_done` outcomes.
 

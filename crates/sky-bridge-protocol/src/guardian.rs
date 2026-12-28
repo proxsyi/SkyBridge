@@ -483,6 +483,7 @@ pub(crate) async fn check(
             Err(_) => "timeout",
         }
     };
+    let reviewed = Instant::now();
     // A Confirm verdict pauses for an explicit external allow/deny instead of
     // silently behaving like Block. Its own 10s limit, same cancellation fence
     // as the review itself: no resolver attached, no reply, an explicit
@@ -514,11 +515,23 @@ pub(crate) async fn check(
     } else {
         outcome
     };
+    let confirmation_ms = (outcome == "confirm" && confirm.is_some())
+        .then(|| reviewed.elapsed().as_millis() as u64);
     ensure!(
         decide.send(outcome).is_ok(),
         "Guardian event channel closed"
     );
-    let outcome = events.await??;
+    let wire_outcome = events.await;
+    tracing::info!(
+        stage = "guardian_decision",
+        check_id = %id,
+        verdict = outcome,
+        resolution = resolved,
+        review_ms = (reviewed - start).as_millis() as u64,
+        confirmation_ms,
+        "Guardian decision"
+    );
+    let outcome = wire_outcome??;
     ensure!(
         resolved == "allow" && (outcome == "allow" || outcome == "confirm"),
         "Guardian: {outcome}"

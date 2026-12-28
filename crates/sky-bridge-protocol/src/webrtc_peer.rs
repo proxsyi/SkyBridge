@@ -3328,9 +3328,31 @@ mod session_end_tests {
         let handle = SessionHandle { inner: inner.clone() };
         let mut turn = crate::OgTurnStreamer::guarded(handle, 10, Arc::new(Delayed))
             .with_confirm_resolver(Arc::new(Delayed));
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_writer(move || writer.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         tokio::time::pause();
         let result = turn.push_delta("click left\n").await;
         tokio::time::resume();
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let rows: Vec<_> = text.lines().filter(|line| line.contains("guardian_decision")).collect();
+        assert_eq!(rows.len(), 1);
+        for field in ["review_ms=", "confirmation_ms="] {
+            let value = rows[0].split_whitespace().find_map(|word| word.strip_prefix(field)).unwrap();
+            assert!((6000..6010).contains(&value.parse::<u64>().unwrap()));
+        }
+        assert!(!rows[0].contains("click"));
         assert_eq!(result.unwrap(), 1);
         let mut next = || serde_json::from_str::<serde_json::Value>(&writes.try_recv().unwrap()).unwrap();
         let started = next();

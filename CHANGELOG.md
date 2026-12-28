@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report Guardian review and confirmation times separately without logging proposed actions.
+
 - Resample once when video still predates an action. If the screen remains stale, stop before another model request.
 
 - Wait for fresh video across a brief capture gap after Continue or steering instead of failing the resumed task or planning from a stale picture.
