@@ -1676,6 +1676,9 @@ impl SessionOrchestrator {
                     {
                         failed_requests += 1;
                         retry_after_ntp_ms = Some(capture);
+                        // Input retired the sampled screen during connection setup.
+                        // Give this replacement the same fresh-frame window as a resume.
+                        restarting = true;
                         turn_log.outcome = "retried";
                         continue;
                     }

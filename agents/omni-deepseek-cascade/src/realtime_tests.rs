@@ -184,7 +184,7 @@ async fn expect_create(socket: &mut Socket, listener: &TcpListener, goal: &str) 
 }
 
 /// Next client event on the shared connection. A second connection is a failure.
-async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
+pub(crate) async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
     loop {
         let message = tokio::select! {
             _ = listener.accept() => panic!("turns must share one connection"),
@@ -198,7 +198,7 @@ async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
     }
 }
 
-async fn send(socket: &mut Socket, event: Value) {
+pub(crate) async fn send(socket: &mut Socket, event: Value) {
     socket.send(Message::text(event.to_string())).await.unwrap();
 }
 
@@ -353,7 +353,7 @@ async fn realtime_guardian_requires_complete_review() {
     }).await.unwrap();
 }
 
-fn created(id: &str, tag: &str) -> Value {
+pub(crate) fn created(id: &str, tag: &str) -> Value {
     json!({
         "type": "response.created",
         "event_id": format!("{id}_created"),
@@ -364,7 +364,7 @@ fn created(id: &str, tag: &str) -> Value {
     })
 }
 
-fn delta(id: &str, text: &str) -> Value {
+pub(crate) fn delta(id: &str, text: &str) -> Value {
     json!({
         "type": "response.output_text.delta",
         "event_id": format!("{id}_{text}"),
@@ -376,7 +376,7 @@ fn delta(id: &str, text: &str) -> Value {
     })
 }
 
-fn done(id: &str, tag: &str, status: &str, text: &str) -> Value {
+pub(crate) fn done(id: &str, tag: &str, status: &str, text: &str) -> Value {
     let item_status = if status == "completed" { "completed" } else { "incomplete" };
     json!({
         "type": "response.done",

@@ -36,7 +36,7 @@ impl SessionTracker {
     }
 
     /// Open sessions, after forgetting closed ones.
-    fn open_sessions(&self) -> Vec<SessionHandle> {
+    pub(crate) fn open_sessions(&self) -> Vec<SessionHandle> {
         let mut open = Vec::new();
         self.sessions.lock().unwrap().retain(|session| {
             let handle = session.upgrade();
