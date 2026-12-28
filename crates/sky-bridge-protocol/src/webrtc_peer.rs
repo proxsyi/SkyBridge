@@ -1727,12 +1727,91 @@ fn confirmed_press_stays_open_until_skipped_or_released() {
 
 type MetadataSender = std::sync::mpsc::SyncSender<MetadataRow>;
 
+static CAPTURE: std::sync::LazyLock<Arc<CaptureControl>> = std::sync::LazyLock::new(Default::default);
+
+/// Metadata capture in this process. Sessions hosted elsewhere are not covered.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct ChannelCaptureStatus {
+    /// A directory was configured at launch. It may still turn out not to be writable.
+    pub available: bool,
+    pub recording: bool,
+    /// Session files created since the last start.
+    pub files: u64,
+    /// At least one session since the last start lost rows or could not be recorded.
+    pub incomplete: bool,
+}
+
+pub fn channel_capture_status() -> ChannelCaptureStatus {
+    let available = metadata_dir().is_some();
+    let state = CAPTURE.state.read().unwrap();
+    ChannelCaptureStatus {
+        available,
+        recording: available && state.recording,
+        files: state.run.files.load(Ordering::Relaxed),
+        incomplete: state.run.incomplete.load(Ordering::Relaxed),
+    }
+}
+
+/// Stopping ends capture for every open session. Starting covers only sessions created
+/// afterwards, and records nothing unless a directory was configured at launch.
+pub fn set_channel_capture(recording: bool) {
+    CAPTURE.set_recording(recording);
+}
+
+fn metadata_dir() -> Option<String> {
+    std::env::var("SKY_BRIDGE_CHANNEL_METADATA_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+}
+
+#[derive(Default)]
+struct CaptureControl {
+    state: std::sync::RwLock<CaptureState>,
+}
+
+struct CaptureState {
+    recording: bool,
+    /// Replaced on every start, so a session from an earlier run can never resume
+    /// and pair rows across the gap.
+    run: Arc<CaptureRun>,
+}
+
+impl Default for CaptureState {
+    fn default() -> Self {
+        Self { recording: true, run: Default::default() }
+    }
+}
+
+#[derive(Default)]
+struct CaptureRun {
+    files: AtomicU64,
+    incomplete: AtomicBool,
+}
+
+impl CaptureControl {
+    fn set_recording(&self, recording: bool) {
+        let mut state = self.state.write().unwrap();
+        if recording && !state.recording {
+            state.run = Default::default();
+        }
+        state.recording = recording;
+    }
+}
+
+impl CaptureState {
+    fn admits(&self, run: &Arc<CaptureRun>) -> bool {
+        self.recording && Arc::ptr_eq(&self.run, run)
+    }
+}
+
 struct ChannelCapture {
+    control: Arc<CaptureControl>,
     target: Arc<MetadataTarget>,
     sender: StdMutex<Option<MetadataSender>>,
 }
 
 struct MetadataTarget {
+    run: Arc<CaptureRun>,
     path: std::path::PathBuf,
     file: OnceLock<std::io::Result<std::fs::File>>,
     failed: AtomicBool,
@@ -1756,7 +1835,9 @@ impl MetadataRow {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            options.create_new(true).write(true).open(path)
+            let file = options.create_new(true).write(true).open(path)?;
+            self.target.run.files.fetch_add(1, Ordering::Relaxed);
+            Ok(file)
         }).as_ref().map_err(|err| err.kind())?;
         file.write_all(&self.line)
     }
@@ -1764,10 +1845,7 @@ impl MetadataRow {
 
 impl ChannelCapture {
     fn configured(session_id: &str) -> Option<Self> {
-        let dir = std::env::var("SKY_BRIDGE_CHANNEL_METADATA_DIR").ok()?;
-        if dir.trim().is_empty() {
-            return None;
-        }
+        let dir = metadata_dir()?;
         static WRITER: OnceLock<Option<MetadataSender>> = OnceLock::new();
         let sender = WRITER.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::sync_channel::<MetadataRow>(256);
@@ -1775,6 +1853,7 @@ impl ChannelCapture {
                 for row in rx {
                     if !row.target.failed.load(Ordering::Acquire) && row.append().is_err() {
                         row.target.failed.store(true, Ordering::Release);
+                        row.target.run.incomplete.store(true, Ordering::Relaxed);
                         warn!("Channel metadata write failed; session capture stopped");
                     }
                 }
@@ -1784,23 +1863,42 @@ impl ChannelCapture {
                 return None;
             }
             Some(tx)
-        }).as_ref()?;
-        Some(Self::new(dir.as_ref(), session_id, sender.clone()))
+        });
+        let Some(sender) = sender else {
+            CAPTURE.state.read().unwrap().run.incomplete.store(true, Ordering::Relaxed);
+            return None;
+        };
+        Self::new(dir.as_ref(), session_id, sender.clone(), &CAPTURE)
     }
 
-    fn new(dir: &std::path::Path, session_id: &str, sender: MetadataSender) -> Self {
-        Self {
+    /// `None` while capture is stopped. That session stays unrecorded after a later start.
+    fn new(
+        dir: &std::path::Path,
+        session_id: &str,
+        sender: MetadataSender,
+        control: &Arc<CaptureControl>,
+    ) -> Option<Self> {
+        let run = {
+            let state = control.state.read().unwrap();
+            state.recording.then(|| state.run.clone())?
+        };
+        Some(Self {
+            control: control.clone(),
             target: Arc::new(MetadataTarget {
+                run,
                 path: dir.join(format!("channel_metadata_{session_id}.jsonl")),
                 file: OnceLock::new(),
                 failed: AtomicBool::new(false),
             }),
             sender: StdMutex::new(Some(sender)),
-        }
+        })
     }
 
     fn record(&self, direction: &'static str, raw_json: &str) {
-        if self.target.failed.load(Ordering::Acquire) || self.sender.lock().unwrap().is_none() {
+        if self.target.failed.load(Ordering::Acquire)
+            || !self.control.state.read().unwrap().admits(&self.target.run)
+            || self.sender.lock().unwrap().is_none()
+        {
             return;
         }
         let ts_us = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
@@ -1811,9 +1909,16 @@ impl ChannelCapture {
         // Serialize admission only. Stop on overflow rather than silently pairing
         // later replies across a hole. Already queued rows can still drain.
         let mut sender = self.sender.lock().unwrap();
+        // Held through the send, so no row is admitted once a stop has returned.
+        let state = self.control.state.read().unwrap();
+        if !state.admits(&self.target.run) {
+            return;
+        }
         let Some(tx) = sender.as_ref() else { return };
         if tx.try_send(MetadataRow { target: self.target.clone(), line }).is_err() {
+            self.target.run.incomplete.store(true, Ordering::Relaxed);
             *sender = None;
+            drop(state);
             drop(sender);
             warn!("Channel metadata queue unavailable; session capture stopped");
         }
@@ -2035,7 +2140,7 @@ mod channel_capture_tests {
     fn stalled_writer_keeps_only_the_redacted_prefix() {
         let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let capture = ChannelCapture::new(&dir, "local", tx);
+        let capture = ChannelCapture::new(&dir, "local", tx, &Default::default()).unwrap();
         let private = r#"{"type":"input.text.append","text":"secret"}"#;
         capture.record("client_to_server", private);
         capture.record("client_to_server", "overflow");
@@ -2049,6 +2154,34 @@ mod channel_capture_tests {
         std::fs::remove_dir_all(dir).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(saved, channel_metadata(saved["ts_unix_us"].as_u64().unwrap(), "client_to_server", private));
+    }
+
+    #[test]
+    fn stop_ends_open_sessions_and_start_covers_only_new_ones() {
+        let control = Arc::new(CaptureControl::default());
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let open = |id: &str| {
+            ChannelCapture::new(std::path::Path::new("unused"), id, tx.clone(), &control)
+        };
+        let typed = r#"{"type":"input.text.append"}"#;
+        let accepted = r#"{"type":"input.accepted"}"#;
+
+        let before = open("before").unwrap();
+        before.record("client_to_server", typed);
+        control.set_recording(false);
+        before.record("server_to_client", accepted);
+        assert!(open("during").is_none());
+
+        control.set_recording(true);
+        // A late reply must not follow the gap in the old session's file.
+        before.record("server_to_client", accepted);
+        open("after").unwrap().record("client_to_server", typed);
+
+        let files: Vec<_> = rx
+            .try_iter()
+            .map(|row| row.target.path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(files, ["channel_metadata_before.jsonl", "channel_metadata_after.jsonl"]);
     }
 
     #[test]
