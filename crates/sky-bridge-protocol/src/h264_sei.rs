@@ -710,6 +710,12 @@ impl FrameBuffer {
         let _ = self.tx.send(Some(frame));
     }
 
+    /// Wait for transport activity, not evidence of a visual change.
+    pub(crate) async fn wait_for_arrival(&self) {
+        let mut rx = self.tx.subscribe();
+        let _ = rx.changed().await;
+    }
+
     pub fn frame_count(&self) -> u64 {
         self.frame_count.load(Ordering::SeqCst)
     }

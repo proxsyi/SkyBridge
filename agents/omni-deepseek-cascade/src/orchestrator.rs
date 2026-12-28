@@ -1377,6 +1377,7 @@ impl SessionOrchestrator {
         // A paused client may need to restart capture. Give only the first observation
         // after resume or steering the startup window, not every subsequent turn.
         let mut restarting = steered;
+        let mut previous_cleanup = None;
 
         loop {
             if cancel.is_cancelled() {
@@ -1429,6 +1430,7 @@ impl SessionOrchestrator {
             if restarting {
                 sampler.fresh_frame_timeout = sampler.fresh_frame_timeout.max(Duration::from_secs(5));
             }
+            let mut retried_stale_frame = false;
             let sample = loop {
                 let result = sampler
                     .sample_with_encoder(
@@ -1446,6 +1448,30 @@ impl SessionOrchestrator {
                     // A fallback picture cannot restart an interrupted run.
                     if restarting && Some(capture) <= after {
                         break Err(anyhow::anyhow!("no fresh screen after interruption"));
+                    }
+                    // A delayed screen update must not let the model repeat an action
+                    // from its pre-execution picture. Resample once, without inference.
+                    if Some(capture) <= action_fence_ntp_ms {
+                        if !retried_stale_frame {
+                            retried_stale_frame = true;
+                            continue;
+                        }
+                        turn_log.outcome = "failed";
+                        drop(prefix_job);
+                        if let Some(cleanup) = previous_cleanup.take() {
+                            self.clean_up_failed_turn(cleanup).await;
+                        }
+                        // No more planning. Let teardown own the terminal event if the
+                        // video stopped because the app disappeared after its receipt.
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(()),
+                            _ = self.handle.wait_for_video_or_disconnect_timeout() => {}
+                        }
+                        let _start = self.run_start.lock().await;
+                        self.fail_task_if_current(epoch, "outcome_not_verified", NOT_VERIFIED_REASON)
+                            .await;
+                        return Ok(());
                     }
                     if capture < self.handle.min_fresh_ntp_ms()
                         || (local.is_some() && !policy.accept_observation(&self.handle, capture))
@@ -1606,6 +1632,7 @@ impl SessionOrchestrator {
             if cancel.is_cancelled() {
                 return Ok(());
             }
+            previous_cleanup = Some(streamer.abort_on_failure());
             let cleanup = streamer.abort_on_failure();
             turn_log.commands = Some(streamer.command_times());
             turn_log.requested = Some(Instant::now());
