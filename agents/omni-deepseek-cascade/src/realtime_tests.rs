@@ -97,6 +97,8 @@ async fn concurrent_turns() {
 
     send(&mut socket, delta("resp_first", "first-stale")).await;
     send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
+    // A duplicate completion of the retired response must not break the live one.
+    send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
     // A late error for the actual cancel must not invalidate the other turn.
     send(&mut socket, json!({"type":"error", "error":{"event_id":cancel["event_id"]}})).await;
     send(&mut socket, delta("resp_second", "second-only")).await;
@@ -401,6 +403,21 @@ async fn realtime_guardian_requires_complete_review() {
             }
             assert_eq!(turn.await.unwrap(), expected, "{id}");
         }
+
+        // A new socket after the provider error. A failure claiming this review
+        // with a different response ID must not be erased by a later allow.
+        let turn = check();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let event = next_event(&mut socket, &listener).await;
+        let tag = event["event_id"].as_str().unwrap();
+        send(&mut socket, created("review", tag)).await;
+        send(&mut socket, delta("review", text)).await;
+        send(&mut socket, done("never-issued", tag, "failed", "")).await;
+        let mut end = done("review", tag, "completed", text);
+        end["response"]["model"] = json!("fixture");
+        let _ = socket.send(Message::text(end.to_string())).await;
+        assert_eq!(turn.await.unwrap(), Decision::Block);
     }).await.unwrap();
 }
 

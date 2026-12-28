@@ -492,14 +492,22 @@ impl Session {
                 self.deliver(&tag, text.len(), event)
             }
             Some("response.done") => {
-                let Some(tag) = self.owner(&event["response"]["id"]) else {
-                    return Ok(());
+                let response = &event["response"];
+                let id = valid_id(&response["id"]).ok_or(MALFORMED)?;
+                let tag = response["metadata"]["turn"].as_str().ok_or(MALFORMED)?;
+                let Some(active) = self.active.get(tag) else {
+                    // Only a previously completed response can safely arrive late.
+                    return if self.finished.iter().any(|old| old == id) {
+                        Ok(())
+                    } else {
+                        Err(AMBIGUOUS)
+                    };
                 };
-                if event.pointer("/response/metadata/turn").and_then(Value::as_str) != Some(&tag) {
+                if active.response_id.as_deref() != Some(id) {
                     return Err(AMBIGUOUS);
                 }
                 // The provider is finished, so an overflow here needs no cancel.
-                if let Some(mut entry) = self.active.remove(&tag) {
+                if let Some(mut entry) = self.active.remove(tag) {
                     if let Some(id) = entry.response_id.take() {
                         self.finished.push_back(id);
                         if self.finished.len() > MAX_FINISHED_IDS {

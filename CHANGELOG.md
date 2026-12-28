@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject Realtime completions with conflicting or unknown response IDs so a later answer cannot override an ambiguous failure.
+
 - Reject Anthropic stream events marked with errors or refusals before forwarding commands or accepting completion.
 
 - Avoid rescanning earlier HTTP response text when measuring time to the first complete line.
