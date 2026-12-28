@@ -111,7 +111,24 @@ Each locally permitted command line adds a separate, potentially billable reques
 
 The service must support nonstreaming strict JSON schema output and return the exact requested model ID, a single stopped assistant choice at index zero and only a decision object in its content. The review has a 10-second deadline and a 16 KiB reply limit. By default only `{"decision":"allow"}` permits that line. `block`, `confirm`, invalid or unsupported replies, errors and timeouts stop the task without retry or an interactive consent prompt. Cancellation still interrupts review. Partial typing waits for approval. Earlier actions are not undone; safety cleanup can still release held input.
 
-Rust hosts can opt into `CascadeOrchestratorBackend::with_guardian_confirm_resolver` for HTTP and Realtime. Only `confirm` asks the attached resolver for a decision, with up to 10 additional seconds. Require explicit user consent for the exact proposed commands and live check ID. The resolver is shared across sessions and can see sensitive text; never log it. The wire verdict remains `confirm`. The standalone and menu apps do not install a resolver or expose an approval endpoint.
+Rust hosts can opt into `CascadeOrchestratorBackend::with_guardian_confirm_resolver` for HTTP and Realtime. Only `confirm` asks the attached resolver for a decision, with up to 10 additional seconds. Require explicit user consent for the exact proposed commands and live check ID. The resolver is shared across sessions and can see sensitive text; never log it. The wire verdict remains `confirm`. The standalone agent does not install a resolver, and nothing exposes an approval endpoint. The Mac app has one optional resolver, described next.
+
+### Asking you with Touch ID
+
+For saved HTTP and Realtime profiles, the Mac app can ask you when Guardian returns `confirm`. This is **off by default**. Turn on **Settings → AI Checks → Ask me when Guardian is unsure**, or set `SKY_BRIDGE_GUARDIAN_TOUCH_ID=1` before launch, then restart SkyBridge. Guardian itself must also be configured. This does not turn it on.
+
+A panel shows every proposed action as the exact JSON to be sent. Invisible, direction-changing and look-alike characters appear as `\u{...}` codes, as do most scripts other than Latin, Chinese, Japanese and Korean. `↪` marks a wrapped row. The panel does not show the delay between paced scroll steps. A proposal too long to show in full is denied without asking.
+
+Only a Touch ID match approves, and only for that one check. There is no approve button, password or Apple Watch option, so a simulated click or key press cannot approve. All of these deny:
+
+- **Deny**, a failed or cancelled Touch ID attempt, or no answer within 10 seconds. The sensor starts one second after the panel opens.
+- Mouse or keyboard use that the client reports as an interruption, or a stopped task, session or profile.
+- A different app in front after approval, a second check while a panel is open, or any error.
+- A Mac without an available, enrolled Touch ID sensor.
+
+The question appears only for the bundled app and a verified, same-user Skydive client on the redirected loopback HTTPS route. Other connections, including SOCKS, are denied as before. Any fingerprint enrolled for your macOS account can approve.
+
+SkyBridge does not log or save the proposal, or send it anywhere for this step. The panel asks macOS to leave it out of screen captures, but some capture tools ignore that.
 
 This is not visual verification or a review of the whole sequence. A reviewer cannot identify a target from coordinates alone, see focus or judge cumulative effects. It may reject legitimate steps or miss unsafe ones. Existing validation and client permissions still apply.
 
@@ -132,6 +149,6 @@ Unlike HTTP, Realtime does not allow a different reviewer model. Supplying just 
 
 Reviews use their own socket, separate from the one that plans actions, so the server must accept both connections. Each review sends only the current task request and the compiled actions, as text. It includes no images, history or tools.
 
-A line is sent only if the review response has status `completed`, its `response.model` exactly matches the requested model, and its text is strict JSON containing only `{"decision":"allow"}`. A server that omits `response.model` cannot be used with Guardian. The 10-second deadline still applies.
+Without that option, a line is sent only if the review response has status `completed`, its `response.model` exactly matches the requested model, and its text is strict JSON containing only `{"decision":"allow"}`. A server that omits `response.model` cannot be used with Guardian. The 10-second deadline still applies.
 
-Any other decision, an incomplete or invalid reply, a lost connection or an unsupported server stops the task. SkyBridge does not retry the review, fall back to HTTP or another model, or continue without review.
+A `confirm` decision can still be approved if you turned on [Touch ID confirmation](#asking-you-with-touch-id). Any other decision, an incomplete or invalid reply, a lost connection or an unsupported server stops the task. SkyBridge does not retry the review, fall back to HTTP or another model, or continue without review.

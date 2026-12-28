@@ -309,7 +309,16 @@ impl<'a> Profile<'a> {
             let agent = agent.with_frontmost(frontmost);
             if let Some(peer) = _peer {
                 if activation::authorized(peer).await {
-                    agent.with_app_activation(Arc::new(activation::Desktop(generation.clone())))
+                    let agent = agent
+                        .with_app_activation(Arc::new(activation::Desktop(generation.clone())));
+                    // Only the verified local client may ask the person here.
+                    if crate::guardian_prompt::requested() {
+                        agent.with_guardian_confirm_resolver(Arc::new(
+                            crate::guardian_prompt::HumanConfirmation(generation.clone()),
+                        ))
+                    } else {
+                        agent
+                    }
                 } else {
                     agent
                 }

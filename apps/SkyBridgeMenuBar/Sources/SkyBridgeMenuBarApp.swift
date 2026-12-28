@@ -584,6 +584,9 @@ final class BridgeViewModel: ObservableObject {
         if UserDefaults.standard.bool(forKey: "DisableLocalSpeech") {
             env["SKY_BRIDGE_SPEECH_PROFILE_URL"] = "off"
         }
+        if UserDefaults.standard.bool(forKey: "GuardianTouchID") {
+            env["SKY_BRIDGE_GUARDIAN_TOUCH_ID"] = "1"
+        }
         proc.environment = env
         if let logHandle {
             proc.standardOutput = logHandle
@@ -1075,6 +1078,7 @@ private struct BridgeSettingsView: View {
     @StateObject private var aiChecks = AIChecksModel()
     @StateObject private var channelCapture = ChannelCaptureModel()
     @AppStorage("DisableLocalSpeech") private var speechDisabled = false
+    @AppStorage("GuardianTouchID") private var guardianTouchID = false
     @State private var loginError: String?
 
     var body: some View {
@@ -1142,10 +1146,11 @@ private struct BridgeSettingsView: View {
                         }
                     }
                 }
+                Toggle("Ask me when Guardian is unsure", isOn: $guardianTouchID)
             } header: {
                 Text("AI Checks")
             } footer: {
-                Text("This saves a preference only. It does not turn on review or change your active profile.")
+                Text("Guardian preference is saved only. It does not turn on review or change your active profile. When Guardian is configured and unsure, SkyBridge can show the exact actions and wait up to 10 seconds for Touch ID. Without it, they are denied. Restart SkyBridge to apply this choice.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {

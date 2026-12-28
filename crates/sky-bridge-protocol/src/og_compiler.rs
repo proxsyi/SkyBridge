@@ -97,7 +97,7 @@ pub struct OgTurnStreamer {
     reviewed_input_epoch: Option<u64>,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     /// Resolves a paused `Decision::Confirm`. `None` means Confirm fails
-    /// closed exactly like Block (no human-facing trigger wired in yet).
+    /// closed exactly like Block.
     confirm: Option<Arc<dyn crate::guardian::ConfirmResolver>>,
     policy: crate::guardian::TaskInputPolicy,
     target: Option<crate::named_app::Target>,
@@ -179,10 +179,8 @@ impl OgTurnStreamer {
         self.policy.restricted() || self.guardian.is_some() || self.target.is_some()
     }
 
-    /// Supply a resolver for a future human-facing allow/deny trigger (a
-    /// SwiftUI dialog, an admin endpoint) so a paused `Decision::Confirm`
-    /// can be genuinely resolved instead of only failing closed on timeout.
-    /// No caller wires this in yet.
+    /// Supply a trusted decision source, so a paused `Decision::Confirm` can be
+    /// resolved by a person instead of always failing closed.
     #[must_use]
     pub fn with_confirm_resolver(mut self, resolver: Arc<dyn crate::guardian::ConfirmResolver>) -> Self {
         self.confirm = Some(resolver);

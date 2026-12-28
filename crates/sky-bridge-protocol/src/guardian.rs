@@ -334,12 +334,9 @@ struct PendingConfirmation {
 
 /// Deterministic in-process pending-confirmation primitive: one oneshot
 /// channel per outstanding `check_id`. `check()` registers one and awaits it
-/// through the `ConfirmResolver` impl below; a future native safety-event
-/// handler or admin endpoint calls `resolve()` with the real human decision.
-/// Nothing in this crate calls `resolve()` yet — wiring it to an actual
-/// human-facing trigger (SwiftUI dialog or admin route) is separate,
-/// follow-on work. Until something does, every Confirm still times out and
-/// fails closed, identical to today's Block behavior.
+/// through the `ConfirmResolver` impl below; a trusted host calls `resolve()`
+/// with the real human decision. Nothing in this crate calls it. Without an
+/// answer, every Confirm times out and fails closed like Block.
 #[derive(Clone, Default)]
 pub struct PendingConfirmations {
     pending: Arc<Mutex<HashMap<String, PendingConfirmation>>>,

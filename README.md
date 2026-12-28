@@ -62,7 +62,7 @@ Check a compatible model before giving it a task. Replace the URL and model ID w
 - **Settings** — Press **⌘,** while SkyBridge is active or choose **⋯ → Settings…**. Manage launch at login and voice input. Restart SkyBridge after changing voice input.
 - **Voice** — English transcription runs on your Mac and defaults on for supported bundled profiles. Try “How many days are in a week?” Say “stop” to interrupt an active task. SkyBridge does not generate spoken replies. [Speech setup and limits](docs/local-speech.md)
 - **Trajectory Inspector** — Review saved sessions by frame, action, prompt and timing. An empty list is normal without recorded traces. Opening the inspector does not start recording.
-- **Guardian** — Optional command review is off by default. It can block a command, but a request for confirmation does not open an approval dialog. [How review works](docs/openai-compatible.md#optional-guardian)
+- **Guardian** — Optional command review is off by default. It can block a command. If it is unsure, the command is denied unless you turn on **Ask me when Guardian is unsure** and approve the exact actions with Touch ID. [How review works](docs/openai-compatible.md#optional-guardian)
 
 ### When a custom model stops responding
 

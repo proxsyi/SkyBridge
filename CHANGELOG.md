@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optionally ask the person at the Mac when Guardian returns `confirm` for a managed HTTP or Realtime session. A panel shows the exact actions, and only a Touch ID match within the existing 10-second limit allows them once. Off by default; every other outcome denies. There is no approve button, password fallback or approval endpoint.
+
 - Start and stop opt-in DataChannel metadata capture from Mac Settings. Stop ends capture for open sessions; Start covers only new ones, so no file spans a gap. A directory must still be set at launch, and only model profile sessions hosted by the bridge are covered.
 
 - Move opt-in DataChannel metadata writes off the peer path. A full queue ends that session’s capture with a warning; queued rows can be lost at process exit. Existing files are never reopened for append.
