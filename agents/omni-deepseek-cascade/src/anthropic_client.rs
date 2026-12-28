@@ -372,6 +372,13 @@ where
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in Anthropic SSE stream")?;
     let event_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    if event_type == "error"
+        || [&payload, &payload["message"], &payload["content_block"], &payload["delta"]]
+            .iter()
+            .any(|part| !part["error"].is_null() || !part["refusal"].is_null())
+    {
+        anyhow::bail!("Anthropic SSE event reported an error or refusal");
+    }
     match event_type {
         "message_start" => {
             if let Some(usage) = payload.pointer("/message/usage") {
@@ -426,13 +433,6 @@ where
             }
         }
         "message_stop" => return Ok(SseProgress::Stopped),
-        "error" => {
-            let msg = payload
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown Anthropic SSE error");
-            anyhow::bail!("Anthropic SSE error event: {msg}");
-        }
         _ => {}
     }
     Ok(SseProgress::Continue)
@@ -551,6 +551,36 @@ mod tests {
             };
             assert_eq!(outcome, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_contradictory_anthropic_events_before_delivery() {
+        let mut deliveries = 0;
+        let mut accumulated = String::new();
+        let mut telemetry = CuaTurnTelemetry::default();
+        let mut sink = FnDeltaSink(|_: &str| {
+            deliveries += 1;
+            Ok(())
+        });
+        let mut rejected = Vec::new();
+        for payload in [
+            r#"{"type":"content_block_delta","error":{"message":"private"},"delta":{"type":"text_delta","text":"press f1\n"}}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"press f1\n","refusal":"private"}}"#,
+            r#"{"type":"message_stop","error":{"message":"private"}}"#,
+        ] {
+            let result = process_anthropic_sse_payload(
+                payload,
+                false,
+                Instant::now(),
+                &mut telemetry,
+                &mut accumulated,
+                &mut sink,
+            )
+            .await;
+            rejected.push(result.is_err_and(|e| !e.to_string().contains("private")));
+        }
+        assert_eq!((deliveries, accumulated.len(), telemetry.chunk_count), (0, 0, 0));
+        assert_eq!(rejected, [true; 3]);
     }
 
     #[tokio::test]

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject Anthropic stream events marked with errors or refusals before forwarding commands or accepting completion.
+
 - Avoid rescanning earlier HTTP response text when measuring time to the first complete line.
 
 - Reject OpenAI-compatible HTTP chunks and whole replies marked with a refusal or nested error before forwarding their commands.
