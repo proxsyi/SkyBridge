@@ -546,9 +546,15 @@ impl Session {
     fn provider_error(&mut self, event_id: &Value) -> Result<(), Failure> {
         // Without a request to blame, no active response can be trusted.
         let event_id = event_id.as_str().ok_or(REJECTED)?;
-        // A cancel can lose the race with completion; that is harmless.
-        if event_id.starts_with(CANCEL_PREFIX) {
-            return Ok(());
+        // A cancel can lose the race with completion. Ignore only exact IDs
+        // issued on this socket, not arbitrary errors sharing the prefix.
+        if let Some(suffix) = event_id.strip_prefix(CANCEL_PREFIX) {
+            let serial = suffix.parse::<u64>().map_err(|_| REJECTED)?;
+            return if serial < self.next_cancel && suffix == serial.to_string() {
+                Ok(())
+            } else {
+                Err(REJECTED)
+            };
         }
         let entry = self.active.get(event_id).ok_or(REJECTED)?;
         if entry.response_id.is_some() {

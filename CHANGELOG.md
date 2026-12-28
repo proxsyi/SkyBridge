@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop Realtime requests and block pending Guardian reviews on provider errors that cite an unissued cancellation ID. A late error for a real cancellation still leaves other responses running.
+
 - Give Realtime up to five seconds at default settings to replace a screen invalidated during connection setup. A brief video gap no longer ends the task immediately. No request is replayed.
 
 - Keep the channel capture Start or Stop warning in Mac Settings until the bridge reports the requested state or a new request is made. A status check that still contradicts the request no longer clears it.
