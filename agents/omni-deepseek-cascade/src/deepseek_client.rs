@@ -565,6 +565,15 @@ where
     {
         anyhow::bail!("CUA provider returned an error choice");
     }
+    let choice = &payload["choices"][0];
+    if !payload["refusal"].is_null()
+        || !choice["refusal"].is_null()
+        || [&choice["message"], &choice["delta"]]
+            .iter()
+            .any(|part| !part["error"].is_null() || !part["refusal"].is_null())
+    {
+        anyhow::bail!("CUA provider returned an error or refusal in the reply");
+    }
     let finish_reason = payload
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
@@ -909,6 +918,31 @@ mod tests {
         let err = capture_sse_fixture(body, false, &mut sent).await.unwrap_err();
         assert!(err.to_string().contains("SSE provider error event"), "{err}");
         assert_eq!(sent, "");
+    }
+
+    #[tokio::test]
+    async fn rejected_chat_content_never_reaches_the_sink() {
+        let mut outcomes = Vec::new();
+        for (field, marker) in [("delta", "refusal"), ("message", "error")] {
+            let payload = json!({"choices": [{(field): {"content": "press a\n", (marker): "private"}}]});
+            let body = payload.to_string();
+            let mut sent = String::new();
+            let mut sink = FnDeltaSink(|delta: &str| {
+                sent.push_str(delta);
+                Ok(())
+            });
+            let mut telemetry = CuaTurnTelemetry::default();
+            let mut accumulated = String::new();
+            let start = Instant::now();
+            let result = if field == "message" {
+                process_json_reply(body.as_bytes(), start, &mut telemetry, &mut accumulated, &mut sink).await
+            } else {
+                process_sse_json_payload(&body, false, start, &mut telemetry, &mut accumulated, &mut sink)
+                    .await.map(|_| ())
+            };
+            outcomes.push((result.is_err_and(|e| !e.to_string().contains("private")), sent, accumulated));
+        }
+        assert_eq!(outcomes, vec![(true, String::new(), String::new()); 2]);
     }
 
     #[tokio::test]

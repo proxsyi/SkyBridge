@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject OpenAI-compatible HTTP chunks and whole replies marked with a refusal or nested error before forwarding their commands.
+
 - Reject Realtime commands carried by error-marked text events and do not finish a turn on contradictory refusal or error metadata. Commands already sent cannot be undone.
 
 - Stop Realtime requests and block pending Guardian reviews on provider errors that cite an unissued cancellation ID. A late error for a real cancellation still leaves other responses running.
