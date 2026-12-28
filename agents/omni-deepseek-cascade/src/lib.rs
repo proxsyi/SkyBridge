@@ -3250,6 +3250,7 @@ while (read(STDIN, my $head, 9) == 9) {
         goals: Arc<std::sync::Mutex<Vec<String>>>,
         decisions: Arc<std::sync::Mutex<Vec<DecisionFacts>>>,
         video: JoinHandle<()>,
+        video_gate: Arc<tokio::sync::Mutex<()>>,
         server: JoinHandle<()>,
         helper: std::path::PathBuf,
     }
@@ -3467,10 +3468,14 @@ while (read(STDIN, my $head, 9) == 9) {
                 .unwrap(),
             );
             let camera = sim.clone();
+            let video_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let gate = video_gate.clone();
             let video = tokio::spawn(async move {
                 for i in 0u32.. {
+                    let permit = gate.lock().await;
                     let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
                     let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
+                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(33)).await;
                 }
             });
@@ -3480,6 +3485,7 @@ while (read(STDIN, my $head, 9) == 9) {
                 goals,
                 decisions,
                 video,
+                video_gate,
                 server,
                 helper,
             }
@@ -3549,7 +3555,16 @@ while (read(STDIN, my $head, 9) == 9) {
         session.speak().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(session.goals(), [GOAL, GOAL], "nothing runs while paused");
+        // Keep the screen unavailable beyond the normal post-action sample window.
+        let stalled = session.video_gate.lock().await;
         session.speak().await;
+        session
+            .wait_for("resume", |s| s.events().iter().any(|e| e["stage"] == "cua_task_resumed"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        drop(stalled);
+        assert_eq!(session.goals(), [GOAL, GOAL], "no inference without fresh video");
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_cancelled spoken_stop"]);
         session
             .wait_for("the queued item to finish", |s| {
                 !task_ends(&s.events(), 2).is_empty()
