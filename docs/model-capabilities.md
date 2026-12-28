@@ -9,6 +9,8 @@ omni-deepseek-cascade --check-model \
   --cua-model your-vision-model
 ```
 
+The check tells the model that the number is randomly generated and that commands will not run. It still requires the exact number and the three requested arrow keys in order.
+
 It contacts the server you configured and may cost a small amount. It sends one request with a generated image. OpenRouter can receive one more request if it rejects the reasoning setting (two requests maximum). Each holds SkyBridge's normal instructions, so expect a few thousand prompt tokens per request. It never runs on its own, looks at your screen, uses the microphone or runs a command.
 
 The notice identifies the provider. Neither the notice nor the report prints the endpoint, model name, response text or provider error body.

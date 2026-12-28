@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use CapabilityEvidence::{NotObserved, Observed, Unknown, UnsupportedByAdapter};
 
-const CHECK_GOAL: &str = "The app already has keyboard focus. Read the 5-digit number in the screenshot and type it. Then press Down, Right and Up, one at a time in that order.";
+const CHECK_GOAL: &str = "SkyBridge capability test: the generated image shows a random five-digit number. No app is connected. Your output is parsed locally and nothing is executed. Output only the commands to type the pictured number and then press Down, Right and Up, one at a time in that order.";
 const ACTION_KEYS: [&str; 3] = ["down", "right", "up"];
 
 /// Pieces that arrive closer together than this may have been sent all at once.
@@ -454,7 +454,10 @@ mod tests {
         let seen = requests.clone();
         let answer = move |Json(request): Json<Value>| async move {
             seen.fetch_add(1, Ordering::SeqCst);
-            assert!(request.to_string().contains(CHECK_GOAL));
+            let prompt = request.to_string();
+            assert!(prompt.contains(CHECK_GOAL));
+            assert!(prompt.contains("generated image") && prompt.contains("nothing is executed"));
+            assert!(!prompt.contains("The app already has keyboard focus"));
             let reply = if capable {
                 format!(
                     "text {}\npress Down\npress Right\npress Up\n",
