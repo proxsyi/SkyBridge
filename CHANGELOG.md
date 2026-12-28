@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show cumulative local gateway bytes sent and received in bridge resource diagnostics.
+
 - Report Guardian review and confirmation times separately without logging proposed actions.
 
 - Resample once when video still predates an action. If the screen remains stale, stop before another model request.

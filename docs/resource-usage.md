@@ -1,6 +1,6 @@
 # Resource usage
 
-SkyBridge can report the CPU and memory used by its own two processes, and the WebRTC traffic of the agent server. CPU and memory are reported on macOS only. On other systems those fields are missing.
+SkyBridge can report the CPU and memory used by its own two processes, local gateway traffic and the WebRTC traffic of the agent server. CPU and memory are reported on macOS only. On other systems those fields are missing.
 
 A value that cannot be measured is left out. It is never shown as zero.
 
@@ -29,7 +29,7 @@ curl -s http://127.0.0.1:8766/admin/v1/resources
 ```
 
 ```json
-{"ok":true,"unix_ms":1797914229076,"cpu_time_ms":845,"cpu_percent":1.5,"physical_footprint_bytes":3178928,"resident_bytes":6275072}
+{"ok":true,"gateway_bytes_received":0,"gateway_bytes_sent":0,"unix_ms":1797914229076,"cpu_time_ms":845,"cpu_percent":1.5,"physical_footprint_bytes":3178928,"resident_bytes":6275072}
 ```
 
 `cpu_percent` covers the time since the previous request from any client, so two clients asking in turn shorten each other's window. Like the other admin routes, this one has no login and relies on the admin address being local.
@@ -43,6 +43,7 @@ curl -s http://127.0.0.1:8766/admin/v1/resources
 | `cpu_percent` | percent | both | CPU use since the previous sample. 100 is one full core, so it can go above 100. Missing on the first sample |
 | `physical_footprint_bytes` | bytes | both | Memory charged to the process, as in the Memory column of Activity Monitor |
 | `resident_bytes` | bytes | both | Memory currently in RAM, including shared pages |
+| `gateway_bytes_received`, `gateway_bytes_sent` | bytes | bridge | Cumulative socket reads from and writes to clients routed to the local gateway since startup, including closed connections. Includes TLS overhead and failed handshakes. Excludes SOCKS negotiation, external tunnels, raw passthrough, admin requests and WebRTC media. |
 | `webrtc_sessions` | JSON text | agent server | One entry per connected session: `session_id`, `bytes_sent` and `bytes_received` since that session started |
 | `webrtc_bytes_sent`, `webrtc_bytes_received` | bytes | agent server | Sum of the entries in `webrtc_sessions` |
 
@@ -59,7 +60,7 @@ The WebRTC counts come from the WebRTC library. They cover the encrypted video, 
 
 Also not measured:
 
-- Bridge network traffic. The bridge counts connections, not bytes.
+- Traffic on the upstream side of the bridge. Gateway counts measure local I/O, not remote delivery.
 - Other processes, such as the speech helper, a local model server or the menu bar app.
 - GPU use and whole-machine totals.
 

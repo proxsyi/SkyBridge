@@ -181,6 +181,7 @@ pub struct BridgeControlState {
     pub persisted: Mutex<PersistedBridgeConfig>,
     pub target: Arc<RwLock<DynamicUpstreamTarget>>,
     pub split_proxy: Option<Arc<RunningSplitProxy>>,
+    pub socks_stats: Option<Arc<sky_bridge_protocol::Socks5Stats>>,
     pub route_lease: Arc<RouteLeaseClient>,
     pub app_support_dir: Option<PathBuf>,
     pub skydive_app_override: Option<PathBuf>,
@@ -410,6 +411,8 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
 
 #[derive(Serialize)]
 struct ResourcesResponse {
+    gateway_bytes_received: u64,
+    gateway_bytes_sent: u64,
     ok: bool,
     unix_ms: u64,
     #[serde(flatten)]
@@ -419,7 +422,18 @@ struct ResourcesResponse {
 /// CPU and memory of this process. CPU percent covers the time since the previous request.
 async fn handle_resources(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
     let sample = state.resources.lock().unwrap().sample();
+    let mut gateway_bytes_received = 0;
+    let mut gateway_bytes_sent = 0;
+    for gateway in [
+        state.split_proxy.as_ref().map(|proxy| &proxy.stats.gateway),
+        state.socks_stats.as_ref().map(|stats| &stats.gateway),
+    ].into_iter().flatten() {
+        gateway_bytes_received += gateway.received.load(Ordering::Relaxed);
+        gateway_bytes_sent += gateway.sent.load(Ordering::Relaxed);
+    }
     Json(ResourcesResponse {
+        gateway_bytes_received,
+        gateway_bytes_sent,
         ok: true,
         unix_ms: unix_now_ms(),
         sample,
