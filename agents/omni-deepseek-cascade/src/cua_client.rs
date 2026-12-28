@@ -1139,31 +1139,27 @@ pub fn summarize_commands_one_line(commands: &str) -> String {
 fn summarize_command_lines<'a>(lines: &mut impl Iterator<Item = &'a str>) -> String {
     const MAX_LEN: usize = 160;
     let mut joined = String::new();
-    let mut truncated = false;
     for line in lines.by_ref() {
         let line = line.trim();
         if line.is_empty() || line.starts_with("```") {
             continue;
         }
-        if !joined.is_empty() {
-            joined.push_str(" / ");
-        }
-        joined.push_str(line);
-        if joined.len() > MAX_LEN {
-            let mut end = MAX_LEN;
-            while !joined.is_char_boundary(end) {
-                end -= 1;
+        let separator = if joined.is_empty() { "" } else { " / " };
+        for part in [separator, line] {
+            let mut remaining = MAX_LEN - joined.len();
+            if part.len() > remaining {
+                while !part.is_char_boundary(remaining) {
+                    remaining -= 1;
+                }
+                joined.push_str(&part[..remaining]);
+                joined.push_str("...");
+                return joined;
             }
-            joined.truncate(end);
-            truncated = true;
-            break;
+            joined.push_str(part);
         }
     }
     if joined.is_empty() {
         return "(empty)".to_owned();
-    }
-    if truncated {
-        joined.push_str("...");
     }
     joined
 }
@@ -1609,6 +1605,14 @@ mod tests {
             .flatten()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             .count()
+    }
+
+    #[test]
+    fn command_summary_does_not_retain_an_oversized_line() {
+        let prefix = "x".repeat(159);
+        let summary = summarize_commands_one_line(&format!("{prefix}{}", "界".repeat(32_768)));
+        assert_eq!(summary, format!("{prefix}..."));
+        assert!(summary.capacity() <= 512, "capacity: {}", summary.capacity());
     }
 
     #[test]
