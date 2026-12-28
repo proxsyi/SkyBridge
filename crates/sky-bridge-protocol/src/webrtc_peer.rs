@@ -3262,7 +3262,17 @@ mod session_end_tests {
         struct Allow;
         #[async_trait::async_trait]
         impl ConfirmResolver for Allow {
-            async fn await_decision(&self, _: &str) -> bool { true }
+            async fn await_decision(&self, _: &str) -> bool { false }
+
+            async fn await_proposal(
+                &self,
+                id: &str,
+                scope: &crate::guardian::ConfirmScope,
+                commands: &[crate::CommandPayload],
+            ) -> bool {
+                assert!(!id.is_empty() && scope.is_live());
+                matches!(commands, [crate::CommandPayload::Text { text }] if text == "abc")
+            }
         }
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
