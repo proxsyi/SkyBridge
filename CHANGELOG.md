@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Wait for fresh video across a brief capture gap after Continue or steering instead of failing the resumed task or planning from a stale picture.
+
 - Allow Rust hosts to attach a trusted confirmation resolver to Guardian-enabled agent sessions. Standalone and menu defaults still deny unresolved proposals.
 
 - Let a trusted local Guardian confirmation resolver inspect the exact proposed commands before answering. No new approval channel is enabled.

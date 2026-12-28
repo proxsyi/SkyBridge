@@ -1374,6 +1374,9 @@ impl SessionOrchestrator {
         let mut failed_requests = 0usize;
         // A retry needs a frame newer than this one.
         let mut retry_after_ntp_ms: Option<i64> = None;
+        // A paused client may need to restart capture. Give only the first observation
+        // after resume or steering the startup window, not every subsequent turn.
+        let mut restarting = steered;
 
         loop {
             if cancel.is_cancelled() {
@@ -1421,14 +1424,16 @@ impl SessionOrchestrator {
             // A release can retire a frame while the sampler encodes it. Take
             // another sample in this turn, before exposing any image to the model.
             let sampling_started = Instant::now();
+            let after = prev_turn_ntp_ms.max(retry_after_ntp_ms).max(action_fence_ntp_ms);
+            let mut sampler = self.sampler.clone();
+            if restarting {
+                sampler.fresh_frame_timeout = sampler.fresh_frame_timeout.max(Duration::from_secs(5));
+            }
             let sample = loop {
-                let result = self
-                    .sampler
+                let result = sampler
                     .sample_with_encoder(
                         &self.handle,
-                        prev_turn_ntp_ms
-                            .max(retry_after_ntp_ms)
-                            .max(action_fence_ntp_ms),
+                        after,
                         &cancel,
                         &self.encoder,
                     )
@@ -1438,6 +1443,10 @@ impl SessionOrchestrator {
                 }
                 if let Ok(Some(sample)) = &result {
                     let capture = sample.frame.capture_ntp_ms;
+                    // A fallback picture cannot restart an interrupted run.
+                    if restarting && Some(capture) <= after {
+                        break Err(anyhow::anyhow!("no fresh screen after interruption"));
+                    }
                     if capture < self.handle.min_fresh_ntp_ms()
                         || (local.is_some() && !policy.accept_observation(&self.handle, capture))
                     {
@@ -1485,6 +1494,7 @@ impl SessionOrchestrator {
                     return Err(("no_screen_frame", err));
                 }
             };
+            restarting = false;
             turn_log.frame_wait = Some(turn_log.started.elapsed());
 
             let cua_frame = CuaFrameInput {
