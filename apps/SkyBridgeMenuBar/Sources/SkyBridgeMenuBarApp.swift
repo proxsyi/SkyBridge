@@ -414,6 +414,17 @@ final class BridgeViewModel: ObservableObject {
     }
 
     func stopProfiles() async {
+        final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+            func urlSession(
+                _ session: URLSession, task: URLSessionTask,
+                willPerformHTTPRedirection response: HTTPURLResponse,
+                newRequest request: URLRequest,
+                completionHandler: @escaping @Sendable (URLRequest?) -> Void
+            ) {
+                completionHandler(nil)
+            }
+        }
+
         let failure = "Stop not confirmed. End the session in Skydive."
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/profile-stop"),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
@@ -424,7 +435,7 @@ final class BridgeViewModel: ObservableObject {
         request.timeoutInterval = 2
         request.setValue("1", forHTTPHeaderField: "X-SkyBridge-Stop")
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await URLSession.shared.data(for: request, delegate: RejectRedirects())
             guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 202 else {
                 bannerMessage = failure
                 return
