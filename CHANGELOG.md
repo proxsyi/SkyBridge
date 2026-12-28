@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give the playback guard priority over early routing so a discarded utterance cannot send speculative text to the model. Guarded speech now waits for final recognition.
+
 - Report the selected Realtime adapter in capability status even before the first model check.
 
 - Stop Realtime commands and Guardian decisions from responses that start with contradictory status information. An explicit creation status must be `in_progress`.
