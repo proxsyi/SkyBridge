@@ -217,7 +217,9 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
         names.sort_unstable();
         names
     };
-    let mut expected = vec!["ok", "unix_ms"];
+    let mut expected = vec!["ok", "unix_ms", "gateway_bytes_received", "gateway_bytes_sent"];
+    assert_eq!(resources[0]["gateway_bytes_received"], 0);
+    assert_eq!(resources[0]["gateway_bytes_sent"], 0);
     if cfg!(target_os = "macos") {
         expected.extend(["cpu_time_ms", "physical_footprint_bytes", "resident_bytes"]);
     }
@@ -270,6 +272,12 @@ async fn bridge_switches_between_custom_agent_servers_and_official_mode_with_vau
     }
     assert!(done1, "expected Agent Server A task through Bridge to complete");
     assert_eq!(exec1.clicks.lock().unwrap()[0].1, Point { x: 222, y: 333 });
+    let traffic: Value = http_client
+        .get(format!("http://{}/admin/v1/resources", daemon.admin_addr))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(fields(&traffic), expected);
+    assert!(traffic["gateway_bytes_received"].as_u64().unwrap() > 0);
+    assert!(traffic["gateway_bytes_sent"].as_u64().unwrap() > 0);
     let _ = sim1.close().await;
 
     // 4. Hot-switch Bridge via `/admin/v1/switch` to Custom Agent Server B

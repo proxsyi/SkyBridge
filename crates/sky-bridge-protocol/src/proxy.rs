@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::Router;
@@ -682,8 +684,72 @@ fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Result<Vec<Ipv4Addr>
 // Per-Process L4 TCP / TLS Split-Router (`PerAppSplitProxy`)
 // ---------------------------------------------------------------------------
 
+/// Client-facing socket traffic routed to the local gateway, before TLS decoding.
+#[derive(Debug, Default)]
+pub struct GatewayBytes {
+    pub received: AtomicU64,
+    pub sent: AtomicU64,
+}
+
+struct MeteredSocket(TcpStream, Arc<GatewayBytes>);
+
+impl AsyncRead for MeteredSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.0).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = result {
+            let bytes = buf.filled().len() - before;
+            self.1.received.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncWrite for MeteredSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = result {
+            self.1.sent.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = result {
+            self.1.sent.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ProxyStats {
+    pub gateway: Arc<GatewayBytes>,
     pub intercepted_connections: AtomicU64,
     pub passthrough_connections: AtomicU64,
 }
@@ -897,6 +963,7 @@ fn spawn_split_accept_loop(
                         }
                         _ => router_c,
                     };
+                    let stream = MeteredSocket(stream, stats_c.gateway.clone());
                     if let Err(e) = serve_tls_axum_stream(stream, tls_c, router_c).await {
                         let msg = e.to_string();
                         if msg.contains("unexpected end of file")
@@ -996,6 +1063,7 @@ where
 
 #[derive(Debug, Default)]
 pub struct Socks5Stats {
+    pub gateway: Arc<GatewayBytes>,
     pub local_routed_connections: AtomicU64,
     pub external_routed_connections: AtomicU64,
 }
@@ -1176,6 +1244,7 @@ async fn handle_socks5_client(
                 serve_plain_axum_stream(server_side, router).await
             }
         };
+        let mut stream = MeteredSocket(stream, stats.gateway.clone());
         let copy_fut = async move { copy_bidirectional(&mut stream, &mut bridge_side).await };
         let _ = tokio::join!(serve_fut, copy_fut);
         Ok(())

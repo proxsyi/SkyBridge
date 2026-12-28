@@ -260,6 +260,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         persisted: Mutex::new(persisted.clone()),
         target,
         split_proxy: Some(Arc::clone(&split_proxy)),
+        socks_stats: socks5_proxy.as_ref().map(|proxy| proxy.stats.clone()),
         route_lease,
         app_support_dir,
         skydive_app_override: cli.skydive_app_path,
