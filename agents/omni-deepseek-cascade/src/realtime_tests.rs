@@ -97,6 +97,8 @@ async fn concurrent_turns() {
 
     send(&mut socket, delta("resp_first", "first-stale")).await;
     send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
+    // A late error for the actual cancel must not invalidate the other turn.
+    send(&mut socket, json!({"type":"error", "error":{"event_id":cancel["event_id"]}})).await;
     send(&mut socket, delta("resp_second", "second-only")).await;
     // Repeats the text already streamed, so it must not be delivered again.
     send(&mut socket, json!({"type":"response.output_text.done", "response_id":"resp_second",
@@ -334,6 +336,7 @@ async fn realtime_guardian_requires_complete_review() {
         for (id, status, expected) in [
             ("first", "completed", Decision::Allow),
             ("second", "incomplete", Decision::Block),
+            ("unknown_cancel", "completed", Decision::Block),
         ] {
             let turn = first.take().unwrap_or_else(check);
             let event = next_event(&mut socket, &listener).await;
@@ -347,8 +350,16 @@ async fn realtime_guardian_requires_complete_review() {
             send(&mut socket, delta(id, text)).await;
             let mut end = done(id, tag, status, text);
             end["response"]["model"] = json!("fixture");
-            send(&mut socket, end).await;
-            assert_eq!(turn.await.unwrap(), expected);
+            if id == "unknown_cancel" {
+                // This connection has never sent a cancellation. Even a matching
+                // final answer cannot make an unattributed provider error safe.
+                send(&mut socket, json!({"type":"error", "error":{"event_id":"skybridge-cancel-0"}})).await;
+                // The client may already have closed the failed socket.
+                let _ = socket.send(Message::text(end.to_string())).await;
+            } else {
+                send(&mut socket, end).await;
+            }
+            assert_eq!(turn.await.unwrap(), expected, "{id}");
         }
     }).await.unwrap();
 }
