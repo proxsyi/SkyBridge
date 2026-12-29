@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Redact credentials in text vision even when another URL parameter follows or a bearer scheme uses mixed case.
+
 - Keep local-only screenshots out of model trace videos on text-only turns. Preserve the capture time and dimensions.
 
 - Skip Base64 encoding and copying the current screenshot when text vision has already selected a text-only request.
