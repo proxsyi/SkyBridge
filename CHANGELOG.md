@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hide credential cues in editable screen text and explicitly labelled inline values, while keeping bare control names.
+
 - Start in Official mode without usable settings. Reject unknown mode overrides and require a ready Route Watchdog before switching from Official to Custom. Existing valid saved modes and explicit Custom starts are unchanged.
 
 - Retire buffered screenshots on interrupted or stale command receipts. Recheck input and session state before sending desktop requests while allowing fresh frames after an interruption.

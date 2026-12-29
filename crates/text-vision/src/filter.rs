@@ -96,7 +96,9 @@ pub(crate) fn visible(capture: &Capture) -> Result<Visible, Unavailable> {
         let (value, value_cut) = match content {
             None => (None, false),
             Some(text) if text.trim().is_empty() => (None, false),
-            Some(_) if hide => (Some(Value::Redacted), false),
+            Some(text) if hide || (element.role == Role::Input && sensitive(text)) => {
+                (Some(Value::Redacted), false)
+            }
             Some(text) => {
                 let (text, cut) = clean(text, limit, sensitive_window);
                 (Some(text), cut)
@@ -171,8 +173,13 @@ fn normalized(text: &str) -> String {
 }
 
 fn clean(text: &str, limit: usize, sensitive_window: bool) -> (Value, bool) {
+    // A neutral document can contain both the credential label and its value.
+    let cue = sensitive(text);
     let text = normalized(text);
     let text = text.trim();
+    if cue && (has_code(text) || text.split([':', '：', '=', '＝', '\n']).skip(1).any(|s| !s.trim().is_empty())) {
+        return (Value::Redacted, false);
+    }
     // Look at the whole text first, so shortening cannot hide a secret from the check.
     if secret(text) || (sensitive_window && has_code(text)) {
         return (Value::Redacted, false);
@@ -247,6 +254,44 @@ fn secret(text: &str) -> bool {
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[test]
+    fn inline_verification_code_is_hidden_without_a_sensitive_window() {
+        let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let view = visible(&Capture {
+            scope: crate::Scope {
+                app: crate::AppGrant::parse("com.apple.TextEdit").unwrap(),
+                process: 7,
+                window: 1,
+            },
+            window,
+            displays: vec![window],
+            elements: vec![Element {
+                role: Role::Input,
+                label: "Body".into(),
+                content: Some(Content::Visible("Verification code: 482913".into())),
+                frame: window,
+                clip: window,
+                exposed: true,
+                focused: true,
+                enabled: true,
+            }],
+            complete: true,
+        })
+        .unwrap();
+        assert_eq!(view.items[0].shown.label, "Body");
+        assert!(matches!(view.items[0].shown.value, Some(Value::Redacted)));
+    }
+
+    #[test]
+    fn full_width_inline_separator_hides_static_value() {
+        assert!(matches!(clean("密码：sample", 100, false).0, Value::Redacted));
+    }
+
+    #[test]
+    fn invisible_boundary_before_pin_does_not_hide_the_cue() {
+        assert!(matches!(clean("My\u{200b}PIN: sample", 100, false).0, Value::Redacted));
+    }
 
     #[test]
     fn query_fields_after_a_credential_do_not_hide_it() {
