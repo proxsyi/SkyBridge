@@ -52,7 +52,7 @@ struct BridgeStatusResponse: Codable {
 final class BridgeViewModel: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var status: BridgeStatusResponse?
-    @Published var urlInput: String = "http://127.0.0.1:8765"
+    @Published var urlInput: String = ""
     @Published var presetNameInput: String = ""
     @Published var isSwitching: Bool = false
     @Published var isRunningBootstrap: Bool = false
@@ -486,6 +486,10 @@ final class BridgeViewModel: ObservableObject {
 
     func switchMode(to mode: String, customURL: String? = nil, presetName: String? = nil) async {
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/switch") else { return }
+        if mode == "custom", (customURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            bannerMessage = "Enter a custom server URL first."
+            return
+        }
         isSwitching = true
         bannerMessage = nil
         defer { isSwitching = false }

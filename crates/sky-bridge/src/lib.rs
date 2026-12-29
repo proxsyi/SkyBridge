@@ -19,7 +19,7 @@ pub mod upstream_router;
 
 use crate::admin_api::{
     default_bridge_config_path, normalize_upstream_url, spawn_admin_server, BridgeControlState,
-    PersistedBridgeConfig, DEFAULT_ADMIN_ADDR, DEFAULT_CUSTOM_UPSTREAM_URL,
+    PersistedBridgeConfig, DEFAULT_ADMIN_ADDR,
 };
 use crate::profile_vault::{
     default_skydive_app_support_dir, profile_key_for_mode, switch_tasks_vault_in_dir,
@@ -174,9 +174,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
     {
         anyhow::bail!("Invalid saved Realtime profile");
     }
-    if persisted.upstream_url.is_empty() {
-        persisted.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();
-    }
+
     if let Some(m) = cli.mode.as_deref() {
         persisted.mode = if m.eq_ignore_ascii_case("official") {
             BridgeRoutingMode::Official
@@ -185,6 +183,12 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         } else {
             anyhow::bail!("Invalid routing mode: expected official or custom");
         };
+    }
+    if persisted.mode == BridgeRoutingMode::Custom && persisted.upstream_url.trim().is_empty() {
+        if cli.mode.is_some() {
+            anyhow::bail!("Custom mode requires a server URL");
+        }
+        persisted.mode = BridgeRoutingMode::Official;
     }
     if let Err(err) = persisted.save(&config_path) {
         warn!(kind = ?err.kind(), "could not save bridge settings at startup");
