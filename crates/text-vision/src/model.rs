@@ -184,7 +184,7 @@ pub struct Capture {
     pub displays: Vec<Rect>,
     /// In reading order.
     pub elements: Vec<Element>,
-    /// The whole window was read. `false` if a limit was reached.
+    /// Set false if the walk was truncated or failed. The observer rejects partial captures.
     pub complete: bool,
 }
 

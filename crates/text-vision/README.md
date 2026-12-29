@@ -41,7 +41,7 @@ An `Observer` captures on its own thread, so observation continues while a model
 - Reading began after the last action settled, at most 1.5 seconds ago, and no interruption came since.
 - The capture finished within 400 ms.
 
-A failed capture also retires the view before it.
+A failed or incomplete capture retires the previous view. The observer returns `Unreadable` for incomplete scans or withheld non-input content rather than sending partial text: a missing label might identify a secret. Large windows may therefore use screenshots more often. Screenshots are outside this filter.
 
 ## What a view contains
 

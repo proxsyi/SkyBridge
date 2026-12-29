@@ -149,3 +149,63 @@ Unrelated text items not listed: 1."#
     );
     assert!(!second.needs_screenshot());
 }
+
+/// The missing part of a scan might contain the only hint that a number is a code.
+#[test]
+fn truncated_capture_is_not_model_context() {
+    assert_unreadable(false);
+}
+
+#[test]
+fn withheld_sibling_cannot_hide_the_only_sensitivity_cue() {
+    assert_unreadable(true);
+}
+
+fn assert_unreadable(missing_cue: bool) {
+    struct Truncated { missing_cue: bool }
+    impl Source for Truncated {
+        fn scope(&self) -> Result<Scope, Unavailable> {
+            Ok(Scope {
+                app: AppGrant::parse("com.apple.TextEdit").unwrap(),
+                process: 7,
+                window: 1,
+            })
+        }
+
+        fn capture(&self, _: Instant) -> Result<Capture, Unavailable> {
+            Ok(Capture {
+                scope: self.scope()?,
+                window: WINDOW,
+                displays: vec![Rect::new(0.0, 0.0, 1000.0, 800.0)],
+                elements: {
+                    let mut fields = vec![element(
+                        Role::Input,
+                        "Value",
+                        Some(Content::Visible("482913".into())),
+                        Rect::new(120.0, 140.0, 200.0, 30.0),
+                    )];
+                    if self.missing_cue {
+                        fields.push(element(Role::Text, "", Some(Content::Withheld),
+                            Rect::new(120.0, 110.0, 200.0, 20.0)));
+                    }
+                    fields
+                },
+                complete: self.missing_cue,
+            })
+        }
+    }
+    let observer = Observer::start(Arc::new(Truncated { missing_cue }), Arc::new(|| Some(1))).unwrap();
+    let request = Request {
+        goal: "Read the value",
+        viewport: Viewport { frame: (500, 400), extent: (500, 400) },
+    };
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        match observer.take(&request) {
+            Err(Unavailable::Stale) if Instant::now() < until => std::thread::yield_now(),
+            Err(Unavailable::Unreadable) => break,
+            Err(other) => panic!("unexpected capture error: {other:?}"),
+            Ok(_) => panic!("partial view was passed to the model context builder"),
+        }
+    }
+}

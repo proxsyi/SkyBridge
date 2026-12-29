@@ -39,6 +39,12 @@ pub(crate) fn visible(capture: &Capture) -> Result<Visible, Unavailable> {
     if capture.elements.iter().any(|element| element.role == Role::Secure) {
         return Err(Unavailable::SecureInput);
     }
+    // A missing sibling can be the only indication that a value is sensitive.
+    if !capture.complete || capture.elements.iter().any(|element| {
+        element.role != Role::Input && matches!(element.content, Some(Content::Withheld))
+    }) {
+        return Err(Unavailable::Unreadable);
+    }
     let sensitive_window = capture.elements.iter().any(|element| {
         sensitive(&element.label)
             || matches!(&element.content, Some(Content::Visible(text) | Content::Whole(text))
@@ -46,7 +52,7 @@ pub(crate) fn visible(capture: &Capture) -> Result<Visible, Unavailable> {
     });
 
     let mut items = Vec::new();
-    let mut ambiguous = !capture.complete;
+    let mut ambiguous = false;
     for element in &capture.elements {
         let Some(region) = Element::region(element.frame, element.clip, capture.window) else {
             continue; // scrolled away or outside the window

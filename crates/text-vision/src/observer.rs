@@ -115,10 +115,14 @@ impl Observer {
         Ok(Context::build(observation, delivered.as_deref(), request))
     }
 
-    fn check_fresh(&self, observation: &Observation) -> Result<(), Unavailable> {
+    fn check_fresh(&self, observation: &Arc<Observation>) -> Result<(), Unavailable> {
         let generation = (self.live)().ok_or(Unavailable::Closed)?;
-        let fresh = generation == observation.generation
-            && observation.started >= self.shared.lock().fence
+        // A failed scan can retire the view while the caller checks the window.
+        let state = self.shared.lock();
+        let latest = state.latest.as_ref().map_err(|reason| *reason)?;
+        let fresh = Arc::ptr_eq(latest, observation)
+            && generation == observation.generation
+            && observation.started >= state.fence
             && observation.started.elapsed() <= MAX_AGE;
         fresh.then_some(()).ok_or(Unavailable::Stale)
     }
