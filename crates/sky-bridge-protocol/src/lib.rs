@@ -125,7 +125,23 @@ pub struct SessionHandle {
     pub(crate) inner: Arc<SessionInner>,
 }
 
+/// A shared, irreversible admission fence for sessions owned by one profile.
+#[derive(Default)]
+pub struct DispatchGate(std::sync::Mutex<bool>);
+
+impl DispatchGate {
+    /// Prevent new command admissions. Already admitted writes can still finish.
+    pub fn retire(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+}
+
 impl SessionHandle {
+    /// Bind once during session setup, before giving the backend its handle.
+    pub fn bind_dispatch_gate(&self, gate: Arc<DispatchGate>) -> anyhow::Result<()> {
+        self.inner.dispatch_gate.set(gate).map_err(|_| anyhow::anyhow!("dispatch gate already bound"))
+    }
+
     /// True from the moment transport teardown starts, before receipt waiters are dropped.
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(std::sync::atomic::Ordering::Acquire)

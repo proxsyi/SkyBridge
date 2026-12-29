@@ -109,6 +109,7 @@ pub(crate) struct SessionInner {
     #[cfg(test)]
     capture_writes: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub(crate) next_batch_seq: AtomicU64,
+    pub(crate) dispatch_gate: OnceLock<Arc<crate::DispatchGate>>,
     command_owners: StdMutex<HashMap<String, CommandOwner>>,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
@@ -470,13 +471,27 @@ impl SessionInner {
                     }]
                 );
         // No await between this last focus/input check and sequence allocation.
-        if scroll.is_some_and(|fence| !fence.current(self))
-            || turn.as_ref().and_then(|scope| scope.reviewed_input_epoch)
-                .is_some_and(|epoch| epoch != self.input_epoch())
-        {
-            return Err(crate::named_app::InputBlocked.into());
-        }
-        let batch_seq = self.next_batch_seq.fetch_add(1, Ordering::SeqCst);
+        // Order retirement and admission under the same short lock. Never hold
+        // it across I/O; previously admitted writes still own their cleanup.
+        let batch_seq = {
+            let _admission = if let Some(gate) = self.dispatch_gate.get().filter(|_| !cleanup) {
+                // Unlike an ordinary preemption, retirement is terminal for this profile.
+                let retired = gate.0.lock().map_err(|_| crate::named_app::InputBlocked)?;
+                if *retired {
+                    return Err(crate::named_app::InputBlocked.into());
+                }
+                Some(retired)
+            } else {
+                None
+            };
+            if scroll.is_some_and(|fence| !fence.current(self))
+                || turn.as_ref().and_then(|scope| scope.reviewed_input_epoch)
+                    .is_some_and(|epoch| epoch != self.input_epoch())
+            {
+                return Err(crate::named_app::InputBlocked.into());
+            }
+            self.next_batch_seq.fetch_add(1, Ordering::SeqCst)
+        };
         let rx = registration.map(|mut pending| {
             let (tx, rx) = oneshot::channel();
             pending.insert(
@@ -1196,6 +1211,7 @@ pub async fn accept_webrtc_session(
         stall_write: false,
         #[cfg(test)]
         capture_writes: None,
+        dispatch_gate: OnceLock::new(),
         next_batch_seq: AtomicU64::new(1), // 1-indexed
         command_owners: StdMutex::default(),
         pending_batches: Mutex::new(HashMap::new()),
@@ -2303,6 +2319,7 @@ mod session_end_tests {
             stop_writes: tokio::sync::watch::channel(false).0,
             stall_write: false,
             capture_writes: None,
+            dispatch_gate: OnceLock::new(),
             next_batch_seq: AtomicU64::new(2),
             command_owners: StdMutex::default(),
             pending_batches: Mutex::new(HashMap::new()),
@@ -3483,6 +3500,15 @@ mod session_end_tests {
 
     #[tokio::test]
     async fn guardian_confirm_cannot_outlive_input_at_admission() {
+        reject_stale_confirmation(false).await;
+    }
+
+    #[tokio::test]
+    async fn guardian_confirm_cannot_outlive_profile_at_admission() {
+        reject_stale_confirmation(true).await;
+    }
+
+    async fn reject_stale_confirmation(retire_profile: bool) {
         use crate::guardian::{ConfirmResolver, Decision};
         struct Allow;
         #[async_trait::async_trait]
@@ -3503,6 +3529,8 @@ mod session_end_tests {
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
         let handle = SessionHandle { inner: inner.clone() };
+        let profile = Arc::new(crate::DispatchGate::default());
+        handle.bind_dispatch_gate(profile.clone()).unwrap();
         let mut turn = crate::OgTurnStreamer::guarded(handle, 10, Arc::new(TestGuardian(Decision::Confirm)))
             .with_confirm_resolver(Arc::new(Allow));
         let pending = inner.pending_batches.lock().await;
@@ -3520,7 +3548,11 @@ mod session_end_tests {
             assert_eq!(event["type"], kind);
         }
         let seq = inner.next_batch_seq.load(Ordering::SeqCst);
-        inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+        if retire_profile {
+            profile.retire();
+        } else {
+            inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         drop(pending);
         assert!(send.await.is_err(), "admitted stale approved text");
         assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), seq);
