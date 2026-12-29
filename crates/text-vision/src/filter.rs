@@ -85,7 +85,8 @@ pub(crate) fn visible(capture: &Capture) -> Result<Visible, Unavailable> {
             }
         };
         let hide = sensitive(&element.label)
-            || (sensitive_window && element.role == Role::Input && element.label.trim().is_empty());
+            || (sensitive_window && element.role == Role::Input
+                && !matches!(&label, Value::Text(name) if !name.is_empty()));
         let (value, value_cut) = match content {
             None => (None, false),
             Some(text) if text.trim().is_empty() => (None, false),
