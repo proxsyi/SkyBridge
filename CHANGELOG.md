@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Withhold input values in sensitive windows when the displayed label is empty or redacted.
+
 - Redact text vision values even when invisible formatting splits a sensitive field name.
 
 - Optionally add the visible text of apps you name to model requests for a managed HTTP or Realtime profile, and leave out the screenshot on steps where the text is enough. Off by default. It needs an exact profile URL, a list of signed apps and Accessibility access, and falls back to screenshots whenever fresh, visible and redacted text cannot be established. The reader is a separate `text-vision` crate without dependencies.

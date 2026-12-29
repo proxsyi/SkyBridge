@@ -63,7 +63,7 @@ impl Source for Desktop {
                 focused: true,
                 ..element(
                     Role::Input,
-                    "Body",
+                    if notice.is_some() { "Body" } else { "\u{200b}" },
                     visible(body),
                     Rect::new(120.0, 140.0, 600.0, 400.0),
                 )
@@ -126,6 +126,7 @@ fn feedback_after_an_action_is_fresh_visible_and_redacted() {
 
     let first = next();
     assert!(first.needs_screenshot(), "nothing grounds the first view");
+    assert!(!first.text().contains("Draft"), "visually unnamed input disclosed");
     observer.delivered(&first);
 
     *desktop.screen.lock().unwrap() =
