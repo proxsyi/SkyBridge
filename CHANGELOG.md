@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remember an explicit OpenRouter requirement for reasoning even if the screen changes before the retry. The next fresh turn avoids repeating the rejected request.
+
 - Recheck screen text age before HTTP submission and Realtime writer handoff. The original capture deadline applies through request preparation and Realtime handshake waits, not subsequent HTTP connection setup or queued writes.
 
 - Withhold screen text if input changes or the session closes between reading the window and submitting the request, even when the video timestamp remains valid.

@@ -59,6 +59,15 @@ fn use_minimal_reasoning(body: &mut Value) {
     body["max_tokens"] = json!(2560);
 }
 
+fn explicitly_requires_reasoning(body: &str) -> bool {
+    let Ok(error) = serde_json::from_str::<Value>(body) else { return false };
+    let Some(message) = error.pointer("/error/message").and_then(Value::as_str) else { return false };
+    let message = message.trim().trim_end_matches('.');
+    message.eq_ignore_ascii_case("reasoning is mandatory for this endpoint and cannot be disabled")
+        || message.eq_ignore_ascii_case("reasoning is mandatory for this model")
+        || message.eq_ignore_ascii_case("reasoning is mandatory")
+}
+
 /// Persistent connection-pooled streaming CUA client for OpenAI-compatible chat/vision endpoints.
 #[derive(Clone)]
 pub struct DeepSeekCuaClient {
@@ -341,6 +350,11 @@ impl DeepSeekCuaClient {
                 && !openrouter_reasoning_fallback_used
                 && err_body.to_ascii_lowercase().contains("reasoning")
             {
+                // A retired observation can prevent the retry. Keep a definitive
+                // rejection for the next fresh turn, not a generic parameter error.
+                if !enable_thinking && explicitly_requires_reasoning(&err_body) {
+                    self.reasoning_required.store(true, Ordering::Relaxed);
+                }
                 openrouter_reasoning_fallback_used = true;
                 use_minimal_reasoning(&mut body);
                 warn!(
@@ -1075,6 +1089,16 @@ mod tests {
         assert!(matches!(outcome, CuaStreamOutcome::Cancelled { partial_content, .. } if partial_content == "a"));
     }
 
+    #[test]
+    fn reasoning_hint_requires_a_definitive_message() {
+        assert!(!explicitly_requires_reasoning(
+            r#"{"error":{"message":"unsupported reasoning parameter","detail":"reasoning is mandatory"}}"#,
+        ));
+        assert!(explicitly_requires_reasoning(
+            r#"{"error":{"message":"Reasoning is mandatory."}}"#,
+        ));
+    }
+
     #[tokio::test]
     async fn openrouter_remembers_that_reasoning_is_mandatory() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1100,7 +1124,7 @@ mod tests {
                         let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(resp.as_bytes()).await;
                     } else if n == 4 || request.contains("\"enabled\":false") {
-                        let body = "{\"error\":{\"message\":\"reasoning is mandatory for this model\"}}";
+                        let body = "{\"error\":{\"message\":\"Reasoning is mandatory for this endpoint and cannot be disabled.\"}}";
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),
@@ -1175,5 +1199,13 @@ mod tests {
         assert_eq!(error.to_string(), "Screen frame retired before HTTP compatibility retry");
         assert!(!error.is::<crate::realtime_socket::RetiredFrame>());
         assert!(!error.is::<RetryableRequestError>());
+
+        // A new task on the pooled client should need just one fresh POST.
+        let fresh = CuaFrameInput { capture_ntp_ms: 1002, ..frame };
+        let messages = vec![json!({"role":"user", "content":"next task"})];
+        let outcome = guarded.clone().stream_turn(2, &fresh, messages, CancellationToken::new(), &mut sink)
+            .await.unwrap();
+        assert!(matches!(outcome, CuaStreamOutcome::Completed { .. }));
+        assert_eq!(attempts.load(Ordering::SeqCst), 8);
     }
 }
