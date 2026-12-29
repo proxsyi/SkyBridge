@@ -325,7 +325,7 @@ private struct VisualStageCanvas: View {
 
                 GeometryReader { geo in
                     ZStack {
-                        if let nsImage = store.currentFrameImage {
+                        if turn.frameIndex != nil, let nsImage = store.currentFrameImage {
                             let fw = CGFloat(max(1, turn.frameWidth))
                             let fh = CGFloat(max(1, turn.frameHeight))
                             let availW = max(1, geo.size.width - 28)
@@ -358,8 +358,8 @@ private struct VisualStageCanvas: View {
                                     drawH: drawH
                                 )
                             }
-                        } else if store.isDecodingFrame {
-                            ProgressView("Decoding frame #\(turn.frameIndex)…")
+                        } else if store.isDecodingFrame, let index = turn.frameIndex {
+                            ProgressView("Decoding frame #\(index)…")
                                 .controlSize(.regular)
                         } else {
                             ContentUnavailableView(
@@ -424,7 +424,8 @@ private struct VisualStageCanvas: View {
 
             Spacer()
 
-            Text(verbatim: "\(turn.frameWidth)×\(turn.frameHeight) · Frame #\(turn.frameIndex)")
+            let frameLabel = turn.frameIndex.map { "Frame #\($0)" } ?? "No recorded frame"
+            Text(verbatim: "\(turn.frameWidth)×\(turn.frameHeight) · \(frameLabel)")
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
 

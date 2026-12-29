@@ -1793,6 +1793,13 @@ impl SessionOrchestrator {
             turn_log.request_build = Some(request_build_elapsed);
 
             let turn_started_unix_ms = unix_now_ms();
+            // Keep the original JPEG for local freshness checks, not the text-only trace.
+            let trace_frame = || CuaFrameInput {
+                width: cua_frame.width,
+                height: cua_frame.height,
+                capture_ntp_ms: cua_frame.capture_ntp_ms,
+                jpeg_bytes: if text_only { Vec::new() } else { cua_frame.jpeg_bytes.clone() },
+            };
             let trace_req_body = self.tracer.as_ref().map(|_| {
                 let mut recorded = messages.clone();
                 if text_context.is_some() {
@@ -1908,7 +1915,7 @@ impl SessionOrchestrator {
                             subgoal: current_subgoal.clone(),
                             is_verification,
                             endpoint_url: self.cua.endpoint_url().to_owned(),
-                            frame: cua_frame.clone(),
+                            frame: trace_frame(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
                             status: format!("{status}: {scrubbed_err}"),
@@ -1988,7 +1995,7 @@ impl SessionOrchestrator {
                             subgoal: current_subgoal.clone(),
                             is_verification,
                             endpoint_url: self.cua.endpoint_url().to_owned(),
-                            frame: cua_frame.clone(),
+                            frame: trace_frame(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
                             status: "cancelled".to_owned(),
@@ -2177,7 +2184,7 @@ impl SessionOrchestrator {
                         subgoal: current_subgoal.clone(),
                         is_verification,
                         endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: cua_frame.clone(),
+                        frame: trace_frame(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
                         status: "completed".to_owned(),
@@ -2268,7 +2275,7 @@ impl SessionOrchestrator {
                         subgoal: current_subgoal.clone(),
                         is_verification,
                         endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: cua_frame.clone(),
+                        frame: trace_frame(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
                         status: "completed".to_owned(),
@@ -2314,7 +2321,7 @@ impl SessionOrchestrator {
                         subgoal: current_subgoal.clone(),
                         is_verification,
                         endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: cua_frame.clone(),
+                        frame: trace_frame(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
                         status: "completed".to_owned(),
@@ -2372,7 +2379,7 @@ impl SessionOrchestrator {
                             subgoal: current_subgoal.clone(),
                             is_verification,
                             endpoint_url: self.cua.endpoint_url().to_owned(),
-                            frame: cua_frame.clone(),
+                            frame: trace_frame(),
                             current_data_url: data_url.clone(),
                             request_body: req_body,
                             status: "completed".to_owned(),
@@ -2424,7 +2431,7 @@ impl SessionOrchestrator {
                         subgoal: current_subgoal.clone(),
                         is_verification,
                         endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: cua_frame.clone(),
+                        frame: trace_frame(),
                         current_data_url: data_url.clone(),
                         request_body: req_body,
                         status: "completed".to_owned(),
@@ -2499,7 +2506,7 @@ impl SessionOrchestrator {
                     subgoal: current_subgoal.clone(),
                     is_verification,
                     endpoint_url: self.cua.endpoint_url().to_owned(),
-                    frame: cua_frame.clone(),
+                    frame: trace_frame(),
                     current_data_url: data_url.clone(),
                     request_body: req_body,
                     status: "completed".to_owned(),

@@ -114,7 +114,13 @@ impl SessionModelTracer {
                 width: rec.frame.width,
                 height: rec.frame.height,
                 capture_ntp_ms: Some(rec.frame.capture_ntp_ms),
-                jpeg_bytes: rec.frame.jpeg_bytes,
+                // Traced image turns always retain the live URL. Without it the frame
+                // was local evidence only; the kit otherwise encodes raw bytes anyway.
+                jpeg_bytes: if rec.current_data_url.is_empty() {
+                    Vec::new()
+                } else {
+                    rec.frame.jpeg_bytes
+                },
             },
             current_data_url: rec.current_data_url,
             request_body: rec.request_body,
@@ -273,6 +279,25 @@ mod tests {
             peer_errors: Vec::new(),
         });
 
+        // A text-only request still has a fresh local frame for completion checks.
+        let f3 = make_test_jpeg(640, 360, 55, 155, 80, 100_900);
+        let (_, u3, m3) = history.build_text_only(&f3, None);
+        tracer.record_cua_turn(CuaTurnTraceRecord {
+            unix_ms: unix_now_ms(),
+            task_id: 1,
+            turn_index: 3,
+            subgoal: "Read the label".into(),
+            is_verification: false,
+            endpoint_url: "https://example.invalid/v1/chat/completions".into(),
+            frame: f3,
+            current_data_url: u3,
+            request_body: json!({"messages": m3}),
+            status: "completed".into(),
+            raw_response_content: "inspect".into(),
+            telemetry: None,
+            client_execution_outcome: "completed".into(),
+            peer_errors: vec![],
+        });
         tracer.flush_and_close().await;
 
         let cua_jsonl = fs::read_to_string(tracer.session_dir().join("cua_turns.jsonl")).unwrap();
@@ -282,7 +307,11 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2]["frame"]["width"], 640);
+        assert_eq!(lines[2]["frame"]["height"], 360);
+        assert_eq!(lines[2]["frame"]["capture_ntp_ms"], 100_900);
+        assert_eq!(lines[2]["frame"]["video_ref"], "", "unsent screenshot recorded");
         for (line, reported) in lines.iter().zip([false, true]) {
             let usage = &line["response"]["telemetry"];
             assert_eq!(usage["cached_tokens"], 0);
