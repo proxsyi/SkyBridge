@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retire previous command-format instructions on task replacement and report rejected finishes without implying another check occurred.
+
 - Process complete speech frames directly from incoming packets and retain at most one frame of scratch space between packets.
 
 - Show provider-reported cached tokens instead of inferring a hit rate from inconsistent prompt totals. Missing or ambiguous legacy cache usage displays as unknown.

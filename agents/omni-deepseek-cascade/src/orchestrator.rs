@@ -2,7 +2,7 @@ use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
     CuaStreamOutcome, DeepSeekTurnTelemetry, InferenceTimeout, RetryableRequestError, EMPTY_REPLY_NOTICE,
-    REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
+    PARSE_GUIDANCE, REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
@@ -2143,7 +2143,7 @@ impl SessionOrchestrator {
             if summary.emitted_commands == 0 {
                 if !og_parse_errors.is_empty() {
                     let outcome_desc = format!(
-                        "0 commands executed [OgParseError: {} — output ONLY valid newline-delimited og DSL commands]",
+                        "0 commands executed [OgParseError: {}{PARSE_GUIDANCE}]",
                         og_parse_errors.join(" | ")
                     );
                     if let (Some(tracer), Some(req_body)) =
