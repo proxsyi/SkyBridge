@@ -105,13 +105,6 @@ pub(crate) fn attach(messages: &mut [Value], text: &str) {
     }
 }
 
-/// Remove the live screenshot. Pictures of earlier turns stay as they are.
-pub(crate) fn drop_screenshot(messages: &mut [Value]) {
-    if let Some(parts) = live_parts(messages) {
-        parts.retain(|part| part["type"] != "image_url");
-    }
-}
-
 fn live_parts(messages: &mut [Value]) -> Option<&mut Vec<Value>> {
     messages.last_mut()?.get_mut("content")?.as_array_mut()
 }
@@ -131,8 +124,8 @@ mod tests {
             capture_ntp_ms: 1,
             jpeg_bytes: vec![1],
         };
-        let (prompt, _, mut messages) = history.build_once(&frame, None, false);
-        drop_screenshot(&mut messages);
+        let (prompt, saved, mut messages) = history.build_text_only(&frame, None);
+        assert!(saved.is_empty(), "a text-only turn built a history image");
         attach(&mut messages, "visible marker");
 
         let http = Value::Array(messages.clone()).to_string();
@@ -147,7 +140,7 @@ mod tests {
             );
         }
 
-        history.record_completed_turn(&frame, prompt, String::new(), "press a".into(), "completed");
+        history.record_completed_turn(&frame, prompt, saved, "press a".into(), "completed");
         let (_, _, next) = history.build_once(&frame, None, false);
         let next = Value::Array(next).to_string();
         assert!(!next.contains("visible marker"));

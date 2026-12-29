@@ -1707,8 +1707,13 @@ impl SessionOrchestrator {
                 None => None,
             };
 
+            // A retry and ordered dictation always keep the screenshot.
+            let text_only = failed_requests == 0
+                && policy.dictation_hint().is_none()
+                && matches!((&text_turns, &text_context), (Some(turns), Some(context))
+                    if turns.may_skip_screenshot(context));
             let capture = sampled.frame.capture_ntp_ms;
-            let (current_subgoal, turn_enable_thinking, user_prompt, mut data_url, mut messages, request_build_elapsed, mut streamer) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, mut messages, request_build_elapsed, mut streamer) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -1756,7 +1761,9 @@ impl SessionOrchestrator {
                 // Measured narrowly around just assembling this turn's messages, not
                 // the state-lock wait: the "request build" telemetry stage.
                 let build_started = Instant::now();
-                let (p, u, m) = if matches!(self.cua, CuaClient::Realtime(_)) {
+                let (p, u, m) = if text_only {
+                    history.build_text_only(&cua_frame, method)
+                } else if matches!(self.cua, CuaClient::Realtime(_)) {
                     history.build_once(&cua_frame, method, self.tracer.is_some())
                 } else {
                     history.build_http_messages(&cua_frame, method, failed_requests, self.tracer.is_some())
@@ -1784,16 +1791,6 @@ impl SessionOrchestrator {
                 (subgoal, enable_thinking, p, u, m, request_build_elapsed, streamer)
             };
             turn_log.request_build = Some(request_build_elapsed);
-
-            // A retry and ordered dictation always keep the screenshot.
-            let text_only = failed_requests == 0
-                && policy.dictation_hint().is_none()
-                && matches!((&text_turns, &text_context), (Some(turns), Some(context))
-                    if turns.may_skip_screenshot(context));
-            if text_only {
-                text_context::drop_screenshot(&mut messages);
-                data_url = String::new();
-            }
 
             let turn_started_unix_ms = unix_now_ms();
             let trace_req_body = self.tracer.as_ref().map(|_| {
