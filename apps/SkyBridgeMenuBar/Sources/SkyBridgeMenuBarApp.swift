@@ -520,6 +520,8 @@ final class BridgeViewModel: ObservableObject {
                    (st.route_watchdog_ready == false) && !st.system_route_installed && st.watchdog_update_required != true {
                     bannerMessage = "Click \"Authorize\" above to install the on-demand route watchdog and local root CA."
                 }
+            } else if (resp as? HTTPURLResponse)?.statusCode == 409 {
+                bannerMessage = "Custom mode requires a ready Route Watchdog. Check setup and try again."
             } else {
                 bannerMessage = "Switch failed. Use an http:// or https:// server URL, or ws://127.0.0.1:PORT/p/MODEL/v1/realtime for local Realtime."
             }

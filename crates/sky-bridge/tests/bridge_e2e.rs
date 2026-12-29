@@ -42,6 +42,60 @@ fn capability_test_cli(temp_dir: &std::path::Path, upstream_url: Option<String>,
 }
 
 #[tokio::test]
+async fn routing_guard_first_run_stays_official() {
+    let dir = std::env::temp_dir().join(format!("sky_first_{}", uuid::Uuid::new_v4()));
+    let mut cli = capability_test_cli(&dir, None, "official");
+    cli.mode = None;
+    let daemon = start_bridge_daemon(cli).await.unwrap();
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("bridge_config.json")).unwrap()).unwrap();
+    let intercept = daemon.split_proxy.is_intercept_enabled();
+    daemon.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(saved["mode"], "official");
+    assert!(!intercept);
+}
+
+#[tokio::test]
+async fn routing_guard_unknown_override_never_enables_custom() {
+    let dir = std::env::temp_dir().join(format!("sky_mode_{}", uuid::Uuid::new_v4()));
+    let result = start_bridge_daemon(capability_test_cli(&dir, None, "offical")).await;
+    if let Ok(daemon) = &result {
+        daemon.shutdown().await;
+    }
+    let written = dir.join("bridge_config.json").exists();
+    if dir.exists() {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert_eq!(
+        result.err().expect("accepted invalid mode").to_string(),
+        "Invalid routing mode: expected official or custom"
+    );
+    assert!(!written);
+}
+
+#[tokio::test]
+async fn routing_guard_disabled_watchdog_blocks_official_to_custom() {
+    let dir = std::env::temp_dir().join(format!("sky_switch_{}", uuid::Uuid::new_v4()));
+    let daemon = start_bridge_daemon(capability_test_cli(&dir, None, "official"))
+        .await
+        .unwrap();
+    let path = dir.join("bridge_config.json");
+    let saved = std::fs::read(&path).unwrap();
+    let response = reqwest::Client::builder().no_proxy().build().unwrap()
+        .post(format!("http://{}/admin/v1/switch", daemon.admin_addr))
+        .json(&json!({"mode":"custom", "upstream_url":"http://127.0.0.1:1", "relaunch_skydive":false}))
+        .send().await.unwrap();
+    let intercept = daemon.split_proxy.is_intercept_enabled();
+    let after = std::fs::read(path).unwrap();
+    daemon.shutdown().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert!(!intercept);
+    assert_eq!(saved, after);
+}
+
+#[tokio::test]
 async fn realtime_profile_invalid_saved_socket_never_starts_the_default_server_route() {
     let dir = std::env::temp_dir().join(format!("sky_bridge_bad_ws_{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

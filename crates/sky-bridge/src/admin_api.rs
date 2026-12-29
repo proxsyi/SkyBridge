@@ -113,7 +113,7 @@ pub struct PersistedBridgeConfig {
 impl Default for PersistedBridgeConfig {
     fn default() -> Self {
         Self {
-            mode: BridgeRoutingMode::Custom,
+            mode: BridgeRoutingMode::Official,
             upstream_url: DEFAULT_CUSTOM_UPSTREAM_URL.to_owned(),
             presets: vec![AgentServerPreset {
                 name: "Local Default Server (127.0.0.1:8765)".to_owned(),
@@ -484,6 +484,17 @@ async fn handle_switch(
     Json(req): Json<SwitchModeRequest>,
 ) -> Response {
     let mut cfg = state.persisted.lock().await;
+    // Reject before probing a new endpoint, saving it, or changing the active vault.
+    if cfg.mode == BridgeRoutingMode::Official
+        && req.mode == BridgeRoutingMode::Custom
+        && !state.route_lease.probe_watchdog_ready().await
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Route Watchdog is not ready for Custom mode" })),
+        )
+            .into_response();
+    }
     if let Some(raw_url) = req.upstream_url.as_deref() {
         let clean = normalize_upstream_url(raw_url);
         if clean.is_empty() {
