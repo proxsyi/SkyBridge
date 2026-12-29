@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.
+
 - Keep a short record of completed steps during context rollover without carrying their arguments, images or typed text into that record.
 
 - Plan spoken clauses from previews by default and allow a single bounded scroll or pause before the final transcript. Tentative text may reach your provider and add cost. Set `SKY_BRIDGE_SPECULATIVE_ROUTING=0` to wait for final speech. Playback guard still requires finals.

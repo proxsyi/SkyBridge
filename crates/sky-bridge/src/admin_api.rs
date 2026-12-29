@@ -33,7 +33,6 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:8766";
-pub const DEFAULT_CUSTOM_UPSTREAM_URL: &str = "http://127.0.0.1:8765";
 
 /// What kind of server a saved connection's URL was probed to be.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -114,12 +113,8 @@ impl Default for PersistedBridgeConfig {
     fn default() -> Self {
         Self {
             mode: BridgeRoutingMode::Official,
-            upstream_url: DEFAULT_CUSTOM_UPSTREAM_URL.to_owned(),
-            presets: vec![AgentServerPreset {
-                name: "Local Default Server (127.0.0.1:8765)".to_owned(),
-                url: "http://127.0.0.1:8765".to_owned(),
-                kind: ConnectionKind::Native,
-            }],
+            upstream_url: String::new(),
+            presets: Vec::new(),
         }
     }
 }
@@ -150,16 +145,12 @@ impl PersistedBridgeConfig {
                         || u.starts_with("https://")
                         || is_realtime_profile_url(u)
                 });
-                if parsed.presets.is_empty() {
-                    parsed.presets = Self::default().presets;
-                }
-                // Keep even an invalid WebSocket target so startup validation can
-                // reject it, rather than silently routing to the default server.
+                // Preserve socket targets for strict startup validation.
                 if !parsed.upstream_url.starts_with("http://")
                     && !parsed.upstream_url.starts_with("https://")
                     && websocket_scheme(&parsed.upstream_url).is_none()
                 {
-                    parsed.upstream_url = DEFAULT_CUSTOM_UPSTREAM_URL.to_owned();
+                    parsed.upstream_url.clear();
                 }
                 return parsed;
             }
@@ -548,6 +539,13 @@ async fn handle_switch(
         }
         next.upstream_url = clean.clone();
         next.refresh_preset(&state.probe_client, &clean, req.preset_name.clone()).await;
+    }
+    if req.mode == BridgeRoutingMode::Custom && next.upstream_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Custom mode requires a server URL" })),
+        )
+            .into_response();
     }
     next.mode = req.mode;
     let effective_url = next.upstream_url.clone();

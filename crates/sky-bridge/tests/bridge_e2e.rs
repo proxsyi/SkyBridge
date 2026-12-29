@@ -46,7 +46,7 @@ async fn rejected_route_lease_leaves_official_unchanged() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let dir = std::env::temp_dir().join(format!("sb{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut cli = capability_test_cli(&dir, None, "official");
+    let mut cli = capability_test_cli(&dir, Some("http://127.0.0.1:1".into()), "official");
     cli.watchdog_socket = dir.join("w");
     cli.no_route_watchdog = false;
     let socket = tokio::net::UnixListener::bind(&cli.watchdog_socket).unwrap();
@@ -99,6 +99,8 @@ async fn routing_guard_first_run_stays_official() {
     daemon.shutdown().await;
     std::fs::remove_dir_all(dir).unwrap();
     assert_eq!(saved["mode"], "official");
+    assert_eq!(saved["upstream_url"], "");
+    assert_eq!(saved["presets"], json!([]));
     assert!(!intercept);
 }
 
