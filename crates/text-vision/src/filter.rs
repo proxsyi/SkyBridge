@@ -146,9 +146,9 @@ pub(crate) fn words_of(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Removes characters that could hide or reorder text, then redacts and shortens it.
-fn clean(text: &str, limit: usize, sensitive_window: bool) -> (Value, bool) {
-    let text: String = text
+/// Use the same representation for sensitivity checks and model-visible text.
+fn normalized(text: &str) -> String {
+    text
         .chars()
         .filter_map(|ch| match ch {
             '\n' | '\u{2028}' | '\u{2029}' => Some('\n'),
@@ -160,7 +160,11 @@ fn clean(text: &str, limit: usize, sensitive_window: bool) -> (Value, bool) {
             ch if ch.is_control() => None,
             ch => Some(ch),
         })
-        .collect();
+        .collect()
+}
+
+fn clean(text: &str, limit: usize, sensitive_window: bool) -> (Value, bool) {
+    let text = normalized(text);
     let text = text.trim();
     // Look at the whole text first, so shortening cannot hide a secret from the check.
     if secret(text) || (sensitive_window && has_code(text)) {
@@ -174,6 +178,13 @@ fn clean(text: &str, limit: usize, sensitive_window: bool) -> (Value, bool) {
 
 /// Whether text names something secret, such as a password or a sign-in code.
 fn sensitive(text: &str) -> bool {
+    // Keep original token boundaries as well: removing a separator can join a
+    // standalone sensitive word to an adjacent word and conceal it.
+    sensitive_words(text) || (!text.is_ascii() || text.chars().any(char::is_control))
+        && sensitive_words(&normalized(text))
+}
+
+fn sensitive_words(text: &str) -> bool {
     const PHRASES: [&str; 20] = [
         "password", "passcode", "passphrase", "passwort", "contraseña", "mot de passe", "密码",
         "パスワード", "verification code", "security code", "one-time", "one time code",
