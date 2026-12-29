@@ -36,7 +36,9 @@ The selected primary model routes each accepted final transcript in a separate t
 
 The reply must be a single complete label. It cannot execute desktop commands. A new instruction starts or replaces a task with the original transcript. A correction changes only the method, not the goal or its permissions.
 
-The bridge ignores corrections without an executing task or from an older run, including delayed speech results after a replacement. It keeps the same task, turn budget and completed history, stops the old stream and pending actions, then requests a fresh screen before continuing. Only the latest single-line correction (at most 256 bytes, no control characters) is kept alongside the original goal. The optional Guardian receives those user instructions, not planner history or feedback. The bridge does not replay earlier commands. Already delivered actions cannot be undone, and a fresh frame does not guarantee the intended field has focus.
+The bridge refuses corrections without an executing task or from an older run, including delayed speech results after a replacement. There is one exception: your very next utterance can correct an instruction before it has begun to run. It then applies to that task, but only if nothing was running, held or queued when you finished the instruction. If such a correction is too long or has control characters, the task is held instead of continuing without it.
+
+For an accepted correction, the bridge keeps the same task, turn budget and completed history, stops the old stream and pending actions, then requests a fresh screen before continuing. Only the latest single-line correction (at most 256 bytes, no control characters) is kept alongside the original goal. The optional Guardian receives those user instructions, not planner history or feedback. The bridge does not replay earlier commands. Already delivered actions cannot be undone, and a fresh frame does not guarantee the intended field has focus.
 
 ## Early routing (optional)
 

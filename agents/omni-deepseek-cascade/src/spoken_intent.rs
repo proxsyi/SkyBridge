@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 pub enum SpokenIntent {
     /// Replace the current objective. Queued items stay queued.
     Instruction,
-    /// Change only the method of the run that heard this utterance.
+    /// Change only the method of the run that heard this utterance, or of the task that the
+    /// words before it started from idle.
     Steer,
     /// Same as `Pause`.
     Stop,

@@ -126,8 +126,9 @@ impl SpeechInbox {
 /// Receives finished instructions. The next one waits until this returns.
 #[async_trait]
 pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
-    /// `utterance` is the number of this piece of speech in the session.
-    async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String);
+    /// `utterance` is the number of this piece of speech in the session. Any later one began
+    /// after `ended`.
+    async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, ended: Instant, text: String);
 
     /// Optional incremental preview of a not-yet-final recognizer revision for
     /// `utterance`, with the `epoch` its final would carry. Never an instruction:
@@ -760,9 +761,16 @@ impl LocalSpeech {
             RecognizerEvent::Final { id, .. } => Some(*id),
             _ => None,
         };
+        // Accepting a final removes its entry.
+        let ended = self
+            .waiting
+            .iter()
+            .find(|waiting| Some(waiting.id) == final_id)
+            .map(|waiting| waiting.ended);
         match self.accept_event(event) {
             SpeechOutcome::Instruction { utterance, epoch, text } => {
-                handler.on_spoken_instruction(utterance, epoch, text).await;
+                let ended = ended.expect("an accepted final was waiting");
+                handler.on_spoken_instruction(utterance, epoch, ended, text).await;
             }
             SpeechOutcome::Preview { utterance, epoch, text } => {
                 handler.on_partial_preview(utterance, epoch, &text).await;
