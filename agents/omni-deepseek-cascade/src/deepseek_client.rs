@@ -1165,7 +1165,7 @@ mod tests {
         ).unwrap();
         let seen = attempts.clone();
         guarded.frame_floor = Some(std::sync::Arc::new(move || {
-            if seen.load(Ordering::SeqCst) == 6 { 1000 } else { 1001 }
+            Some(if seen.load(Ordering::SeqCst) == 6 { 1000 } else { 1001 })
         }));
         let mut sink = FnDeltaSink(|_: &str| Ok(()));
         let messages = vec![json!({"role":"user", "content":"fixture"})];

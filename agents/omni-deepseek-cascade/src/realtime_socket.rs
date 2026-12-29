@@ -78,7 +78,12 @@ struct Connection {
 #[error("Screen frame retired before provider admission")]
 pub(crate) struct RetiredFrame;
 
-pub(crate) type FrameFloor = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// A bound check returning None retires the request regardless of its video timestamp.
+pub(crate) type FrameFloor = Arc<dyn Fn() -> Option<i64> + Send + Sync>;
+
+pub(crate) fn frame_retired(capture: i64, floor: &FrameFloor) -> bool {
+    floor().is_none_or(|minimum| capture < minimum)
+}
 
 struct Start {
     frame: Option<(i64, FrameFloor)>,
@@ -456,7 +461,7 @@ impl Session {
         }
         // Handshake, reconnection and channel backpressure can outlive the picture.
         // No await between this check and committing the request to the writer.
-        if start.frame.is_some_and(|(capture, floor)| capture < floor()) {
+        if start.frame.is_some_and(|(capture, floor)| frame_retired(capture, &floor)) {
             let _ = start.admitted.send(Err(RetiredFrame.into()));
             return Ok(());
         }

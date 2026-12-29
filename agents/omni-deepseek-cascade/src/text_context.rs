@@ -22,11 +22,17 @@ pub(crate) struct TextTurns {
     screenshot_next: bool,
 }
 
+/// A close notice can still be in flight on a connected peer during teardown.
+pub(crate) fn live_epoch(handle: &SessionHandle) -> Option<u64> {
+    let epoch = handle.input_epoch();
+    (handle.is_connected() && !handle.is_closed()).then_some(epoch)
+}
+
 impl TextTurns {
     pub(crate) fn start(source: Arc<dyn Source>, handle: &SessionHandle) -> Option<Self> {
         let handle = handle.clone();
         // Physical input moves this fence, which also retires the text seen before it.
-        let live = move || handle.is_connected().then(|| handle.input_epoch() as i64);
+        let live = move || live_epoch(&handle).map(|epoch| epoch as i64);
         Some(Self {
             observer: Arc::new(Observer::start(source, Arc::new(live))?),
             screenshot_next: true,

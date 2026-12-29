@@ -1528,7 +1528,7 @@ impl SessionOrchestrator {
 
         // Bind the live frame fence only to desktop turns, not speech or review requests.
         let handle = self.handle.clone();
-        let visual_client = self.cua.with_frame_floor(Arc::new(move || handle.min_fresh_ntp_ms()));
+        let visual_client = self.cua.with_frame_floor(Arc::new(move || Some(handle.min_fresh_ntp_ms())));
 
         // A refused frame and a transient provider failure have separate budgets.
         let mut retry = TurnRetries::default();
@@ -1710,6 +1710,8 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
+            // Bind before the asynchronous read, not after the view may have expired.
+            let text_epoch = text_turns.as_ref().map(|_| self.handle.input_epoch());
             let text_context = match &text_turns {
                 Some(turns) => {
                     let frame = (cua_frame.width, cua_frame.height);
@@ -1874,9 +1876,17 @@ impl SessionOrchestrator {
             // them concurrently removes the liveness ping's own latency (network
             // RTT, not provider inference) from the model-request critical path
             // without changing what either one does. See `fire_concurrently`.
+            let text_client = text_context.as_ref().and(text_epoch).map(|expected| {
+                let handle = self.handle.clone();
+                self.cua.with_text_frame_floor(expected, move || {
+                    let minimum = handle.min_fresh_ntp_ms();
+                    (minimum, text_context::live_epoch(&handle))
+                })
+            });
+            let client = text_client.as_ref().unwrap_or(&visual_client);
             let stream_outcome = fire_concurrently(
                 self.handle.send_inspect_started(capture),
-                visual_client.stream_turn_with_thinking(
+                client.stream_turn_with_thinking(
                     turn_index,
                     &cua_frame,
                     messages,
