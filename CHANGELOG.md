@@ -4,6 +4,44 @@
 
 - Optionally ask the person at the Mac when Guardian returns `confirm` for a managed HTTP or Realtime session. A panel shows the exact actions, and only a Touch ID match within the existing 10-second limit allows them once. Off by default; every other outcome denies. There is no approve button, password fallback or approval endpoint.
 
+- Compact long tasks in the background and optionally warm a replacement Realtime connection without requesting a model response. Switch between turns only when the connection is idle; discard stale preparation on new input.
+
+- Stop queued actions from starting after a managed profile is stopped or replaced, even if review already approved them. Release and cancellation cleanup can still finish.
+
+- Stop accepting commands for a Realtime response as soon as it emits a refusal event or refusal content part.
+
+- Retire previous command-format instructions on task replacement and report rejected finishes without implying another check occurred.
+
+- Process complete speech frames directly from incoming packets and retain at most one frame of scratch space between packets.
+
+- Show provider-reported cached tokens instead of inferring a hit rate from inconsistent prompt totals. Missing or ambiguous legacy cache usage displays as unknown.
+
+- Distinguish missing image usage from a reported zero in the trajectory inspector. Older zero counts display as unknown.
+
+- Request release of held input before reporting a terminal screen sampling error between turns.
+
+- Give the playback guard priority over early routing so a discarded utterance cannot send speculative text to the model. Guarded speech now waits for final recognition.
+
+- Report the selected Realtime adapter in capability status even before the first model check.
+
+- Stop Realtime commands and Guardian decisions from responses that start with contradictory status information. An explicit creation status must be `in_progress`.
+
+- Reject Realtime completions with conflicting or unknown response IDs so a later answer cannot override an ambiguous failure.
+
+- Reject Anthropic stream events marked with errors or refusals before forwarding commands or accepting completion.
+
+- Avoid rescanning earlier HTTP response text when measuring time to the first complete line.
+
+- Reject OpenAI-compatible HTTP chunks and whole replies marked with a refusal or nested error before forwarding their commands.
+
+- Reject Realtime commands carried by error-marked text events and do not finish a turn on contradictory refusal or error metadata. Commands already sent cannot be undone.
+
+- Stop Realtime requests and block pending Guardian reviews on provider errors that cite an unissued cancellation ID. A late error for a real cancellation still leaves other responses running.
+
+- Give Realtime up to five seconds at default settings to replace a screen invalidated during connection setup. A brief video gap no longer ends the task immediately. No request is replayed.
+
+- Keep the channel capture Start or Stop warning in Mac Settings until the bridge reports the requested state or a new request is made. A status check that still contradicts the request no longer clears it.
+
 - Start and stop opt-in DataChannel metadata capture from Mac Settings. Stop ends capture for open sessions; Start covers only new ones, so no file spans a gap. A directory must still be set at launch, and only model profile sessions hosted by the bridge are covered.
 
 - Move opt-in DataChannel metadata writes off the peer path. A full queue ends that session’s capture with a warning; queued rows can be lost at process exit. Existing files are never reopened for append.

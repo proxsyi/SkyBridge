@@ -2,7 +2,7 @@ use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
     CuaStreamOutcome, DeepSeekTurnTelemetry, InferenceTimeout, RetryableRequestError, EMPTY_REPLY_NOTICE,
-    REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
+    PARSE_GUIDANCE, REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
@@ -443,7 +443,75 @@ impl Drop for PreconnectJob {
     }
 }
 
+/// Only the blank transport can span turns. The prepared history always belongs
+/// to one exact turn and never contains its live frame or permission policy.
+#[derive(Default)]
+pub(crate) struct SessionHandoff {
+    parallel_sessions: bool,
+    preparation: CancellationToken,
+    replacement: Option<crate::realtime_socket::Replacement>,
+    next_attempt: usize,
+}
+
+impl SessionHandoff {
+    pub(crate) fn new(parallel_sessions: bool) -> Self {
+        Self { parallel_sessions, ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_replacement(&mut self) -> Option<crate::realtime_socket::Replacement> {
+        self.replacement.take()
+    }
+
+    fn invalidate(&mut self) {
+        self.preparation.cancel();
+        self.replacement = None;
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        client: &CuaClient,
+        history: &CuaConversationHistory,
+        cancel: &CancellationToken,
+        first_attempt: bool,
+        remaining_turns: usize,
+    ) -> Option<crate::cua_client::PrefixJob> {
+        self.preparation = cancel.child_token();
+        let mut allow_roll = first_attempt;
+        if !self.parallel_sessions {
+            return history.prepare_turn_prefix(&self.preparation, allow_roll);
+        }
+        if let CuaClient::Realtime(client) = client {
+            if self.replacement.as_mut().is_some_and(|job| job.obsolete()) {
+                self.replacement = None;
+            }
+            let turn = history.next_turn_index();
+            if first_attempt && history.should_warm(remaining_turns) && self.replacement.is_none()
+                && turn >= self.next_attempt && !cancel.is_cancelled()
+            {
+                self.replacement = client.prepare_replacement();
+                // Bound failed handshakes, including providers that disallow two sockets.
+                self.next_attempt = turn.saturating_add(4);
+            }
+            allow_roll &= self.replacement.as_ref().is_some_and(|job| job.finished());
+        }
+        history.prepare_turn_prefix(&self.preparation, allow_roll)
+    }
+
+    fn switch(&mut self, client: &CuaClient) -> bool {
+        // HTTP turns are self-contained; keep the existing connection pool.
+        if self.parallel_sessions && matches!(client, CuaClient::Realtime(_)) {
+            if !self.replacement.as_mut().is_some_and(|job| job.try_install()) {
+                return false;
+            }
+            self.replacement = None;
+        }
+        true
+    }
+}
+
 struct OrchestratorState {
+    handoff: SessionHandoff,
     /// Set at most once, by the first `SessionReady`. Cleared on close.
     preconnect: Option<PreconnectJob>,
     speech_order: SpeechOrder,
@@ -647,8 +715,10 @@ impl WeakSpeechHandler {
                 orch.route_finals(first, &mut heard, &mut pending).await;
             }
         });
-        let speculative =
-            std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").is_ok_and(|value| value == "1");
+        // A later playback overlap can invalidate the entire utterance. A preview
+        // already sent to the provider cannot be recalled.
+        let speculative = std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").as_deref() == Ok("1")
+            && std::env::var("SKY_BRIDGE_PLAYBACK_GUARD").as_deref() != Ok("1");
         Self {
             target,
             undecided,
@@ -670,6 +740,13 @@ impl WeakSpeechHandler {
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
     async fn on_partial_preview(&self, utterance: u32, epoch: u64, text: &str) {
+        let target = self.target.upgrade();
+        if let Some(orch) = target.as_ref().filter(|_| !text.trim().is_empty()) {
+            let mut st = orch.state.lock().await;
+            if epoch == st.generation_epoch {
+                st.handoff.invalidate();
+            }
+        }
         let Some(preview) = &self.preview else {
             return;
         };
@@ -683,9 +760,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         *slot = None;
         // Finals arrive trimmed, and only an exact match can be reused.
         let text = text.trim();
-        let Some(orch) = self.target.upgrade() else {
-            return;
-        };
+        let Some(orch) = target else { return };
         // A custom classifier only ever sees final transcripts.
         if text.is_empty() || orch.spoken_intent.is_some() {
             return;
@@ -719,11 +794,12 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             return;
         };
         let superseded = {
-            let st = orch.state.lock().await;
+            let mut st = orch.state.lock().await;
             // A final can race the discard sent to the recognizer.
             if st.closed || epoch < st.speech_epoch_floor {
                 return;
             }
+            st.handoff.invalidate();
             st.undecided_speech.clone()
         };
         let heard = HeardInstruction {
@@ -828,6 +904,10 @@ impl SessionOrchestrator {
             }),
             run_start: Mutex::new(()),
             state: Mutex::new(OrchestratorState {
+                handoff: SessionHandoff::new(
+                    std::env::var("SKY_BRIDGE_REALTIME_PARALLEL_SESSIONS")
+                        .is_ok_and(|value| value == "1"),
+                ),
                 preconnect: None,
                 speech_order: SpeechOrder::default(),
                 undecided_speech: CancellationToken::new(),
@@ -894,6 +974,7 @@ impl SessionOrchestrator {
                     epoch: None,
                 };
             }
+            st.handoff.invalidate();
             // A command interruption holds work, but is not newer user intent. Discard
             // unfinished audio as before, while letting finalized stops resolve.
             if drops_speech && !matches!(reason, PreemptReason::CommandInterrupted(_)) {
@@ -1164,6 +1245,7 @@ impl SessionOrchestrator {
                 Some(TrackedTaskLifecycle::Executing) => "replaced by new instruction",
                 None => "none",
             };
+            st.handoff.invalidate();
             if let Some(existing_history) = st.cua_history.as_mut() {
                 existing_history
                     .start_next_task_preserving_context(trimmed_goal.clone(), prev_outcome);
@@ -1244,7 +1326,14 @@ impl SessionOrchestrator {
     fn spawn_run(self: &Arc<Self>, epoch: u64, cancel: CancellationToken) {
         let orch = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err((code, err)) = orch.run_cua_loop(epoch, cancel).await {
+            let result = orch.run_cua_loop(epoch, cancel).await;
+            {
+                let mut st = orch.state.lock().await;
+                if st.generation_epoch == epoch {
+                    st.handoff.invalidate();
+                }
+            }
+            if let Err((code, err)) = result {
                 // Provider and parser errors may include private content. Only send fixed text.
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
@@ -1407,6 +1496,7 @@ impl SessionOrchestrator {
                     task.turns_started += 1;
                 }
                 task.last_turn = Some(turn_index);
+                let remaining_turns = max_turns.saturating_sub(task.turns_started);
                 (
                     task.task_id,
                     task.last_turn_ntp_ms,
@@ -1415,9 +1505,14 @@ impl SessionOrchestrator {
                     turn_index,
                     task.input_policy.clone(),
                     // Build the message prefix while the sampler waits for a frame.
-                    st.cua_history
-                        .as_ref()
-                        .and_then(|history| history.prepare_prefix(&cancel)),
+                    {
+                        let OrchestratorState { cua_history, handoff, .. } = &mut *st;
+                        cua_history.as_ref().and_then(|history| {
+                            handoff.prepare(
+                                &self.cua, history, &cancel, failed_requests == 0, remaining_turns,
+                            )
+                        })
+                    },
                 )
             };
             let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
@@ -1517,6 +1612,11 @@ impl SessionOrchestrator {
                         continue;
                     }
                     turn_log.outcome = "failed";
+                    // A drag may span turns. Losing the last usable picture must
+                    // not leave its button down when no more samples are possible.
+                    if let Some(cleanup) = previous_cleanup.take() {
+                        self.clean_up_failed_turn(cleanup).await;
+                    }
                     return Err(("no_screen_frame", err));
                 }
             };
@@ -1542,13 +1642,17 @@ impl SessionOrchestrator {
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
-                // Never wait for the job: an unfinished or stale one is dropped here
-                // and the messages are built from live history as usual.
+                // Between completed turns, with a fresh sample and no new dispatch.
+                // Never wait for a prefix, a handshake or a concurrent speech feed.
                 if let Some(mut job) = prefix_job.filter(|_| !cancel.is_cancelled()) {
-                    if let Some(history) = st.cua_history.as_ref() {
-                        history.adopt_prefix(&mut job);
+                    let OrchestratorState { cua_history, handoff, .. } = &mut *st;
+                    if let Some(history) = cua_history.as_mut() {
+                        history.adopt_turn_prefix(&mut job, || {
+                            capture >= self.handle.min_fresh_ntp_ms() && handoff.switch(&self.cua)
+                        });
                     }
                 }
+                let task = st.current_task.as_ref().expect("checked executing task");
                 // Method corrections inform planning, never expand dispatch permission.
                 let subgoal = match &task.method {
                     Some(method) => format!(
@@ -1676,6 +1780,9 @@ impl SessionOrchestrator {
                     {
                         failed_requests += 1;
                         retry_after_ntp_ms = Some(capture);
+                        // Input retired the sampled screen during connection setup.
+                        // Give this replacement the same fresh-frame window as a resume.
+                        restarting = true;
                         turn_log.outcome = "retried";
                         continue;
                     }
@@ -2133,7 +2240,7 @@ impl SessionOrchestrator {
             if summary.emitted_commands == 0 {
                 if !og_parse_errors.is_empty() {
                     let outcome_desc = format!(
-                        "0 commands executed [OgParseError: {} — output ONLY valid newline-delimited og DSL commands]",
+                        "0 commands executed [OgParseError: {}{PARSE_GUIDANCE}]",
                         og_parse_errors.join(" | ")
                     );
                     if let (Some(tracer), Some(req_body)) =
@@ -3121,6 +3228,7 @@ impl SessionOrchestrator {
             let active = st.active_run.as_mut().expect("checked active run");
             active.cancel.cancel();
             active.cancel = cancel.clone();
+            st.handoff.invalidate();
             st.speech_order.0 = st.speech_order.0.max(utterance);
             st.generation_epoch += 1;
             st.turn_peer_errors.clear();
@@ -3266,17 +3374,25 @@ impl SessionOrchestrator {
             }
             ClientEvent::CommandResults { results, .. } => {
                 if results.iter().any(|r| r.status == "interrupted") {
-                    if let Some(task) = &self.state.lock().await.current_task {
-                        task.input_policy.revoke_submission();
+                    {
+                        let mut st = self.state.lock().await;
+                        st.handoff.invalidate();
+                        if let Some(task) = &st.current_task {
+                            task.input_policy.revoke_submission();
+                        }
                     }
                     let _ = self.handle.mark_nack_fence();
                     let _ = self.handle.abort_in_flight().await;
                 }
             }
             ClientEvent::InputNack { .. } => {
-                let fence_ntp = match &self.state.lock().await.current_task {
-                    Some(task) => task.input_policy.physical_input(&self.handle),
-                    None => self.handle.mark_nack_fence(),
+                let fence_ntp = {
+                    let mut st = self.state.lock().await;
+                    st.handoff.invalidate();
+                    match &st.current_task {
+                        Some(task) => task.input_policy.physical_input(&self.handle),
+                        None => self.handle.mark_nack_fence(),
+                    }
                 };
                 // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz on
                 // any physical HID event — including the `Return` key release or Submit click
@@ -4146,6 +4262,25 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn playback_guard_prevents_speculative_routing() {
+        // Isolate the two launch settings from other tests in this process.
+        if let Ok(guard) = std::env::var("SKY_TEST_PREVIEW_GUARD") {
+            let handler = WeakSpeechHandler::spawn(Weak::new());
+            assert_eq!(handler.preview.is_some(), guard == "0");
+            return;
+        }
+        for guard in ["0", "1"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("playback_guard_prevents_speculative_routing")
+                .env("SKY_TEST_PREVIEW_GUARD", guard)
+                .env("SKY_BRIDGE_PLAYBACK_GUARD", guard)
+                .env("SKY_BRIDGE_SPECULATIVE_ROUTING", "1")
+                .output().unwrap();
+            assert!(result.status.success(), "guard={guard}: {}", String::from_utf8_lossy(&result.stdout));
+        }
+    }
 
     fn handler_with_preview() -> WeakSpeechHandler {
         let key = PreviewKey {

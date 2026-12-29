@@ -476,6 +476,19 @@ async fn capability_check_is_on_demand_and_cached_through_a_configured_model_pro
     assert_eq!(returned["model"], "demo");
     assert!(returned["last_check"].is_null());
 
+    // Changing transport for the same model must be visible before inference.
+    daemon.control_state.target.write().unwrap().switch(
+        sky_bridge::upstream_router::BridgeRoutingMode::Custom,
+        format!("ws://{mock_addr}/p/demo/v1/realtime"),
+    );
+    let socket: Value = http_client
+        .get(format!("http://{}/admin/v1/capabilities", daemon.admin_addr))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(socket["model"], "demo");
+    assert!(socket["last_check"].is_null());
+    assert_eq!(socket["capabilities"]["adapter"], "realtime");
+    assert_eq!(socket["capabilities"]["vision"], "unknown");
+
     let capabilities = &result["result"]["capabilities"];
     assert_eq!(capabilities["adapter"], "open_ai_compat");
     assert_eq!(capabilities["vision"], "not_observed");

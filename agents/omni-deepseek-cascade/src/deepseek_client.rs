@@ -565,6 +565,15 @@ where
     {
         anyhow::bail!("CUA provider returned an error choice");
     }
+    let choice = &payload["choices"][0];
+    if !payload["refusal"].is_null()
+        || !choice["refusal"].is_null()
+        || [&choice["message"], &choice["delta"]]
+            .iter()
+            .any(|part| !part["error"].is_null() || !part["refusal"].is_null())
+    {
+        anyhow::bail!("CUA provider returned an error or refusal in the reply");
+    }
     let finish_reason = payload
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
@@ -592,7 +601,8 @@ where
             .pointer("/prompt_tokens_details/image_tokens")
             .and_then(Value::as_u64)
         {
-            telemetry.image_tokens = img as u32;
+            telemetry.image_tokens = u32::try_from(img).unwrap_or(u32::MAX);
+            telemetry.image_tokens_reported = true;
         }
         if let Some(rt) = usage
             .pointer("/completion_tokens_details/reasoning_tokens")
@@ -611,7 +621,7 @@ where
             }
             telemetry.chunk_count += 1;
             accumulated.push_str(content_delta);
-            if telemetry.first_line_ms.is_none() && accumulated.contains('\n') {
+            if telemetry.first_line_ms.is_none() && content_delta.contains('\n') {
                 telemetry.first_line_ms = Some(now_ms);
             }
             sink.on_delta(content_delta).await?;
@@ -804,6 +814,7 @@ mod tests {
                 assert_eq!(telemetry.prompt_tokens, 1923);
                 assert_eq!(telemetry.cached_tokens, 1920);
                 assert_eq!(telemetry.image_tokens, 407);
+                assert!(telemetry.image_tokens_reported);
                 assert_eq!(telemetry.completion_tokens, 8);
                 assert_eq!(telemetry.reasoning_tokens, 0);
                 assert!(telemetry.ttft_ms.is_some());
@@ -909,6 +920,48 @@ mod tests {
         let err = capture_sse_fixture(body, false, &mut sent).await.unwrap_err();
         assert!(err.to_string().contains("SSE provider error event"), "{err}");
         assert_eq!(sent, "");
+    }
+
+    #[tokio::test]
+    async fn rejected_chat_content_never_reaches_the_sink() {
+        let mut outcomes = Vec::new();
+        for (field, marker) in [("delta", "refusal"), ("message", "error")] {
+            let payload = json!({"choices": [{(field): {"content": "press a\n", (marker): "private"}}]});
+            let body = payload.to_string();
+            let mut sent = String::new();
+            let mut sink = FnDeltaSink(|delta: &str| {
+                sent.push_str(delta);
+                Ok(())
+            });
+            let mut telemetry = CuaTurnTelemetry::default();
+            let mut accumulated = String::new();
+            let start = Instant::now();
+            let result = if field == "message" {
+                process_json_reply(body.as_bytes(), start, &mut telemetry, &mut accumulated, &mut sink).await
+            } else {
+                process_sse_json_payload(&body, false, start, &mut telemetry, &mut accumulated, &mut sink)
+                    .await.map(|_| ())
+            };
+            outcomes.push((result.is_err_and(|e| !e.to_string().contains("private")), sent, accumulated));
+        }
+        assert_eq!(outcomes, vec![(true, String::new(), String::new()); 2]);
+    }
+
+    #[tokio::test]
+    async fn image_usage_distinguishes_missing_from_zero() {
+        let mut reported = Vec::new();
+        for details in [json!({}), json!({"image_tokens": 0})] {
+            let payload = json!({"choices": [], "usage": {"prompt_tokens_details": details}});
+            let mut telemetry = CuaTurnTelemetry::default();
+            let mut sink = FnDeltaSink(|_: &str| Ok(()));
+            process_sse_json_payload(
+                &payload.to_string(), false, Instant::now(), &mut telemetry,
+                &mut String::new(), &mut sink,
+            ).await.unwrap();
+            assert_eq!(telemetry.image_tokens, 0);
+            reported.push(serde_json::to_value(telemetry).unwrap()["image_tokens_reported"].clone());
+        }
+        assert_eq!(reported, [json!(false), json!(true)]);
     }
 
     #[tokio::test]

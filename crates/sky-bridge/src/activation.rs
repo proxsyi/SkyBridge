@@ -38,7 +38,7 @@ impl AppActivation for Desktop {
     async fn activate(&self, target: AppTarget) -> bool {
         // Serialize dispatch with retirement, never the wait for Launch Services.
         let mut child = {
-            let Ok(sessions) = self.0 .0.try_lock() else {
+            let Ok(sessions) = self.0.sessions.try_lock() else {
                 return false;
             };
             if sessions.is_none() {

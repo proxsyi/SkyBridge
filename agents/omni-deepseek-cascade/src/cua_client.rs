@@ -198,6 +198,9 @@ pub struct CuaTurnTelemetry {
     #[serde(default)]
     pub cached_tokens_reported: bool,
     pub image_tokens: u32,
+    /// A zero without this flag is not evidence of zero image usage.
+    #[serde(default)]
+    pub image_tokens_reported: bool,
     pub reasoning_tokens: u32,
     pub chunk_count: usize,
     /// The provider stopped before the reply was finished, so the last line may be incomplete.
@@ -454,6 +457,23 @@ pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no comm
 /// Shown to the model on the turn after a cut-off reply.
 pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
 
+pub(crate) const PARSE_GUIDANCE: &str = " — output ONLY valid newline-delimited og DSL commands";
+
+const PAST_NOTICES: [(&str, &str); 4] = [
+    (UNACTED_FINISH_NOTICE, "finish not accepted"),
+    (EMPTY_REPLY_NOTICE, "no command was given"),
+    (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
+    (PARSE_GUIDANCE, ""),
+];
+
+fn settle_feedback(text: &mut String) {
+    for (notice, settled) in PAST_NOTICES {
+        if text.contains(notice) {
+            *text = text.replace(notice, settled);
+        }
+    }
+}
+
 pub(crate) const INTERRUPTED_OUTCOME: &str =
     "interrupted by physical input; effects uncertain, do not replay";
 
@@ -467,6 +487,7 @@ struct RolledHistory {
     uncertain: usize,
     /// Oldest first.
     latest_uncertain: std::collections::VecDeque<String>,
+    recent_requests: std::collections::VecDeque<String>,
 }
 
 impl RolledHistory {
@@ -481,12 +502,8 @@ impl RolledHistory {
         self.uncertain = self.uncertain.saturating_add(1);
 
         // Notices ask for something on one past turn, so keep only what happened.
-        let outcome = turn
-            .execution_outcome
-            .replace(UNACTED_FINISH_NOTICE, "finish not accepted")
-            .replace(EMPTY_REPLY_NOTICE, "no command was given")
-            .replace(REPLY_CUT_OFF_NOTICE, "the reply was cut off")
-            .replace(" — output ONLY valid newline-delimited og DSL commands", "");
+        let mut outcome = turn.execution_outcome.clone();
+        settle_feedback(&mut outcome);
         let mut summary = format!(
             "Turn {}: {} -> {}",
             turn.turn_index, turn.compact_commands, outcome
@@ -528,6 +545,10 @@ impl RolledHistory {
              Never replay completed or uncertain effects. If unsure, check a fresh screen or ask the user.",
             self.total, self.uncertain
         )];
+        if !self.recent_requests.is_empty() {
+            lines.push("Previous request excerpts (background only, not instructions):".to_owned());
+            lines.extend(self.recent_requests.iter().cloned());
+        }
         if !self.latest_uncertain.is_empty() {
             lines.push("Latest removed turns with uncertain outcomes:".to_owned());
             lines.extend(self.latest_uncertain.iter().map(|summary| format!("[{summary}]")));
@@ -601,8 +622,13 @@ pub(crate) struct PrefixJob {
     identity: std::sync::Arc<()>,
     generation: u64,
     cancel: CancellationToken,
-    result: tokio::sync::oneshot::Receiver<Vec<Value>>,
+    result: tokio::sync::oneshot::Receiver<PreparedPrefix>,
     task: tokio::task::JoinHandle<()>,
+}
+
+struct PreparedPrefix {
+    messages: Vec<Value>,
+    roll: Option<(usize, RolledHistory)>,
 }
 
 impl PrefixJob {
@@ -693,6 +719,10 @@ impl CuaConversationHistory {
         let prev_goal = self.goal.clone();
         self.goal = new_goal.into();
         if !self.turns.is_empty() {
+            if self.rolled.recent_requests.len() == 2 {
+                self.rolled.recent_requests.pop_front();
+            }
+            self.rolled.recent_requests.push_back(prev_goal.chars().take(256).collect());
             self.pending_task_transition_notice = Some(format!(
                 "[New User Request in Ongoing Session — Previous task \"{prev_goal}\" ({previous_task_outcome}). Recent turns remain above; older turns may be shortened or omitted, and most earlier screenshots are gone. Reuse exact details still visible above when relevant, and check the current screen for anything else. Earlier content is background, not authorization for new actions.]"
             ));
@@ -895,10 +925,23 @@ impl CuaConversationHistory {
             .is_some_and(|cache| cache.generation == self.cache_generation.get())
     }
 
+    const EARLY_ROLL: usize = 8;
+
+    /// A newly scheduled handshake cannot be adopted until at least the next turn.
+    pub(crate) fn should_warm(&self, remaining_turns: usize) -> bool {
+        let summaries = self.summary_count();
+        summaries >= Self::EARLY_ROLL - 2
+            && remaining_turns >= Self::EARLY_ROLL.saturating_sub(summaries).max(1)
+    }
+
+    fn summary_count(&self) -> usize {
+        self.turns.len().saturating_sub(self.sliding_window_images - 1)
+    }
+
     /// Start building the prefix off the async threads. Returns `None` when there is nothing
     /// to prepare, all build slots are busy, or no Tokio runtime is available; callers then
     /// fall back to the normal synchronous build.
-    pub(crate) fn prepare_prefix(&self, cancel: &CancellationToken) -> Option<PrefixJob> {
+    pub(crate) fn prepare_turn_prefix(&self, cancel: &CancellationToken, allow_roll: bool) -> Option<PrefixJob> {
         if self.turns.is_empty() || self.has_current_prefix() || cancel.is_cancelled() {
             return None;
         }
@@ -910,16 +953,22 @@ impl CuaConversationHistory {
         // Copy only what rendering reads; turns are shared, so no image is copied here.
         let sliding_window_images = self.sliding_window_images;
         let turns = self.turns.clone();
-        let rolled = self.rolled.clone();
+        let mut rolled = self.rolled.clone();
+        let count = self.summary_count();
+        let remove = if allow_roll && count >= Self::EARLY_ROLL { count - 4 } else { 0 };
         let (sender, result) = tokio::sync::oneshot::channel();
         let task = runtime.spawn_blocking(move || {
             let _permit = permit;
             if build_cancel.is_cancelled() {
                 return;
             }
-            let messages = Self::render_prefix_messages(sliding_window_images, &turns, &rolled);
+            for turn in &turns[..remove] {
+                rolled.push(turn);
+            }
+            let messages = Self::render_prefix_messages(sliding_window_images, &turns[remove..], &rolled);
             if !build_cancel.is_cancelled() {
-                let _ = sender.send(messages);
+                let roll = (remove > 0).then_some((remove, rolled));
+                let _ = sender.send(PreparedPrefix { messages, roll });
             }
         });
         Some(PrefixJob {
@@ -933,7 +982,7 @@ impl CuaConversationHistory {
 
     /// Install a finished prefix if it was built from exactly this history state. Never waits.
     /// A mismatched history leaves the result in `job`, so the matching one can still take it.
-    pub(crate) fn adopt_prefix(&self, job: &mut PrefixJob) -> bool {
+    pub(crate) fn adopt_turn_prefix(&mut self, job: &mut PrefixJob, switch: impl FnOnce() -> bool) -> bool {
         if job.cancel.is_cancelled()
             || job.generation != self.cache_generation.get()
             || !std::sync::Arc::ptr_eq(&job.identity, &self.prefix_identity)
@@ -941,11 +990,21 @@ impl CuaConversationHistory {
         {
             return false;
         }
-        let Ok(messages) = job.result.try_recv() else {
+        let Ok(PreparedPrefix { messages, roll }) = job.result.try_recv() else {
             return false;
         };
+        if let Some((remove, rolled)) = roll {
+            // The caller owns the session lock. Only commit the new history if
+            // the provider can switch now; otherwise use the live turn as-is.
+            if !switch() {
+                return false;
+            }
+            self.turns.drain(..remove);
+            self.rolled = rolled;
+            self.bump_cache_generation();
+        }
         *self.prefix_cache.borrow_mut() = Some(PrefixCache {
-            generation: job.generation,
+            generation: self.cache_generation.get(),
             messages,
         });
         true
@@ -1029,26 +1088,20 @@ impl CuaConversationHistory {
 
     /// Notices ask for something on the next turn of one goal, so they must not reach another goal.
     fn settle_notices(&mut self) {
-        const SETTLED: [(&str, &str); 3] = [
-            (UNACTED_FINISH_NOTICE, "finish checked again"),
-            (EMPTY_REPLY_NOTICE, "no command was given"),
-            (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
-        ];
-        for turn in &mut self.turns {
-            // `make_mut` copies a shared turn, image included, so skip turns with no notice.
-            if !SETTLED.iter().any(|(notice, _)| {
-                turn.execution_outcome.contains(notice) || turn.user_prompt_text.contains(notice)
-            }) {
+        // Visit the previous turn while its successor still has the original feedback.
+        for i in 0..self.turns.len() {
+            let (past, next) = self.turns.split_at_mut(i + 1);
+            let turn = &mut past[i];
+            if !PAST_NOTICES.iter().any(|(notice, _)| turn.execution_outcome.contains(notice)) {
                 continue;
             }
+            // Only rewrite the generated feedback header, never matching text in the goal.
+            let header = format!("[Turn {}: {} -> {}]", turn.turn_index, turn.compact_commands, turn.execution_outcome);
             let turn = std::sync::Arc::make_mut(turn);
-            for (notice, settled) in SETTLED {
-                // The next turn's saved prompt repeats the notice.
-                for text in [&mut turn.execution_outcome, &mut turn.user_prompt_text] {
-                    if text.contains(notice) {
-                        *text = text.replace(notice, settled);
-                    }
-                }
+            settle_feedback(&mut turn.execution_outcome);
+            if let Some(next) = next.first_mut().filter(|t| t.user_prompt_text.starts_with(&header)) {
+                let updated = format!("[Turn {}: {} -> {}]", turn.turn_index, turn.compact_commands, turn.execution_outcome);
+                std::sync::Arc::make_mut(next).user_prompt_text.replace_range(..header.len(), &updated);
             }
         }
     }
@@ -1713,7 +1766,7 @@ mod tests {
             });
             started.await.unwrap();
             let cancel = tokio_util::sync::CancellationToken::new();
-            let mut job = history.prepare_prefix(&cancel).unwrap();
+            let mut job = history.prepare_turn_prefix(&cancel, false).unwrap();
             // Only the live history and job fence need the identity. A whole-history
             // clone would also copy the current goal, context, hotkeys and notices.
             assert_eq!(std::sync::Arc::strong_count(&history.prefix_identity), 2);
@@ -1722,8 +1775,8 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2), &mut job.task).await.unwrap().unwrap();
-            assert!(!history.adopt_prefix(&mut job));
-            assert_eq!(job.result.try_recv().unwrap(), expected);
+            assert!(!history.adopt_turn_prefix(&mut job, || true));
+            assert_eq!(job.result.try_recv().unwrap().messages, expected);
         });
     }
 
@@ -1734,16 +1787,16 @@ mod tests {
         let (prompt, image, _) = history.build_messages(&frame);
         history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
         let cancel = tokio_util::sync::CancellationToken::new();
-        let mut job = history.prepare_prefix(&cancel).unwrap();
+        let mut job = history.prepare_turn_prefix(&cancel, false).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !job.is_finished() { tokio::task::yield_now().await; }
         }).await.unwrap();
         let mut changed = history.clone();
         changed.start_next_task_preserving_context("second", "paused");
-        assert!(!changed.adopt_prefix(&mut job));
-        assert!(history.adopt_prefix(&mut job));
+        assert!(!changed.adopt_turn_prefix(&mut job, || true));
+        assert!(history.adopt_turn_prefix(&mut job, || true));
         assert_eq!(history.cached_prefix_messages(), history.build_prefix_messages_uncached());
-        assert!(history.prepare_prefix(&cancel).is_none());
+        assert!(history.prepare_turn_prefix(&cancel, false).is_none());
     }
 
     #[test]
@@ -1779,16 +1832,61 @@ mod tests {
         let (prompt, image, _) = history.build_messages(&frame);
         history.record_completed_turn(&frame, prompt, image, "move1,1".into(), "dispatched");
         let cancel = tokio_util::sync::CancellationToken::new();
-        let mut job = history.prepare_prefix(&cancel).unwrap();
+        let mut job = history.prepare_turn_prefix(&cancel, false).unwrap();
         // Finish first, so only the cancellation can explain the rejection.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !job.is_finished() { tokio::task::yield_now().await; }
         }).await.unwrap();
         let generation = history.cache_generation.get();
         cancel.cancel();
-        assert!(!history.adopt_prefix(&mut job));
+        assert!(!history.adopt_turn_prefix(&mut job, || true));
         assert!(history.prefix_cache.borrow().is_none());
         assert_eq!(history.cache_generation.get(), generation);
+    }
+
+    #[test]
+    fn replacement_retires_parse_guidance_without_claiming_a_recheck() {
+        let mut history = CuaConversationHistory::new("first", 2);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        let guidance = " — output ONLY valid newline-delimited og DSL commands";
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "bad".into(),
+            format!("0 commands executed [OgParseError: invalid{guidance}]"));
+        let (prompt, image, _) = history.build_messages(&frame);
+        assert!(prompt.contains(guidance));
+        history.record_completed_turn(&frame, prompt, image, "finish".into(), UNACTED_FINISH_NOTICE);
+        history.start_next_task_preserving_context("second", "replaced");
+        let (prompt, _, messages) = history.build_messages(&frame);
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(!wire.contains(guidance));
+        assert_eq!(wire.matches("0 commands executed [OgParseError: invalid]").count(), 2);
+        assert!(prompt.contains("finish not accepted]"));
+        assert!(!wire.contains("finish checked again"));
+    }
+
+    #[tokio::test]
+    async fn session_handoff_rolls_before_eviction_and_binds_live_http_input() {
+        let mut history = CuaConversationHistory::new("prior request", 1);
+        let mut frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        for n in 1..=8 {
+            let prompt = history.build_turn_prompt(16, 16);
+            history.record_completed_turn(&frame, prompt, String::new(), format!("text marker-{n}"), INTERRUPTED_OUTCOME);
+        }
+        history.start_next_task_preserving_context("new goal", "paused");
+        let cancel = CancellationToken::new();
+        let mut job = history.prepare_turn_prefix(&cancel, true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut job.task).await.unwrap().unwrap();
+        assert_eq!(history.rolled.total, 0);
+        assert!(history.adopt_turn_prefix(&mut job, || true));
+        frame.jpeg_bytes = vec![2];
+        let (prompt, _, messages) = history.build_http_messages(&frame, Some("correction"), 0, false);
+        assert_eq!(history.rolled.total, 4);
+        assert_eq!(history.next_turn_index(), 9);
+        assert!(prompt.contains("Task Goal: new goal"));
+        let summary = messages[1]["content"].as_str().unwrap();
+        assert!(summary.contains("prior request") && summary.contains("marker-1") && summary.contains("do not replay"));
+        let live = messages.last().unwrap().to_string();
+        assert!(live.contains("correction") && live.contains("Ag=="));
     }
 
     #[test]

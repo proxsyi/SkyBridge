@@ -10,6 +10,8 @@ History, feedback and still images travel with each request. The socket does not
 
 To open the primary Realtime connection when a session becomes ready instead of on the first request, set `SKY_BRIDGE_REALTIME_PRECONNECT=1` in the agent's process environment. It is off by default. Later requests share that connection. The handshake sends the endpoint your model name and any configured credentials, and the provider may charge for the open session even if you never make a request. Preconnecting sends no inference request, screenshots, audio or other media. It does not open the Guardian socket, and it does not guarantee faster or more reliable responses.
 
+Long tasks compact history locally by default, without opening another connection. Set `SKY_BRIDGE_REALTIME_PARALLEL_SESSIONS=1` only for an agent process whose provider permits overlapping sessions and whose potential extra charges you accept. This is separate from startup preconnection. When the task has enough turns left, the agent may open an additional authenticated socket ahead of compaction. Even an unused socket may be billed. Warming sends no inference request or media. The agent switches only between turns when the original socket is idle. A failed warmup leaves the original socket selected.
+
 ### Realtime from the menu app
 
 To opt in, save the exact profile URL `ws://127.0.0.1:PORT/p/MODEL/v1/realtime`. Existing `http://127.0.0.1:PORT/p/MODEL/v1` profiles keep using Chat Completions. The socket behavior above applies to both the menu app and the standalone agent.

@@ -98,8 +98,14 @@ pub struct TraceTurnTelemetry {
     pub completion_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    /// Legacy traces cannot distinguish missing cache usage from a reported zero.
+    #[serde(default)]
+    pub cached_tokens_reported: bool,
     #[serde(default)]
     pub image_tokens: u64,
+    /// A zero without this flag is not evidence of zero image usage.
+    #[serde(default)]
+    pub image_tokens_reported: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
     #[serde(default)]

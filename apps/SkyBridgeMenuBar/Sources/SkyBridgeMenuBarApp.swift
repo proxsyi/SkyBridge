@@ -1011,7 +1011,15 @@ private struct ChannelCaptureUpdate: Encodable {
 private final class ChannelCaptureModel: ObservableObject {
     @Published private(set) var status: ChannelCaptureStatus?
     @Published private(set) var isChanging = false
-    @Published private(set) var failure: String?
+    /// The recording state last asked for, while the bridge has not confirmed it.
+    @Published private var unconfirmed: Bool?
+
+    var failure: String? {
+        guard let unconfirmed else { return nil }
+        return unconfirmed
+            ? "Start not confirmed."
+            : "Stop not confirmed. Recording may still be on."
+    }
 
     private var generation = 0
 
@@ -1023,14 +1031,14 @@ private final class ChannelCaptureModel: ObservableObject {
         // A change made meanwhile has the newer answer.
         guard current == generation, !Task.isCancelled else { return }
         status = loaded
-        // The reported state now answers whether the last change took effect.
-        if loaded != nil { failure = nil }
+        // Only a report that matches the request settles it.
+        if let loaded, loaded.recording == unconfirmed { unconfirmed = nil }
     }
 
     func set(recording: Bool, adminBaseURL: String) {
         guard !isChanging else { return }
         isChanging = true
-        failure = nil
+        unconfirmed = nil
         generation += 1
         Task {
             let confirmed = await Self.request(
@@ -1038,11 +1046,7 @@ private final class ChannelCaptureModel: ObservableObject {
                 update: ChannelCaptureUpdate(recording: recording)
             )
             status = confirmed
-            if confirmed?.recording != recording {
-                failure = recording
-                    ? "Start not confirmed."
-                    : "Stop not confirmed. Recording may still be on."
-            }
+            if confirmed?.recording != recording { unconfirmed = recording }
             isChanging = false
         }
     }

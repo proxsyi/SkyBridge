@@ -54,6 +54,10 @@ impl RealtimeClient {
         &self.endpoint_url
     }
 
+    pub(crate) fn prepare_replacement(&self) -> Option<crate::realtime_socket::Replacement> {
+        self.hub.prepare_replacement()
+    }
+
     /// Opens the shared socket without sending a model request.
     pub(crate) async fn preconnect(&self) -> Result<()> {
         self.hub.preconnect().await
@@ -240,7 +244,9 @@ fn record_usage(event: &Value, telemetry: &mut CuaTurnTelemetry) {
     };
     telemetry.prompt_tokens = count("/input_tokens").unwrap_or(0);
     telemetry.completion_tokens = count("/output_tokens").unwrap_or(0);
-    telemetry.image_tokens = count("/input_token_details/image_tokens").unwrap_or(0);
+    let images = count("/input_token_details/image_tokens");
+    telemetry.image_tokens = images.unwrap_or(0);
+    telemetry.image_tokens_reported = images.is_some();
     telemetry.reasoning_tokens = count("/output_token_details/reasoning_tokens").unwrap_or(0);
     if let Some(cached) = count("/input_token_details/cached_tokens") {
         telemetry.cached_tokens = cached;

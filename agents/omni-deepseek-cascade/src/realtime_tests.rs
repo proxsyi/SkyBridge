@@ -44,7 +44,8 @@ async fn concurrent_turns() {
     let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
 
     let CuaClient::Realtime(realtime) = client.clone() else { unreachable!() };
-    let warm = tokio::spawn(async move { realtime.preconnect().await });
+    let initial = realtime.clone();
+    let warm = tokio::spawn(async move { initial.preconnect().await });
     let (stream, _) = listener.accept().await.unwrap();
     let mut uri = String::new();
     let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
@@ -74,6 +75,30 @@ async fn concurrent_turns() {
     assert!(!first.is_finished(), "the turns must overlap");
     send(&mut socket, created("resp_second", &second_tag)).await;
 
+    // Turn eight has six summaries. The first possible switch is turn ten.
+    let mut history = crate::cua_client::CuaConversationHistory::new("goal", 2);
+    let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1] };
+    for _ in 0..7 {
+        history.record_completed_turn(&frame, "goal".into(), String::new(), "move1,1".into(), "dispatched");
+    }
+    let cancel = CancellationToken::new();
+    for (enabled, remaining) in [(false, 2), (true, 0)] {
+        let mut scheduler = crate::orchestrator::SessionHandoff::new(enabled);
+        let _prefix = scheduler.prepare(&client, &history, &cancel, true, remaining);
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
+            "unexpected parallel socket: enabled={enabled}, remaining={remaining}");
+        assert!(scheduler.take_replacement().is_none());
+    }
+    // Positive control: the same scheduler opens one socket with permission and time.
+    let mut scheduler = crate::orchestrator::SessionHandoff::new(true);
+    let _prefix = scheduler.prepare(&client, &history, &cancel, true, 2);
+    let mut replacement = scheduler.take_replacement().unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut next = tokio_tungstenite::accept_async(stream).await.unwrap();
+    while !replacement.finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(!replacement.try_install());
     first_cancel.cancel();
     let cancel = tokio::time::timeout(Duration::from_secs(2), next_event(&mut socket, &listener))
         .await
@@ -97,6 +122,10 @@ async fn concurrent_turns() {
 
     send(&mut socket, delta("resp_first", "first-stale")).await;
     send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
+    // A duplicate completion of the retired response must not break the live one.
+    send(&mut socket, done("resp_first", &first_tag, "cancelled", "first-partial")).await;
+    // A late error for the actual cancel must not invalidate the other turn.
+    send(&mut socket, json!({"type":"error", "error":{"event_id":cancel["event_id"]}})).await;
     send(&mut socket, delta("resp_second", "second-only")).await;
     // Repeats the text already streamed, so it must not be delivered again.
     send(&mut socket, json!({"type":"response.output_text.done", "response_id":"resp_second",
@@ -117,6 +146,14 @@ async fn concurrent_turns() {
     assert_eq!(second_deltas.recv().await.as_deref(), Some("second-only"));
     assert_eq!(second_deltas.recv().await, None);
     assert_eq!(first_deltas.recv().await, None);
+    assert!(replacement.try_install());
+    let (third, _sink) = start_turn(&client, 3, "goal-three", CancellationToken::new());
+    // The first application message on the warmed transport must be the real next turn.
+    let tag = expect_create(&mut next, &listener, "goal-three").await;
+    send(&mut next, created("third", &tag)).await;
+    send(&mut next, delta("third", "ok")).await;
+    send(&mut next, done("third", &tag, "completed", "ok")).await;
+    assert!(matches!(third.await.unwrap().unwrap(), CuaStreamOutcome::Completed { .. }));
 }
 
 fn start_turn(
@@ -184,7 +221,7 @@ async fn expect_create(socket: &mut Socket, listener: &TcpListener, goal: &str) 
 }
 
 /// Next client event on the shared connection. A second connection is a failure.
-async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
+pub(crate) async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
     loop {
         let message = tokio::select! {
             _ = listener.accept() => panic!("turns must share one connection"),
@@ -198,7 +235,7 @@ async fn next_event(socket: &mut Socket, listener: &TcpListener) -> Value {
     }
 }
 
-async fn send(socket: &mut Socket, event: Value) {
+pub(crate) async fn send(socket: &mut Socket, event: Value) {
     socket.send(Message::text(event.to_string())).await.unwrap();
 }
 
@@ -248,6 +285,59 @@ async fn realtime_rejects_a_frame_retired_during_handshake() {
         send(&mut socket, delta("fresh", "ok")).await;
         send(&mut socket, done("fresh", &tag, "completed", "ok")).await;
         assert!(matches!(fresh.await.unwrap().unwrap(), CuaStreamOutcome::Completed { .. }));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn realtime_rejects_contradictory_output() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", listener.local_addr().unwrap());
+        let args = CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--env-file", "/dev/null",
+        ]);
+        let config = AgentServerConfig::from_cli(args).unwrap();
+        let mut outcomes = Vec::new();
+        for id in ["start", "chunk", "tail", "failed", "cancelled", "details", "refusing", "refused", "part"] {
+            let client = CuaClient::new(&config).unwrap();
+            let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = &mut tokio_tungstenite::accept_async(stream).await.unwrap();
+            let tag = expect_create(ws, &listener, "one").await;
+            let text = if id == "tail" { "press a" } else { "press a\n" };
+            let mut start = created(id, &tag);
+            let mut chunk = delta(id, text);
+            let mut end = done(id, &tag, "completed", text);
+            match id {
+                "failed" | "cancelled" => start["response"]["status"] = json!(id),
+                "details" => start["response"]["status_details"] = json!({"type":"failed"}),
+                "start" => start["response"]["error"] = json!({"message":"private"}),
+                "chunk" => chunk["error"] = json!({"message":"private"}),
+                "tail" => end["response"]["output"][0]["content"][0]["refusal"] = json!("private"),
+                _ => {}
+            }
+            send(ws, start).await;
+            let refusal = match id {
+                "refusing" => json!({"type":"response.refusal.delta", "response_id":id, "delta":"no"}),
+                "refused" => json!({"type":"response.refusal.done", "response_id":id, "refusal":"no"}),
+                "part" => json!({"type":"response.content_part.added", "response_id":id,
+                                 "part":{"type":"refusal", "refusal":""}}),
+                _ => Value::Null,
+            };
+            if !refusal.is_null() {
+                send(ws, refusal).await;
+            }
+            send(ws, chunk).await;
+            send(ws, end).await;
+            let result = turn.await.unwrap();
+            let mut delivered_line = false;
+            while let Some(delta) = deltas.recv().await {
+                delivered_line |= delta.contains('\n');
+            }
+            outcomes.push((result.is_err(), delivered_line));
+        }
+        assert_eq!(outcomes, [(true, false); 9]);
     }).await.unwrap();
 }
 
@@ -334,6 +424,7 @@ async fn realtime_guardian_requires_complete_review() {
         for (id, status, expected) in [
             ("first", "completed", Decision::Allow),
             ("second", "incomplete", Decision::Block),
+            ("unknown_cancel", "completed", Decision::Block),
         ] {
             let turn = first.take().unwrap_or_else(check);
             let event = next_event(&mut socket, &listener).await;
@@ -347,13 +438,36 @@ async fn realtime_guardian_requires_complete_review() {
             send(&mut socket, delta(id, text)).await;
             let mut end = done(id, tag, status, text);
             end["response"]["model"] = json!("fixture");
-            send(&mut socket, end).await;
-            assert_eq!(turn.await.unwrap(), expected);
+            if id == "unknown_cancel" {
+                // This connection has never sent a cancellation. Even a matching
+                // final answer cannot make an unattributed provider error safe.
+                send(&mut socket, json!({"type":"error", "error":{"event_id":"skybridge-cancel-0"}})).await;
+                // The client may already have closed the failed socket.
+                let _ = socket.send(Message::text(end.to_string())).await;
+            } else {
+                send(&mut socket, end).await;
+            }
+            assert_eq!(turn.await.unwrap(), expected, "{id}");
         }
+
+        // A new socket after the provider error. A failure claiming this review
+        // with a different response ID must not be erased by a later allow.
+        let turn = check();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let event = next_event(&mut socket, &listener).await;
+        let tag = event["event_id"].as_str().unwrap();
+        send(&mut socket, created("review", tag)).await;
+        send(&mut socket, delta("review", text)).await;
+        send(&mut socket, done("never-issued", tag, "failed", "")).await;
+        let mut end = done("review", tag, "completed", text);
+        end["response"]["model"] = json!("fixture");
+        let _ = socket.send(Message::text(end.to_string())).await;
+        assert_eq!(turn.await.unwrap(), Decision::Block);
     }).await.unwrap();
 }
 
-fn created(id: &str, tag: &str) -> Value {
+pub(crate) fn created(id: &str, tag: &str) -> Value {
     json!({
         "type": "response.created",
         "event_id": format!("{id}_created"),
@@ -364,7 +478,7 @@ fn created(id: &str, tag: &str) -> Value {
     })
 }
 
-fn delta(id: &str, text: &str) -> Value {
+pub(crate) fn delta(id: &str, text: &str) -> Value {
     json!({
         "type": "response.output_text.delta",
         "event_id": format!("{id}_{text}"),
@@ -376,7 +490,7 @@ fn delta(id: &str, text: &str) -> Value {
     })
 }
 
-fn done(id: &str, tag: &str, status: &str, text: &str) -> Value {
+pub(crate) fn done(id: &str, tag: &str, status: &str, text: &str) -> Value {
     let item_status = if status == "completed" { "completed" } else { "incomplete" };
     json!({
         "type": "response.done",
