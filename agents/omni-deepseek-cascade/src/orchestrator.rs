@@ -256,6 +256,31 @@ impl TrackedTaskLifecycle {
     }
 }
 
+#[derive(Default)]
+struct TurnRetries {
+    failed_requests: usize,
+    resampled: bool,
+}
+
+impl TurnRetries {
+    fn first_attempt(&self) -> bool {
+        self.failed_requests == 0 && !self.resampled
+    }
+
+    fn resample(&mut self, dispatched: bool, err: &anyhow::Error) -> bool {
+        if dispatched || self.resampled || !err.is::<crate::realtime_socket::RetiredFrame>() {
+            return false;
+        }
+        self.resampled = true;
+        true
+    }
+
+    fn backoff(&mut self, client: &CuaClient) -> Option<Duration> {
+        self.failed_requests += 1;
+        client.retry_wait(self.failed_requests)
+    }
+}
+
 struct ActiveCuaRun {
     cancel: CancellationToken,
 }
@@ -1505,8 +1530,8 @@ impl SessionOrchestrator {
         let handle = self.handle.clone();
         let visual_client = self.cua.with_frame_floor(Arc::new(move || handle.min_fresh_ntp_ms()));
 
-        // Failed requests in a row. Trying one again is still the same turn.
-        let mut failed_requests = 0usize;
+        // A refused frame and a transient provider failure have separate budgets.
+        let mut retry = TurnRetries::default();
         // A retry needs a frame newer than this one.
         let mut retry_after_ntp_ms: Option<i64> = None;
         // A paused client may need to restart capture. Give only the first observation
@@ -1544,7 +1569,7 @@ impl SessionOrchestrator {
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
-                if failed_requests == 0 {
+                if retry.first_attempt() {
                     if task.turns_started >= max_turns {
                         break;
                     }
@@ -1564,7 +1589,7 @@ impl SessionOrchestrator {
                         let OrchestratorState { cua_history, handoff, .. } = &mut *st;
                         cua_history.as_ref().and_then(|history| {
                             handoff.prepare(
-                                &self.cua, history, &cancel, failed_requests == 0, remaining_turns,
+                                &self.cua, history, &cancel, retry.first_attempt(), remaining_turns,
                             )
                         })
                     },
@@ -1640,10 +1665,10 @@ impl SessionOrchestrator {
                 Err(err) => {
                     // Release the pending job before any retry wait.
                     drop(prefix_job);
-                    // During a retry, a missing frame counts as one more failed attempt.
-                    let retry_wait = if failed_requests > 0 {
-                        failed_requests += 1;
-                        self.cua.retry_wait(failed_requests)
+                    // Only ordinary provider backoff can wait again for video. A
+                    // replacement already had its single extended sampling window.
+                    let retry_wait = if !restarting && retry.failed_requests > 0 {
+                        retry.backoff(&self.cua)
                     } else {
                         None
                     };
@@ -1654,7 +1679,7 @@ impl SessionOrchestrator {
                             session_id = %self.session_id,
                             task_id,
                             turn = turn_index,
-                            failed_requests,
+                            failed_requests = retry.failed_requests,
                             wait_ms = wait.as_millis() as u64,
                             error = %err,
                             "no new screen frame for the retry; trying again"
@@ -1700,7 +1725,7 @@ impl SessionOrchestrator {
             };
 
             // A retry and ordered dictation always keep the screenshot.
-            let text_only = failed_requests == 0
+            let text_only = retry.first_attempt()
                 && policy.dictation_hint().is_none()
                 && matches!((&text_turns, &text_context), (Some(turns), Some(context))
                     if turns.may_skip_screenshot(context));
@@ -1758,10 +1783,10 @@ impl SessionOrchestrator {
                 } else if matches!(self.cua, CuaClient::Realtime(_)) {
                     history.build_once(&cua_frame, method, self.tracer.is_some())
                 } else {
-                    history.build_http_messages(&cua_frame, method, failed_requests, self.tracer.is_some())
+                    history.build_http_messages(&cua_frame, method, retry.failed_requests, self.tracer.is_some())
                 };
                 let request_build_elapsed = build_started.elapsed();
-                if failed_requests == 0 {
+                if retry.first_attempt() {
                     st.turn_peer_errors.clear();
                 }
 
@@ -1868,10 +1893,7 @@ impl SessionOrchestrator {
                     let dispatched = streamer.dispatch_attempt().started();
                     // Only a definite pre-admission refusal may resample provider input.
                     // Allow one replacement per turn, never retry an ambiguous send.
-                    if !dispatched && failed_requests == 0
-                        && err.is::<crate::realtime_socket::RetiredFrame>()
-                    {
-                        failed_requests += 1;
+                    if retry.resample(dispatched, &err) {
                         retry_after_ntp_ms = Some(capture);
                         // Input retired the screen during preparation or connection setup.
                         // Give this replacement the same fresh-frame window as a resume.
@@ -1880,8 +1902,7 @@ impl SessionOrchestrator {
                         continue;
                     }
                     let retry_wait = if !dispatched && err.is::<RetryableRequestError>() {
-                        failed_requests += 1;
-                        self.cua.retry_wait(failed_requests)
+                        retry.backoff(&self.cua)
                     } else {
                         None
                     };
@@ -1924,7 +1945,7 @@ impl SessionOrchestrator {
                             session_id = %self.session_id,
                             task_id,
                             turn = turn_index,
-                            failed_requests,
+                            failed_requests = retry.failed_requests,
                             wait_ms = wait.as_millis() as u64,
                             "model request failed; trying again with a new screen frame"
                         );
@@ -1966,7 +1987,7 @@ impl SessionOrchestrator {
                     return Err((code, err));
                 }
             };
-            failed_requests = 0;
+            retry = TurnRetries::default();
             retry_after_ntp_ms = None;
             if let (Some(turns), Some(context)) = (&text_turns, &text_context) {
                 turns.delivered(context);
@@ -4432,6 +4453,17 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_frame_during_http_retry_preserves_backoff() {
+        let client = CuaClient::new(&minimal_cascade_config()).unwrap();
+        let mut retry = TurnRetries::default();
+        let retired = crate::realtime_socket::RetiredFrame.into();
+        assert_eq!(retry.backoff(&client), Some(Duration::from_millis(400)));
+        assert!(retry.resample(false, &retired), "first stale frame must get a replacement");
+        assert_eq!(retry.backoff(&client), Some(Duration::from_millis(800)));
+        assert!(!retry.resample(false, &retired), "one replacement per turn");
+    }
 
     #[tokio::test]
     async fn playback_guard_prevents_speculative_routing() {
