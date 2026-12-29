@@ -108,14 +108,15 @@ struct CuaTurnTelemetryItem: Hashable {
     let firstLineMs: Double
     let totalMs: Double
     let promptTokens: Int
-    let cachedTokens: Int
+    let cachedTokens: Int?
     let imageTokens: Int?
     let completionTokens: Int
     let chunkCount: Int
 
-    var cacheHitRatio: Double {
-        guard promptTokens > 0 else { return 0 }
-        return min(1.0, Double(cachedTokens) / Double(promptTokens))
+    // Older traces wrote zero for both unknown and explicitly zero usage.
+    static func usage(_ key: String, in telemetry: [String: Any]) -> Int? {
+        guard let count = (telemetry[key] as? NSNumber)?.intValue, count >= 0 else { return nil }
+        return count > 0 || telemetry[key + "_reported"] as? Bool == true ? count : nil
     }
 }
 
@@ -1541,12 +1542,8 @@ final class TrajectoryStore: ObservableObject {
                 firstLineMs: (tel["first_line_ms"] as? NSNumber)?.doubleValue ?? 0,
                 totalMs: (tel["total_ms"] as? NSNumber)?.doubleValue ?? 0,
                 promptTokens: (tel["prompt_tokens"] as? NSNumber)?.intValue ?? 0,
-                cachedTokens: (tel["cached_tokens"] as? NSNumber)?.intValue ?? 0,
-                // Older traces recorded both missing usage and explicit zero as 0.
-                imageTokens: (tel["image_tokens"] as? NSNumber).flatMap { count in
-                    count.intValue > 0 || tel["image_tokens_reported"] as? Bool == true
-                        ? count.intValue : nil
-                },
+                cachedTokens: CuaTurnTelemetryItem.usage("cached_tokens", in: tel),
+                imageTokens: CuaTurnTelemetryItem.usage("image_tokens", in: tel),
                 completionTokens: (tel["completion_tokens"] as? NSNumber)?.intValue ?? 0,
                 chunkCount: (tel["chunk_count"] as? NSNumber)?.intValue ?? 0
             )

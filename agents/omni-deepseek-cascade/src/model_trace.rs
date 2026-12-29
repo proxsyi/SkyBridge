@@ -131,6 +131,7 @@ impl SessionModelTracer {
                 prompt_tokens: u64::from(t.prompt_tokens),
                 completion_tokens: u64::from(t.completion_tokens),
                 cached_tokens: u64::from(t.cached_tokens),
+                cached_tokens_reported: t.cached_tokens_reported,
                 image_tokens: u64::from(t.image_tokens),
                 image_tokens_reported: t.image_tokens_reported,
                 reasoning_tokens: u64::from(t.reasoning_tokens),
@@ -234,7 +235,11 @@ mod tests {
             }),
             status: "completed".to_owned(),
             raw_response_content: "move320,340\nclick left\n".to_owned(),
-            telemetry: None,
+            telemetry: Some(DeepSeekTurnTelemetry {
+                prompt_tokens: 100,
+                cached_tokens_reported: false,
+                ..Default::default()
+            }),
             client_execution_outcome: "completed (2/2 succeeded)".to_owned(),
             peer_errors: vec!["Authorization: Bearer sk-secret-should-be-redacted".to_owned()],
         });
@@ -259,7 +264,11 @@ mod tests {
             }),
             status: "completed".to_owned(),
             raw_response_content: "finish\n".to_owned(),
-            telemetry: None,
+            telemetry: Some(DeepSeekTurnTelemetry {
+                prompt_tokens: 100,
+                cached_tokens_reported: true,
+                ..Default::default()
+            }),
             client_execution_outcome: "subgoal verified".to_owned(),
             peer_errors: Vec::new(),
         });
@@ -274,6 +283,11 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(lines.len(), 2);
+        for (line, reported) in lines.iter().zip([false, true]) {
+            let usage = &line["response"]["telemetry"];
+            assert_eq!(usage["cached_tokens"], 0);
+            assert_eq!(usage["cached_tokens_reported"], reported);
+        }
         assert!(lines[0]["client_execution"]["peer_errors"][0]
             .as_str()
             .unwrap()
