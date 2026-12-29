@@ -75,7 +75,7 @@ struct Connection {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("Screen frame retired before Realtime admission")]
+#[error("Screen frame retired before provider admission")]
 pub(crate) struct RetiredFrame;
 
 pub(crate) type FrameFloor = Arc<dyn Fn() -> i64 + Send + Sync>;

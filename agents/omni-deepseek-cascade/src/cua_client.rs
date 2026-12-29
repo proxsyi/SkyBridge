@@ -38,6 +38,17 @@ impl CuaClient {
         }
     }
 
+    /// A run-local clone shares the transport, but speech and review keep the original client.
+    pub(crate) fn with_frame_floor(&self, floor: crate::realtime_socket::FrameFloor) -> Self {
+        let mut guarded = self.clone();
+        match &mut guarded {
+            Self::OpenAiCompat(client) => client.frame_floor = Some(floor),
+            Self::Anthropic(client) => client.frame_floor = Some(floor),
+            Self::Realtime(client) => client.frame_floor = Some(floor),
+        }
+        guarded
+    }
+
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiCompat(c) => c.model(),
@@ -110,6 +121,22 @@ impl CuaClient {
             Self::Anthropic(c) => c.stream_turn(turn_index, frame, messages, cancel, sink).await,
         }
     }
+}
+
+/// Check after serialization and before starting HTTP transport. Only a refusal
+/// before the first POST qualifies for the turn loop's fresh-frame recovery.
+pub(crate) fn admit_http_frame(
+    floor: &Option<crate::realtime_socket::FrameFloor>,
+    capture: i64,
+    already_sent: bool,
+) -> Result<()> {
+    if floor.as_ref().is_some_and(|current| capture < current()) {
+        if already_sent {
+            anyhow::bail!("Screen frame retired before HTTP compatibility retry");
+        }
+        return Err(crate::realtime_socket::RetiredFrame.into());
+    }
+    Ok(())
 }
 
 /// Backward-compatible alias for `CUA_SYSTEM_PROMPT`.
@@ -1426,6 +1453,38 @@ mod tests {
         let err = delayed_provider(None, 51).await.unwrap_err();
         assert!(!err.is::<RetryableRequestError>());
         assert_eq!(err.to_string(), "Model timed out before first output.");
+    }
+
+    #[tokio::test]
+    async fn retired_http_frame_never_reaches_the_listener() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let clients = [
+            CuaClient::OpenAiCompat(DeepSeekCuaClient::with_params(
+                url.clone(), Default::default(), "fixture".into(),
+            )?),
+            CuaClient::Anthropic(AnthropicCuaClient::with_params(
+                url, Default::default(), "fixture".into(),
+            )?),
+        ];
+        for client in clients {
+            let guarded = client.with_frame_floor(std::sync::Arc::new(|| 2));
+            let frame = CuaFrameInput {
+                width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1],
+            };
+            let mut sink = FnDeltaSink(|_: &str| Ok(()));
+            let turn = guarded.stream_turn_with_thinking(
+                1, &frame, vec![json!({"role":"user", "content":"fixture"})], false,
+                CancellationToken::new(), &mut sink,
+            );
+            tokio::select! {
+                biased;
+                _ = listener.accept() => panic!("retired frame opened a connection"),
+                result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

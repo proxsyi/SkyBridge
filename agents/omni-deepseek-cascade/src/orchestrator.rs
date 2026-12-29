@@ -1502,16 +1502,8 @@ impl SessionOrchestrator {
         let mut asked_to_confirm_finish = false;
 
         // Bind the live frame fence only to desktop turns, not speech or review requests.
-        let guarded;
-        let visual_client = if let CuaClient::Realtime(client) = &self.cua {
-            let mut client = client.clone();
-            let handle = self.handle.clone();
-            client.frame_floor = Some(Arc::new(move || handle.min_fresh_ntp_ms()));
-            guarded = CuaClient::Realtime(client);
-            &guarded
-        } else {
-            &self.cua
-        };
+        let handle = self.handle.clone();
+        let visual_client = self.cua.with_frame_floor(Arc::new(move || handle.min_fresh_ntp_ms()));
 
         // Failed requests in a row. Trying one again is still the same turn.
         let mut failed_requests = 0usize;
@@ -1874,14 +1866,14 @@ impl SessionOrchestrator {
                 Err(err) => {
                     // A failed write can still reach the peer. Do not retry it.
                     let dispatched = streamer.dispatch_attempt().started();
-                    // Only a definite pre-admission refusal may resample Realtime input.
+                    // Only a definite pre-admission refusal may resample provider input.
                     // Allow one replacement per turn, never retry an ambiguous send.
                     if !dispatched && failed_requests == 0
                         && err.is::<crate::realtime_socket::RetiredFrame>()
                     {
                         failed_requests += 1;
                         retry_after_ntp_ms = Some(capture);
-                        // Input retired the sampled screen during connection setup.
+                        // Input retired the screen during preparation or connection setup.
                         // Give this replacement the same fresh-frame window as a resume.
                         restarting = true;
                         turn_log.outcome = "retried";

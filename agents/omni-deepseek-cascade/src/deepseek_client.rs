@@ -62,6 +62,7 @@ fn use_minimal_reasoning(body: &mut Value) {
 /// Persistent connection-pooled streaming CUA client for OpenAI-compatible chat/vision endpoints.
 #[derive(Clone)]
 pub struct DeepSeekCuaClient {
+    pub(crate) frame_floor: Option<crate::realtime_socket::FrameFloor>,
     http: reqwest::Client,
     endpoint_url: String,
     api_key: SecretApiKey,
@@ -120,6 +121,7 @@ impl DeepSeekCuaClient {
             .build()
             .context("failed to build rustls reqwest client for CUA")?;
         Ok(Self {
+            frame_floor: None,
             http,
             endpoint_url,
             api_key,
@@ -286,13 +288,16 @@ impl DeepSeekCuaClient {
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
         let mut openrouter_reasoning_fallback_used = body["reasoning"]["effort"].is_string();
         let mut window = InferenceWindow::new();
+        let mut already_sent = false;
         let response = loop {
-            let send_fut = self
+            let request = self
                 .http
                 .post(&self.endpoint_url)
                 .headers(headers.clone())
-                .json(&body)
-                .send();
+                .json(&body);
+            crate::cua_client::admit_http_frame(&self.frame_floor, frame.capture_ntp_ms, already_sent)?;
+            already_sent = true;
+            let send_fut = request.send();
 
             let send_res = tokio::select! {
                 biased;
@@ -1151,5 +1156,24 @@ mod tests {
                 CuaStreamOutcome::Completed { raw_content, .. } if raw_content == "finish\n"
             ));
         }
+
+        // A fresh client gets the mandatory-reasoning rejection. Retire the picture
+        // as soon as the server sees that POST. Do not resubmit it or resample it.
+        let mut guarded = DeepSeekCuaClient::with_vendor(
+            format!("http://{addr}/api/v1/chat/completions"),
+            Default::default(), "fixture".into(), OpenAiCompatVendor::OpenRouter,
+        ).unwrap();
+        let seen = attempts.clone();
+        guarded.frame_floor = Some(std::sync::Arc::new(move || {
+            if seen.load(Ordering::SeqCst) == 6 { 1000 } else { 1001 }
+        }));
+        let mut sink = FnDeltaSink(|_: &str| Ok(()));
+        let messages = vec![json!({"role":"user", "content":"fixture"})];
+        let error = guarded.stream_turn(1, &frame, messages, CancellationToken::new(), &mut sink)
+            .await.unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 7);
+        assert_eq!(error.to_string(), "Screen frame retired before HTTP compatibility retry");
+        assert!(!error.is::<crate::realtime_socket::RetiredFrame>());
+        assert!(!error.is::<RetryableRequestError>());
     }
 }
