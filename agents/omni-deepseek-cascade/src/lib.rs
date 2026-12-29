@@ -4142,15 +4142,30 @@ while (read(STDIN, my $head, 9) == 9) {
         assert_eq!(routed, ["Click the", "center", "Pause now"]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn automatic_scroll_precedes_the_final_and_does_not_replay() {
+        let routed = speech_loopback("", false, true, |backend| backend).await;
+        assert_eq!(routed, ["Scroll down", "pause"]);
+    }
+
     /// Returns the transcripts that the model was asked to route, oldest first.
     async fn assert_spoken_stop(
         second: &str,
         split: bool,
         configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
     ) -> Vec<String> {
+        speech_loopback(second, split, false, configure).await
+    }
+
+    async fn speech_loopback(
+        second: &str,
+        split: bool,
+        scroll: bool,
+        configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
+    ) -> Vec<String> {
         capture_logs();
         use std::os::unix::fs::PermissionsExt;
-        let early = !split && early_routing();
+        let early = scroll || (!split && early_routing());
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
         std::fs::write(
             &helper,
@@ -4162,11 +4177,13 @@ while (read(STDIN, my $head, 9) == 9) {
     my ($tag, $id, $len) = unpack("a V V", $head);
     read(STDIN, my $audio, $len) if $len;
     print qq({"id":$id,"preview":"), $say[0], qq("}\n) if SHOW_PREVIEWS && $tag eq "a" && !$shown{$id}++;
-    print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
+    print qq({"id":$id,"text":"), shift(@say), qq(FINAL_SUFFIX"}\n) if $tag eq "e";
 }
 "#
             .replace("SHOW_PREVIEWS", if early { "1" } else { "0" })
             .replace("\"Click the center\"", if split { "\"Click the\", \"center\"" } else { "\"Click the center\"" })
+            .replace("Click the center", if scroll { "Scroll down" } else { "Click the center" })
+            .replace("FINAL_SUFFIX", if scroll { ", pause" } else { "" })
             .replace("SECOND_TRANSCRIPT", second),
         )
         .unwrap();
@@ -4192,6 +4209,11 @@ while (read(STDIN, my $head, 9) == 9) {
                         ).unwrap();
                         routes.lock().unwrap().push(transcript);
                         return if facts["pending"] == "Click the" { "join" } else { "ignore" };
+                    }
+                    if scroll {
+                        let plan = if transcript == "Scroll down" { "early_scroll_down" } else { "ignore" };
+                        routes.lock().unwrap().push(transcript);
+                        return plan;
                     }
                     let first = transcript == "Click the center";
                     if split && transcript == "Click the" {
@@ -4286,6 +4308,31 @@ while (read(STDIN, my $head, 9) == 9) {
         });
         let speech = speech_sample();
 
+        if scroll {
+            // Resume before the 800 ms utterance boundary, after the first command arrived.
+            let steps = || async {
+                executor.updates.lock().await.iter().filter(|(_, update)| matches!(update,
+                    CommandUpdate::Ready { command: sky_bridge_protocol::CommandPayload::Scroll {
+                        dx: 0, dy: 120 }, .. })).count()
+            };
+            play_speech(&sim, &speech[..18_400]).await;
+            assert_eq!(steps().await, 1, "no bounded step before speech resumed");
+            assert!(!lifecycle_events(sim.session_id()).iter().any(|e| e["stage"] == "local_speech_final"));
+            play_speech(&sim, &speech).await;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while routed.lock().unwrap().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(steps().await, 1);
+            assert!(bodies.lock().unwrap().is_empty());
+            video.abort();
+            let _ = sim.close().await;
+            server_task.abort();
+            let _ = std::fs::remove_file(helper);
+            let result = routed.lock().unwrap().clone();
+            return result;
+        }
         play_speech(&sim, &speech).await;
         if split {
             tokio::time::timeout(Duration::from_secs(5), async {
