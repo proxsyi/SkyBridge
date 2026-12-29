@@ -42,11 +42,12 @@ impl CuaClient {
     pub(crate) fn with_text_frame_floor(
         &self,
         expected: u64,
+        valid_until: std::time::Instant,
         live: impl Fn() -> (i64, Option<u64>) + Send + Sync + 'static,
     ) -> Self {
         self.with_frame_floor(std::sync::Arc::new(move || {
             let (minimum, epoch) = live();
-            (epoch == Some(expected)).then_some(minimum)
+            (epoch == Some(expected) && std::time::Instant::now() <= valid_until).then_some(minimum)
         }))
     }
 
@@ -1478,7 +1479,8 @@ mod tests {
         )?);
         let epoch = Arc::new(AtomicU64::new(7));
         let current = epoch.clone();
-        let guarded = client.with_text_frame_floor(7, move || {
+        let valid_until = std::time::Instant::now() + Duration::from_secs(60);
+        let guarded = client.with_text_frame_floor(7, valid_until, move || {
             (1, Some(current.load(Ordering::Acquire)))
         });
         let frame = CuaFrameInput {
@@ -1493,6 +1495,21 @@ mod tests {
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("retired text opened a connection"),
+            result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
+        }
+
+        // No further input. The view's original deadline elapsed during request preparation.
+        let expired = std::time::Instant::now() - Duration::from_millis(1);
+        let guarded = client.with_text_frame_floor(8, expired, || (1, Some(8)));
+        let mut sink = FnDeltaSink(|_: &str| Ok(()));
+        let turn = guarded.stream_turn_with_thinking(
+            1, &frame, vec![json!({"role":"user", "content":"expired view"})], false,
+            CancellationToken::new(), &mut sink,
+        );
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("expired text opened a connection"),
             result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
         }

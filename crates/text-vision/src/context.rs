@@ -89,6 +89,12 @@ impl fmt::Debug for Context {
 }
 
 impl Context {
+    /// Last instant this view meets the age limit, measured from capture start.
+    /// Recheck at submission alongside authorization and input generation.
+    pub fn valid_until(&self) -> Instant {
+        self.observation.started + crate::observer::MAX_AGE
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

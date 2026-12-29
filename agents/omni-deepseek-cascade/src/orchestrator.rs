@@ -1876,9 +1876,9 @@ impl SessionOrchestrator {
             // them concurrently removes the liveness ping's own latency (network
             // RTT, not provider inference) from the model-request critical path
             // without changing what either one does. See `fire_concurrently`.
-            let text_client = text_context.as_ref().and(text_epoch).map(|expected| {
+            let text_client = text_context.as_ref().zip(text_epoch).map(|(context, expected)| {
                 let handle = self.handle.clone();
-                self.cua.with_text_frame_floor(expected, move || {
+                self.cua.with_text_frame_floor(expected, context.valid_until(), move || {
                     let minimum = handle.min_fresh_ntp_ms();
                     (minimum, text_context::live_epoch(&handle))
                 })
