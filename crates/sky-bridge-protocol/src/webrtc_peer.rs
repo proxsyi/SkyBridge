@@ -327,6 +327,12 @@ impl SessionInner {
         self.abort_epoch.load(Ordering::Acquire)
     }
 
+    fn retire_observation(&self) {
+        // A sampler acquiring the new epoch must also see the new cutoff.
+        self.frames.mark_nack_fence();
+        self.input_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(crate) fn input_epoch(&self) -> u64 {
         self.input_epoch.load(Ordering::Acquire)
     }
@@ -1492,7 +1498,7 @@ async fn handle_datachannel_message(
             if results.iter().any(|item| {
                 item.status == "interrupted" || item.code.as_deref() == Some("stale_context")
             }) {
-                inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+                inner.retire_observation();
             }
             let mut effective_batch_seq = batch_seq;
             {
@@ -1600,9 +1606,8 @@ async fn handle_datachannel_message(
             held_modifiers,
             ..
         } => {
-            inner.input_epoch.fetch_add(1, Ordering::AcqRel);
+            inner.retire_observation();
             *inner.last_held_modifiers.lock().await = held_modifiers.clone();
-            inner.frames.mark_nack_fence();
             handler
                 .on_event(ClientEvent::InputNack {
                     event_id,
@@ -3174,6 +3179,9 @@ mod session_end_tests {
                 inner: inner.clone(),
             },
         ));
+        if code == Some("stale_context") {
+            publish_input_frame(&inner, 100);
+        }
         let mut result = serde_json::json!({
             "type": "computer.command.results",
             "batch_seq": packet["batch_seq"],
@@ -3199,6 +3207,11 @@ mod session_end_tests {
         assert_eq!(summary.results.len(), 1);
         assert_eq!(summary.ran_action, ran, "receipt code: {code:?}");
         assert_eq!(summary.uncertain_action, uncertain, "receipt status: {status:?}");
+        if code == Some("stale_context") {
+            assert!(inner.frames.latest_fresh().is_none());
+            publish_input_frame(&inner, 151);
+            assert_eq!(inner.frames.latest_fresh().unwrap().capture_ntp_ms, 151);
+        }
         assert_eq!(summary.had_stale_context, code == Some("stale_context"));
         assert_eq!(summary.skipped_or_failed_action, code == Some("stale_context"));
         inner.close_connection().await;

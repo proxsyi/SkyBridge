@@ -38,16 +38,16 @@ impl CuaClient {
         }
     }
 
-    /// Interrupted receipts can retire text without advancing the video cutoff.
-    pub(crate) fn with_text_frame_floor(
+    /// Interrupted receipts can retire a view without advancing the video cutoff.
+    pub(crate) fn with_observation_floor(
         &self,
         expected: u64,
-        valid_until: std::time::Instant,
+        valid_until: Option<std::time::Instant>,
         live: impl Fn() -> (i64, Option<u64>) + Send + Sync + 'static,
     ) -> Self {
         self.with_frame_floor(std::sync::Arc::new(move || {
             let (minimum, epoch) = live();
-            (epoch == Some(expected) && std::time::Instant::now() <= valid_until).then_some(minimum)
+            (epoch == Some(expected) && valid_until.is_none_or(|end| std::time::Instant::now() <= end)).then_some(minimum)
         }))
     }
 
@@ -1480,7 +1480,7 @@ mod tests {
         let epoch = Arc::new(AtomicU64::new(7));
         let current = epoch.clone();
         let valid_until = std::time::Instant::now() + Duration::from_secs(60);
-        let guarded = client.with_text_frame_floor(7, valid_until, move || {
+        let guarded = client.with_observation_floor(7, Some(valid_until), move || {
             (1, Some(current.load(Ordering::Acquire)))
         });
         let frame = CuaFrameInput {
@@ -1501,7 +1501,7 @@ mod tests {
 
         // No further input. The view's original deadline elapsed during request preparation.
         let expired = std::time::Instant::now() - Duration::from_millis(1);
-        let guarded = client.with_text_frame_floor(8, expired, || (1, Some(8)));
+        let guarded = client.with_observation_floor(8, Some(expired), || (1, Some(8)));
         let mut sink = FnDeltaSink(|_: &str| Ok(()));
         let turn = guarded.stream_turn_with_thinking(
             1, &frame, vec![json!({"role":"user", "content":"expired view"})], false,
@@ -1510,6 +1510,31 @@ mod tests {
         tokio::select! {
             biased;
             _ = listener.accept() => panic!("expired text opened a connection"),
+            result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_screenshot_never_reaches_the_listener() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = CuaClient::OpenAiCompat(DeepSeekCuaClient::with_params(
+            format!("http://{}", listener.local_addr()?), Default::default(), "fixture".into(),
+        )?);
+        // Interrupted receipt: input advanced from 7 to 8, video floor stayed at 1.
+        let guarded = client.with_observation_floor(7, None, || (1, Some(8)));
+        let frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1],
+        };
+        let mut sink = FnDeltaSink(|_: &str| Ok(()));
+        let turn = guarded.stream_turn_with_thinking(
+            1, &frame, vec![json!({"role":"user", "content":"fixture"})], false,
+            CancellationToken::new(), &mut sink,
+        );
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("interrupted screenshot opened a connection"),
             result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
         }
