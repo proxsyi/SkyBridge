@@ -54,6 +54,8 @@ impl Source for Desktop {
         drop(permits);
 
         let (body, notice) = *self.screen.lock().unwrap();
+        // The app redraws the same label with an invisible formatting character.
+        let key_label = if notice.is_some() { "AP\u{200b}I key" } else { "API key" };
         let visible = |text: &str| Some(Content::Visible(text.to_owned()));
         let row = |x, y, width| Rect::new(x, y, width, 20.0);
         let mut elements = vec![
@@ -67,7 +69,7 @@ impl Source for Desktop {
                 )
             },
             element(Role::Button, "Save", None, row(120.0, 620.0, 80.0)),
-            element(Role::Input, "API key", visible("hunter2"), row(300.0, 620.0, 100.0)),
+            element(Role::Input, key_label, visible("hunter2"), row(300.0, 620.0, 100.0)),
             element(Role::Button, "Below the window", None, row(120.0, 900.0, 80.0)),
             element(
                 Role::Text,
