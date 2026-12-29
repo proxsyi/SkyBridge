@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show provider-reported cached tokens instead of inferring a hit rate from inconsistent prompt totals. Missing or ambiguous legacy cache usage displays as unknown.
+
 - Distinguish missing image usage from a reported zero in the trajectory inspector. Older zero counts display as unknown.
 
 - Request release of held input before reporting a terminal screen sampling error between turns.
