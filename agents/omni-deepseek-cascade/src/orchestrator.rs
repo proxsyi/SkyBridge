@@ -1526,10 +1526,6 @@ impl SessionOrchestrator {
         let mut is_verification = false;
         let mut asked_to_confirm_finish = false;
 
-        // Bind the live frame fence only to desktop turns, not speech or review requests.
-        let handle = self.handle.clone();
-        let visual_client = self.cua.with_frame_floor(Arc::new(move || Some(handle.min_fresh_ntp_ms())));
-
         // A refused frame and a transient provider failure have separate budgets.
         let mut retry = TurnRetries::default();
         // A retry needs a frame newer than this one.
@@ -1606,6 +1602,7 @@ impl SessionOrchestrator {
                 sampler.fresh_frame_timeout = sampler.fresh_frame_timeout.max(Duration::from_secs(5));
             }
             let mut retried_stale_frame = false;
+            let mut observation_epoch;
             let sample = loop {
                 let result = sampler
                     .sample_with_encoder(
@@ -1618,6 +1615,9 @@ impl SessionOrchestrator {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
+                // Input may arrive while the sampler waits. Acquire the epoch
+                // before validating the cutoff published with it, on every pass.
+                observation_epoch = self.handle.input_epoch();
                 if let Ok(Some(sample)) = &result {
                     let capture = sample.frame.capture_ntp_ms;
                     // A fallback picture cannot restart an interrupted run.
@@ -1710,8 +1710,6 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
-            // Bind before the asynchronous read, not after the view may have expired.
-            let text_epoch = text_turns.as_ref().map(|_| self.handle.input_epoch());
             let text_context = match &text_turns {
                 Some(turns) => {
                     let frame = (cua_frame.width, cua_frame.height);
@@ -1749,7 +1747,9 @@ impl SessionOrchestrator {
                     let OrchestratorState { cua_history, handoff, .. } = &mut *st;
                     if let Some(history) = cua_history.as_mut() {
                         history.adopt_turn_prefix(&mut job, || {
-                            capture >= self.handle.min_fresh_ntp_ms() && handoff.switch(&self.cua)
+                            capture >= self.handle.min_fresh_ntp_ms()
+                                && text_context::live_epoch(&self.handle) == Some(observation_epoch)
+                                && handoff.switch(&self.cua)
                         });
                     }
                 }
@@ -1876,14 +1876,12 @@ impl SessionOrchestrator {
             // them concurrently removes the liveness ping's own latency (network
             // RTT, not provider inference) from the model-request critical path
             // without changing what either one does. See `fire_concurrently`.
-            let text_client = text_context.as_ref().zip(text_epoch).map(|(context, expected)| {
-                let handle = self.handle.clone();
-                self.cua.with_text_frame_floor(expected, context.valid_until(), move || {
-                    let minimum = handle.min_fresh_ntp_ms();
-                    (minimum, text_context::live_epoch(&handle))
-                })
-            });
-            let client = text_client.as_ref().unwrap_or(&visual_client);
+            let handle = self.handle.clone();
+            let client = self.cua.with_observation_floor(
+                observation_epoch,
+                text_context.as_ref().map(|context| context.valid_until()),
+                move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)),
+            );
             let stream_outcome = fire_concurrently(
                 self.handle.send_inspect_started(capture),
                 client.stream_turn_with_thinking(
