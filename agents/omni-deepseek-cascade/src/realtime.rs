@@ -54,6 +54,10 @@ impl RealtimeClient {
         &self.endpoint_url
     }
 
+    pub(crate) fn prepare_replacement(&self) -> Option<crate::realtime_socket::Replacement> {
+        self.hub.prepare_replacement()
+    }
+
     /// Opens the shared socket without sending a model request.
     pub(crate) async fn preconnect(&self) -> Result<()> {
         self.hub.preconnect().await

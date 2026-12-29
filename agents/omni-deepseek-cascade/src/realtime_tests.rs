@@ -44,7 +44,8 @@ async fn concurrent_turns() {
     let client = CuaClient::new(&AgentServerConfig::from_cli(args).unwrap()).unwrap();
 
     let CuaClient::Realtime(realtime) = client.clone() else { unreachable!() };
-    let warm = tokio::spawn(async move { realtime.preconnect().await });
+    let initial = realtime.clone();
+    let warm = tokio::spawn(async move { initial.preconnect().await });
     let (stream, _) = listener.accept().await.unwrap();
     let mut uri = String::new();
     let mut socket = accept_hdr_async(stream, |request: &Request, response: Response| {
@@ -74,6 +75,30 @@ async fn concurrent_turns() {
     assert!(!first.is_finished(), "the turns must overlap");
     send(&mut socket, created("resp_second", &second_tag)).await;
 
+    // Turn eight has six summaries. The first possible switch is turn ten.
+    let mut history = crate::cua_client::CuaConversationHistory::new("goal", 2);
+    let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1] };
+    for _ in 0..7 {
+        history.record_completed_turn(&frame, "goal".into(), String::new(), "move1,1".into(), "dispatched");
+    }
+    let cancel = CancellationToken::new();
+    for (enabled, remaining) in [(false, 2), (true, 0)] {
+        let mut scheduler = crate::orchestrator::SessionHandoff::new(enabled);
+        let _prefix = scheduler.prepare(&client, &history, &cancel, true, remaining);
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
+            "unexpected parallel socket: enabled={enabled}, remaining={remaining}");
+        assert!(scheduler.take_replacement().is_none());
+    }
+    // Positive control: the same scheduler opens one socket with permission and time.
+    let mut scheduler = crate::orchestrator::SessionHandoff::new(true);
+    let _prefix = scheduler.prepare(&client, &history, &cancel, true, 2);
+    let mut replacement = scheduler.take_replacement().unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut next = tokio_tungstenite::accept_async(stream).await.unwrap();
+    while !replacement.finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(!replacement.try_install());
     first_cancel.cancel();
     let cancel = tokio::time::timeout(Duration::from_secs(2), next_event(&mut socket, &listener))
         .await
@@ -121,6 +146,14 @@ async fn concurrent_turns() {
     assert_eq!(second_deltas.recv().await.as_deref(), Some("second-only"));
     assert_eq!(second_deltas.recv().await, None);
     assert_eq!(first_deltas.recv().await, None);
+    assert!(replacement.try_install());
+    let (third, _sink) = start_turn(&client, 3, "goal-three", CancellationToken::new());
+    // The first application message on the warmed transport must be the real next turn.
+    let tag = expect_create(&mut next, &listener, "goal-three").await;
+    send(&mut next, created("third", &tag)).await;
+    send(&mut next, delta("third", "ok")).await;
+    send(&mut next, done("third", &tag, "completed", "ok")).await;
+    assert!(matches!(third.await.unwrap().unwrap(), CuaStreamOutcome::Completed { .. }));
 }
 
 fn start_turn(
