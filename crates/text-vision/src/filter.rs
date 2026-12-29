@@ -212,23 +212,53 @@ fn secret(text: &str) -> bool {
         "sk-", "pk-", "ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA",
         "AIza", "eyJ",
     ];
-    if text.contains("-----BEGIN ") || text.contains("Bearer ") {
+    // A scheme can follow a colon without a space. Check the six bytes before
+    // each whitespace boundary without allocating a lowercase copy of the value.
+    let bearer = text.match_indices(char::is_whitespace).any(|(end, _)| {
+        text.as_bytes()[..end].last_chunk::<6>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b"bearer"))
+    });
+    if text.contains("-----BEGIN ") || bearer {
         return true;
     }
     let token_like = text
         .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'))
         .any(|word| {
-            let word = word.rsplit(['=', ':']).find(|part| !part.is_empty()).unwrap_or(word);
-            let prefixed = word.len() >= 12 && PREFIXES.iter().any(|p| word.starts_with(p));
-            let random = word.len() >= 20
-                && word.bytes().any(|b| b.is_ascii_digit())
-                && word.bytes().any(|b| b.is_ascii_alphabetic())
-                && word
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/'));
-            prefixed || random
+            // Check every assignment, not just the last parameter in a URL. Match
+            // prefixes on the unsplit suffix as well, so punctuation cannot shorten it.
+            let prefixed = |s: &str| s.len() >= 12 && PREFIXES.iter().any(|p| s.starts_with(p));
+            if prefixed(word) || word.match_indices(['=', ':', '&', '?', '#'])
+                .any(|(i, _)| prefixed(&word[i + 1..]))
+            {
+                return true;
+            }
+            word.split(['=', ':', '&', '?', '#']).any(|word| {
+                word.len() >= 20
+                    && word.bytes().any(|b| b.is_ascii_digit())
+                    && word.bytes().any(|b| b.is_ascii_alphabetic())
+                    && word.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'/')
+                    })
+            })
         });
     token_like || digit_runs(text).iter().any(|run| card_number(run))
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn query_fields_after_a_credential_do_not_hide_it() {
+        let url = "https://example.invalid/?key=sk-exampleonly&view=small";
+        assert!(matches!(clean(url, 100, false).0, Value::Redacted));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive_across_whitespace() {
+        let header = "Authorization: bEaReR\tplaceholder";
+        assert!(matches!(clean(header, 100, false).0, Value::Redacted));
+    }
 }
 
 /// Near a request for a secret, a short number is probably the secret.
