@@ -3447,6 +3447,9 @@ while (read(STDIN, my $head, 9) == 9) {
     const SAY_PAUSE: &str = "zq2";
     const SAY_CONTINUE: &str = "zq3";
     const SAY_STOP_EVERYTHING: &str = "zq4";
+    const SAY_STEER: &str = "zq5";
+    /// An instruction whose decision waits for `StopRace::release`.
+    const SAY_HELD_START: &str = "zq_start";
 
     /// A session whose helper hears a fixed list of transcripts, one per `speak`.
     struct SpokenQueue {
@@ -3536,6 +3539,10 @@ while (read(STDIN, my $head, 9) == 9) {
                         race.classifying.notified().await;
                         return SpokenIntent::Ignore;
                     }
+                    if let (SAY_HELD_START, Some(race)) = (input.transcript, &self.1) {
+                        race.release.notified().await;
+                        return SpokenIntent::Instruction;
+                    }
                     if input.transcript == "zq_late" {
                         tokio::time::sleep(Duration::from_millis(3600)).await;
                         return SpokenIntent::Instruction;
@@ -3556,6 +3563,7 @@ while (read(STDIN, my $head, 9) == 9) {
                         SAY_PAUSE => SpokenIntent::Pause,
                         SAY_CONTINUE => SpokenIntent::Continue,
                         SAY_STOP_EVERYTHING => SpokenIntent::StopEverything,
+                        SAY_STEER => SpokenIntent::Steer,
                         _ => SpokenIntent::Instruction,
                     }
                 }
@@ -3815,6 +3823,74 @@ while (read(STDIN, my $head, 9) == 9) {
         assert!(fence > 0 && turn["capture_ntp_ms"].as_i64().unwrap() >= fence);
         assert_no_private_text(&events, &[GOAL, "zq"]);
         session.close().await;
+    }
+
+    /// A correction can begin before the instruction it follows has started. It reaches that task
+    /// only if the session was idle. One spoken during older work never moves to the replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn spoken_correction_before_the_start_reaches_only_a_task_started_from_idle() {
+        let race = Arc::new(StopRace::default());
+        let session = SpokenQueue::start_with_race(
+            &[SAY_HELD_START, SAY_STEER, SAY_HELD_START, SAY_STEER],
+            None,
+            |_, _| None,
+            Some(race.clone()),
+        )
+        .await;
+        // The correction is spoken in full while the first instruction is still undecided.
+        session.speak().await;
+        play_speech(&session.sim, &speech_sample()).await;
+        assert_eq!(session.decisions().len(), 1, "nothing may start before the release");
+        race.release.notify_one();
+        // The first run may be corrected before it asks the model anything.
+        session
+            .wait_for("the corrected turn", |_| {
+                let prompt = race.latest_prompt.lock().unwrap();
+                prompt.contains(&format!("Task Goal: {SAY_HELD_START}"))
+                    && prompt.contains(&format!("Method only (keep all constraints): {SAY_STEER}"))
+            })
+            .await;
+
+        // Now the same words again, but heard while the first task is running.
+        session.speak().await;
+        session.speak().await;
+        race.release.notify_one();
+        session
+            .wait_for("the correction to be decided again", |s| s.decisions().len() == 5)
+            .await;
+        // Leave time for the older correction to be applied by mistake.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut errors = Vec::new();
+        while let Ok(event) = session.sim.server_events_rx.lock().await.try_recv() {
+            if let ServerWireEvent::Error { error } = event {
+                errors.extend(error.code);
+            }
+        }
+        let decisions = session.decisions();
+        let events = session.events();
+        session.close().await;
+        let steered: Vec<_> = events
+            .iter()
+            .filter(|event| event["stage"] == "cua_task_steered")
+            .map(|event| (event["task_id"].as_u64(), event["utterance"].as_u64()))
+            .collect();
+        assert_eq!(steered, [(Some(1), Some(2))]);
+        assert_eq!(errors, ["speech_not_routed"], "only the older correction is refused");
+        let goal = || Some(SAY_HELD_START.to_owned());
+        assert_eq!(
+            decisions,
+            [
+                (None, false, 0),
+                (goal(), false, 0),
+                (goal(), false, 0),
+                (goal(), false, 0),
+                (goal(), false, 0)
+            ]
+        );
+        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
+        assert!(task_ends(&events, 2).is_empty(), "the replacement keeps running");
+        assert_no_private_text(&events, &["zq"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

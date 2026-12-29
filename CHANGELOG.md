@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Apply a spoken correction that begins before its instruction has started a task. It was refused, and the task went on uncorrected. This only covers a task started while nothing was running, held or queued; corrections from older work are still refused. If such a correction is too long to apply, the task is held.
+
 - With early speech routing on, a final transcript now waits for its matching early request instead of cancelling it and sending the same request again. Changed words or task state still cancel it. Nothing runs before the final transcript. The wait is capped at one second from the final transcript.
 
 - Withhold input values in sensitive windows when the displayed label is empty or redacted.

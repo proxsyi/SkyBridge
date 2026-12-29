@@ -297,6 +297,21 @@ struct TrackedTask {
     last_turn: Option<usize>,
     /// The end of this task has been logged, or is about to be.
     end_claimed: bool,
+    idle_start: Option<IdleStart>,
+}
+
+/// A task that a spoken instruction started while nothing was running, held or queued. Speech
+/// that followed the instruction before the run began had no other task to refer to.
+struct IdleStart {
+    utterance: u32,
+    /// From the epoch the instruction was decided in up to, but not including, that of its run.
+    before_run: std::ops::Range<u64>,
+}
+
+impl IdleStart {
+    fn preceded(&self, utterance: u32, heard: u64) -> bool {
+        self.utterance.checked_add(1) == Some(utterance) && self.before_run.contains(&heard)
+    }
 }
 
 /// Task id and newest turn of a task whose end must be logged now.
@@ -392,7 +407,9 @@ impl DecisionFence {
 enum StartSource {
     Initial { epoch: u64 },
     Typed,
-    Spoken { utterance: u32, epoch: u64 },
+    /// `idle_epoch` is the epoch of the decision, if the session was idle since before the
+    /// instruction ended.
+    Spoken { utterance: u32, epoch: u64, idle_epoch: Option<u64> },
     /// `held` is set when the queue starts from a hold instead of after a completed task.
     Queued { utterance: u32, epoch: u64, held: bool },
 }
@@ -534,6 +551,8 @@ struct OrchestratorState {
     session_ready: bool,
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
+    /// When a run last completed or failed. Unlike other ends, that does not advance the epoch.
+    run_ended: Option<tokio::time::Instant>,
     active_run: Option<ActiveCuaRun>,
     current_task: Option<TrackedTask>,
     /// Persistent conversation history shared across all tasks within the same WebRTC session so
@@ -654,6 +673,8 @@ struct HeardInstruction {
     utterance: u32,
     /// The run that was active when the speech started.
     epoch: u64,
+    /// When the speech ended.
+    ended: tokio::time::Instant,
     text: String,
     arrived: Instant,
     /// Cancelled once this utterance must no longer take effect.
@@ -802,7 +823,13 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         }
     }
 
-    async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, text: String) {
+    async fn on_spoken_instruction(
+        &self,
+        utterance: u32,
+        epoch: u64,
+        ended: tokio::time::Instant,
+        text: String,
+    ) {
         let arrived = Instant::now();
         let preview = self.take_preview(utterance, &text).await;
         let Some(orch) = self.target.upgrade() else {
@@ -820,6 +847,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         let heard = HeardInstruction {
             utterance,
             epoch,
+            ended,
             text,
             arrived,
             superseded,
@@ -933,6 +961,7 @@ impl SessionOrchestrator {
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
+                run_ended: None,
                 active_run: None,
                 current_task: None,
                 cua_history: None,
@@ -1309,6 +1338,12 @@ impl SessionOrchestrator {
                 extracted_note_lines: Vec::new(),
                 last_turn: None,
                 end_claimed: false,
+                idle_start: match source {
+                    StartSource::Spoken { utterance, idle_epoch: Some(idle), .. } => {
+                        Some(IdleStart { utterance, before_run: idle..epoch })
+                    }
+                    _ => None,
+                },
             });
             st.active_run = Some(ActiveCuaRun {
                 cancel: cancel.clone(),
@@ -2654,6 +2689,7 @@ impl SessionOrchestrator {
                 return Ok(());
             }
             st.active_run = None;
+            st.run_ended = Some(tokio::time::Instant::now());
             let Some(task) = st.current_task.as_mut() else {
                 return Ok(());
             };
@@ -2761,6 +2797,7 @@ impl SessionOrchestrator {
                 return;
             }
             st.active_run = None;
+            st.run_ended = Some(tokio::time::Instant::now());
             let Some(task) = st.current_task.as_mut() else {
                 return;
             };
@@ -2966,13 +3003,20 @@ impl SessionOrchestrator {
         let HeardInstruction {
             utterance,
             epoch,
+            ended,
             mut text,
             arrived,
             superseded,
             ..
         } = heard;
-        let accepted = {
+        let (accepted, idle) = {
             let mut st = self.state.lock().await;
+            // Later speech began after this ended, so it cannot have been about an older run.
+            // Only an advancing epoch can end this, and that also voids the decision.
+            let idle = st.active_run.is_none()
+                && st.hold.is_none()
+                && st.queue.is_empty()
+                && !st.run_ended.is_some_and(|at| at > ended);
             if intent == SpokenIntent::Join {
                 // The decision took time, so the pending words may be out of date by now.
                 let first = previous.filter(|first| {
@@ -2994,9 +3038,11 @@ impl SessionOrchestrator {
                     && decided.still_applies(&st, false)
                     && st.preview_key(utterance, epoch, &text) == key);
             // A decision can wait for the state lock after the classifier returns.
-            arrived.elapsed() < MAX_DECISION_WAIT && fresh_wait && intent != SpokenIntent::Join
+            let accepted = arrived.elapsed() < MAX_DECISION_WAIT && fresh_wait
+                && intent != SpokenIntent::Join
                 && (epoch >= st.speech_epoch_floor || stops)
-                && st.speech_order.accept(utterance, intent)
+                && st.speech_order.accept(utterance, intent);
+            (accepted, idle)
         };
         if !accepted {
             if intent != SpokenIntent::Ignore {
@@ -3029,7 +3075,7 @@ impl SessionOrchestrator {
                 }
             }
             SpokenIntent::Steer => {
-                self.steer_active_run(epoch, utterance, &text).await;
+                self.steer_active_run(epoch, decided, utterance, &text).await;
                 return Ok(());
             }
             SpokenIntent::Instruction => {}
@@ -3041,7 +3087,8 @@ impl SessionOrchestrator {
             self.report_refusal(SPEECH_NOT_ROUTED).await;
             return Ok(());
         };
-        let source = StartSource::Spoken { utterance, epoch };
+        let idle_epoch = idle.then_some(decided.epoch);
+        let source = StartSource::Spoken { utterance, epoch, idle_epoch };
         self.start_or_replace_cua_task(text, None, None, source, arrived)
             .await
     }
@@ -3169,6 +3216,8 @@ impl SessionOrchestrator {
                     task.lifecycle = TrackedTaskLifecycle::Executing;
                     task.resumed = true;
                     task.end_claimed = false;
+                    // Speech from before the start is older than this explicit resume.
+                    task.idle_start = None;
                 }
                 (st.generation_epoch, fence_ntp)
             })
@@ -3302,14 +3351,32 @@ impl SessionOrchestrator {
         None
     }
 
-    /// Changes the method of the run that heard the correction. A stale or idle correction is
-    /// consumed without starting anything.
-    async fn steer_active_run(self: &Arc<Self>, heard: u64, utterance: u32, method: &str) {
+    /// Changes the method of the run that heard the correction, or of a task started from idle
+    /// whose instruction the correction followed. Any other stale or idle correction is consumed
+    /// without starting anything.
+    async fn steer_active_run(
+        self: &Arc<Self>,
+        heard: u64,
+        decided: DecisionFence,
+        utterance: u32,
+        method: &str,
+    ) {
         let _start = self.run_start.lock().await;
         let cancel = CancellationToken::new();
         let (epoch, task_id) = {
             let mut st = self.state.lock().await;
-            let can_steer = st.generation_epoch == heard && st.active_run.is_some();
+            // Spoken before the run began. The decision must still have been made about this run,
+            // and with a queue the correction could mean another task.
+            let early = decided.still_applies(&st, false)
+                && st.queue.is_empty()
+                && st
+                    .current_task
+                    .as_ref()
+                    .and_then(|task| task.idle_start.as_ref())
+                    .is_some_and(|start| {
+                        start.before_run.end == st.generation_epoch && start.preceded(utterance, heard)
+                    });
+            let can_steer = (st.generation_epoch == heard || early) && st.active_run.is_some();
             let Some(task) = st.current_task.as_mut().filter(|task| {
                 can_steer && task.lifecycle == TrackedTaskLifecycle::Executing && !task.end_claimed
             }) else {
@@ -3323,6 +3390,10 @@ impl SessionOrchestrator {
             if method.len() > 256 || method.contains(char::is_control) {
                 drop(st);
                 drop(_start);
+                if early {
+                    // The task began without a correction that was already being spoken.
+                    self.stop_work(decided, TrackedTaskLifecycle::Suspended).await;
+                }
                 self.report_refusal(SPEECH_NOT_ROUTED).await;
                 return;
             }
