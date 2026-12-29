@@ -443,7 +443,12 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
     };
 
     let trace_dir = state.trace_dir.display().to_string();
-    let trajectory_count = list_trajectories(&state.trace_dir).len();
+    let root = state.trace_dir.clone();
+    let trajectory_count = tokio::task::spawn_blocking(move || {
+        sky_bridge_server_kit::trace::trajectory_count(&root)
+    })
+    .await
+    .ok();
     let compatibility = state.route_lease.watchdog_compatibility().await;
     let route_watchdog_ready = compatibility == Some(true);
     // A hosts entry alone can survive a failed PF load or a watchdog restart.
