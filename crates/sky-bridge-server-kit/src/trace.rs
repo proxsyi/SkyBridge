@@ -100,6 +100,9 @@ pub struct TraceTurnTelemetry {
     pub cached_tokens: u64,
     #[serde(default)]
     pub image_tokens: u64,
+    /// A zero without this flag is not evidence of zero image usage.
+    #[serde(default)]
+    pub image_tokens_reported: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
     #[serde(default)]

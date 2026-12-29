@@ -109,7 +109,7 @@ struct CuaTurnTelemetryItem: Hashable {
     let totalMs: Double
     let promptTokens: Int
     let cachedTokens: Int
-    let imageTokens: Int
+    let imageTokens: Int?
     let completionTokens: Int
     let chunkCount: Int
 
@@ -1542,7 +1542,11 @@ final class TrajectoryStore: ObservableObject {
                 totalMs: (tel["total_ms"] as? NSNumber)?.doubleValue ?? 0,
                 promptTokens: (tel["prompt_tokens"] as? NSNumber)?.intValue ?? 0,
                 cachedTokens: (tel["cached_tokens"] as? NSNumber)?.intValue ?? 0,
-                imageTokens: (tel["image_tokens"] as? NSNumber)?.intValue ?? 0,
+                // Older traces recorded both missing usage and explicit zero as 0.
+                imageTokens: (tel["image_tokens"] as? NSNumber).flatMap { count in
+                    count.intValue > 0 || tel["image_tokens_reported"] as? Bool == true
+                        ? count.intValue : nil
+                },
                 completionTokens: (tel["completion_tokens"] as? NSNumber)?.intValue ?? 0,
                 chunkCount: (tel["chunk_count"] as? NSNumber)?.intValue ?? 0
             )

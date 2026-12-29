@@ -132,6 +132,7 @@ impl SessionModelTracer {
                 completion_tokens: u64::from(t.completion_tokens),
                 cached_tokens: u64::from(t.cached_tokens),
                 image_tokens: u64::from(t.image_tokens),
+                image_tokens_reported: t.image_tokens_reported,
                 reasoning_tokens: u64::from(t.reasoning_tokens),
                 chunk_count: t.chunk_count,
             }),

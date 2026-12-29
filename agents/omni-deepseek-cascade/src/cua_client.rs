@@ -198,6 +198,9 @@ pub struct CuaTurnTelemetry {
     #[serde(default)]
     pub cached_tokens_reported: bool,
     pub image_tokens: u32,
+    /// A zero without this flag is not evidence of zero image usage.
+    #[serde(default)]
+    pub image_tokens_reported: bool,
     pub reasoning_tokens: u32,
     pub chunk_count: usize,
     /// The provider stopped before the reply was finished, so the last line may be incomplete.

@@ -795,7 +795,7 @@ private struct TrajectoryInspectorColumn: View {
                     MetricTile(title: "TTFT", value: String(format: "%.0f ms", tel.ttftMs), accent: .blue)
                     MetricTile(title: "Total Latency", value: String(format: "%.0f ms", tel.totalMs), accent: .teal)
                     MetricTile(title: "KV Cache Hit", value: String(format: "%.0f%%", tel.cacheHitRatio * 100), subtitle: "\(tel.cachedTokens)/\(tel.promptTokens)", accent: .green)
-                    MetricTile(title: "Output Tokens", value: "\(tel.completionTokens)", subtitle: "Image \(tel.imageTokens) tok", accent: .indigo)
+                    MetricTile(title: "Output Tokens", value: "\(tel.completionTokens)", subtitle: tel.imageTokens.map { "Image \($0) tok" } ?? "Image usage unknown", accent: .indigo)
                 }
             }
         }

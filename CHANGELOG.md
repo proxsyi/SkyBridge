@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish missing image usage from a reported zero in the trajectory inspector. Older zero counts display as unknown.
+
 - Request release of held input before reporting a terminal screen sampling error between turns.
 
 - Give the playback guard priority over early routing so a discarded utterance cannot send speculative text to the model. Guarded speech now waits for final recognition.
