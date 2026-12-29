@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support optional Keychain credentials for local model profiles. Report missing or rejected keys instead of waiting for a connection.
+
 - Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.
 
 - Keep a short record of completed steps during context rollover without carrying their arguments, images or typed text into that record.

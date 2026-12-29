@@ -11,6 +11,10 @@ fn main() -> Result<()> {
     if let Some(code) = sky_bridge::guardian_prompt::run_if_requested() {
         std::process::exit(code);
     }
+    // Before argument parsing and logging, so a key can reach neither.
+    if let Some(code) = sky_bridge::run_profile_key_update_if_requested() {
+        std::process::exit(code);
+    }
     run()
 }
 

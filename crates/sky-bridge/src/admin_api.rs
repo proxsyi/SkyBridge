@@ -122,6 +122,10 @@ impl Default for PersistedBridgeConfig {
 impl PersistedBridgeConfig {
     async fn refresh_preset(&mut self, client: &reqwest::Client, url: &str, name: Option<String>) {
         let kind = detect_connection_kind(client, url).await;
+        self.set_preset(url, name, kind);
+    }
+
+    fn set_preset(&mut self, url: &str, name: Option<String>, kind: ConnectionKind) {
         let label = name.filter(|s| !s.trim().is_empty());
         if let Some(preset) = self.presets.iter_mut().find(|p| p.url == url) {
             preset.kind = kind;
@@ -324,10 +328,9 @@ async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Op
     }
     let t0 = Instant::now();
     if let Some(profile) = crate::profile_adapter::Profile::parse(trimmed) {
-        return if profile.verify().await.is_ok() {
-            (true, Some(round2(t0.elapsed().as_secs_f64() * 1000.0)), None)
-        } else {
-            (false, None, Some("Profile unavailable or model mismatch".into()))
+        return match profile.verify().await {
+            Ok(()) => (true, Some(round2(t0.elapsed().as_secs_f64() * 1000.0)), None),
+            Err(err) => (false, None, Some(err.message().to_owned())),
         };
     }
     let base = trimmed
@@ -537,8 +540,28 @@ async fn handle_switch(
             )
                 .into_response();
         }
-        next.upstream_url = clean.clone();
-        next.refresh_preset(&state.probe_client, &clean, req.preset_name.clone()).await;
+        next.upstream_url = clean;
+    }
+    // Refuse a profile whose key is missing or unusable before saving or routing anything.
+    // One that is merely offline can still be selected.
+    let mut profile_kind = None;
+    if let Ok(profile) = configured_capability_subject(req.mode, next.upstream_url.trim()) {
+        profile_kind = Some(match profile.verify().await {
+            Ok(()) => ConnectionKind::OpenAiCompatible,
+            Err(err) => match err.key_status() {
+                Some(status) => return settings_error(status, err.message()),
+                None => ConnectionKind::Unknown,
+            },
+        });
+    }
+    if req.upstream_url.is_some() {
+        let url = next.upstream_url.clone();
+        let name = req.preset_name.clone();
+        match profile_kind {
+            // Already probed above.
+            Some(kind) => next.set_preset(&url, name, kind),
+            None => next.refresh_preset(&state.probe_client, &url, name).await,
+        }
     }
     if req.mode == BridgeRoutingMode::Custom && next.upstream_url.trim().is_empty() {
         return (
@@ -1290,6 +1313,16 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn protected_profile_reports_missing_key() {
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            StatusCode::UNAUTHORIZED
+        }))).await;
+        let (healthy, _, error) = probe_upstream_health(&reqwest::Client::new(), &format!("{relay}/p/demo/v1")).await;
+        assert!(!healthy);
+        assert_eq!(error.as_deref(), Some("API key required"));
     }
 
     async fn profile_signaling_response() -> reqwest::Response {

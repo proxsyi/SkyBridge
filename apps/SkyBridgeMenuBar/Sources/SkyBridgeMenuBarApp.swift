@@ -43,6 +43,15 @@ struct BridgeStatusResponse: Codable {
     let trace_dir: String
     let trajectory_count: Int?
 
+    var keyError: String? {
+        switch upstream_error {
+        case "API key required": return "API key required"
+        case "API key rejected": return "API key rejected"
+        case "Cannot access saved API key": return "Check Keychain access"
+        default: return nil
+        }
+    }
+
     var customRouteReady: Bool {
         mode == "custom" && system_route_installed && cert_trusted != false && route_watchdog_ready != false
     }
@@ -52,7 +61,10 @@ struct BridgeStatusResponse: Codable {
 final class BridgeViewModel: ObservableObject {
     @Published var bridgeOnline: Bool = false
     @Published var status: BridgeStatusResponse?
-    @Published var urlInput: String = ""
+    @Published var urlInput: String = "" {
+        didSet { if oldValue != urlInput { profileKey = "" } }
+    }
+    @Published var profileKey = ""
     @Published var presetNameInput: String = ""
     @Published var isSwitching: Bool = false
     @Published var isRunningBootstrap: Bool = false
@@ -484,7 +496,56 @@ final class BridgeViewModel: ObservableObject {
         }
     }
 
+    // Only the signed bundle's own helper receives key material, over stdin.
+    private func updateProfileKey(url: String, key: String) async -> Bool {
+        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/sky-bridge")
+        let result = await Task.detached(priority: .userInitiated) { () -> Int32 in
+            guard key.utf8.count <= 4096, url.utf8.count <= 2048,
+                  let data = try? JSONEncoder().encode(["url": url, "key": key]) else { return 2 }
+            let helper = Process()
+            helper.executableURL = binary
+            helper.arguments = ["--profile-key-stdin"]
+            let pipe = Pipe()
+            helper.standardInput = pipe
+            helper.standardOutput = FileHandle.nullDevice
+            helper.standardError = FileHandle.nullDevice
+            let writer = pipe.fileHandleForWriting
+            guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else { return 4 }
+            do {
+                try helper.run()
+                try writer.write(contentsOf: data)
+                try writer.close()
+                helper.waitUntilExit()
+                return helper.terminationReason == .exit ? helper.terminationStatus : 4
+            } catch {
+                try? writer.close()
+                if helper.isRunning { helper.terminate() }
+                return 4
+            }
+        }.value
+        switch result {
+        case 0: return true
+        case 2: bannerMessage = "Enter a valid local OpenAI-compatible profile URL and key."
+        case 3: bannerMessage = "API key rejected. Check the key for this profile."
+        case 5: bannerMessage = "Could not verify this profile. Check the server URL and model."
+        default: bannerMessage = "Could not update the saved API key. Check Keychain access."
+        }
+        return false
+    }
+
+    func forgetProfileKey(_ endpoint: String) async {
+        guard !isSwitching else { return }
+        isSwitching = true
+        defer { isSwitching = false }
+        profileKey = ""
+        if await updateProfileKey(url: endpoint, key: "") {
+            bannerMessage = "Saved key removed. Restart active sessions to stop using it."
+            await refreshStatus()
+        }
+    }
+
     func switchMode(to mode: String, customURL: String? = nil, presetName: String? = nil) async {
+        guard !isSwitching else { return }
         guard let url = URL(string: "\(adminBaseURL)/admin/v1/switch") else { return }
         if mode == "custom", (customURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             bannerMessage = "Enter a custom server URL first."
@@ -494,6 +555,13 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = nil
         defer { isSwitching = false }
 
+        if mode == "custom", let endpoint = customURL, endpoint == urlInput {
+            let key = profileKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            profileKey = ""
+            if !key.isEmpty {
+                guard await updateProfileKey(url: endpoint.trimmingCharacters(in: .whitespacesAndNewlines), key: key) else { return }
+            }
+        }
         var payload: [String: Any] = [
             "mode": mode,
             "relaunch_skydive": true
@@ -524,6 +592,12 @@ final class BridgeViewModel: ObservableObject {
                    (st.route_watchdog_ready == false) && !st.system_route_installed && st.watchdog_update_required != true {
                     bannerMessage = "Click \"Authorize\" above to install the on-demand route watchdog and local root CA."
                 }
+            } else if (resp as? HTTPURLResponse)?.statusCode == 401 {
+                bannerMessage = "API key required. Enter the key for this profile and click Apply."
+            } else if (resp as? HTTPURLResponse)?.statusCode == 403 {
+                bannerMessage = "API key rejected. Enter a valid key for this profile."
+            } else if (resp as? HTTPURLResponse)?.statusCode == 503 {
+                bannerMessage = "Cannot access saved API key. Check Keychain access."
             } else if (resp as? HTTPURLResponse)?.statusCode == 409 {
                 bannerMessage = "Custom mode requires a ready Route Watchdog. Check setup and try again."
             } else {
@@ -1246,6 +1320,7 @@ struct BridgeRootView: View {
 // MARK: - Apple Control Center Style Menu Bar Popover
 
 struct BridgePopoverView: View {
+    @State private var forgetEndpoint: String?
     @ObservedObject var vm: BridgeViewModel
     @Environment(\.openWindow) private var openWindow
 
@@ -1348,6 +1423,7 @@ struct BridgePopoverView: View {
             if st.profile_stopped == true { return "Model Sessions Blocked" }
             if !isCustomOn { return "Official OpenAI Direct" }
             if !st.customRouteReady { return "Routing inactive" }
+            if st.keyError != nil { return "Authentication needed" }
             return "Custom Server Active"
         }()
         let pillText: String = {
@@ -1362,7 +1438,7 @@ struct BridgePopoverView: View {
             if st.upstream_healthy {
                 return st.upstream_rtt_ms.map { String(format: "%.1f ms", $0) } ?? "ON"
             }
-            return "Waiting"
+            return st.keyError ?? "Waiting"
         }()
         let pillColor: Color = {
             if st.profile_stopped == true { return .red }
@@ -1564,7 +1640,7 @@ struct BridgePopoverView: View {
                                 .frame(width: 6, height: 6)
                             Text(st.upstream_healthy
                                  ? "Server reachable"
-                                 : "Waiting")
+                                 : (st.keyError ?? "Waiting"))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(st.upstream_healthy ? .green : .orange)
                         }
@@ -1577,6 +1653,7 @@ struct BridgePopoverView: View {
 
                 HStack(spacing: 6) {
                     TextField("http(s)://HOST or ws://127.0.0.1:PORT/p/MODEL/v1/realtime", text: $vm.urlInput)
+                        .disabled(vm.isSwitching)
                         .textFieldStyle(.roundedBorder)
                         .font(.caption.monospaced())
                         .onSubmit {
@@ -1590,6 +1667,29 @@ struct BridgePopoverView: View {
                     .controlSize(.small)
                     .disabled(vm.isSwitching)
                 }
+
+                HStack(spacing: 6) {
+                    SecureField("API key (optional)", text: $vm.profileKey)
+                        .textFieldStyle(.roundedBorder)
+                        .help("Leave blank to keep the saved key. Keys are stored in Keychain for this profile only.")
+                        .onSubmit {
+                            Task { await vm.switchMode(to: "custom", customURL: vm.urlInput, presetName: vm.presetNameInput) }
+                        }
+                        .onDisappear { vm.profileKey = "" }
+                    Button("Forget Key") {
+                        forgetEndpoint = vm.urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    .controlSize(.small)
+                    .disabled(vm.urlInput.isEmpty)
+                    .confirmationDialog("Forget the saved key for this profile?", isPresented: Binding(
+                        get: { forgetEndpoint != nil }, set: { if !$0 { forgetEndpoint = nil } }
+                    ), presenting: forgetEndpoint) { endpoint in
+                        Button("Forget Key", role: .destructive) {
+                            Task { await vm.forgetProfileKey(endpoint) }
+                        }
+                    } message: { endpoint in Text(endpoint) }
+                }
+                .disabled(vm.isSwitching)
 
                 if !st.presets.isEmpty {
                     Divider()

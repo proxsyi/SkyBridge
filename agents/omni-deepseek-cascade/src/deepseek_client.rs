@@ -119,7 +119,14 @@ impl DeepSeekCuaClient {
         selected: Option<&str>,
     ) -> Result<Self> {
         let profile_reasoning_off = !endpoint_url.is_empty() && selected == Some(endpoint_url.as_str());
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder();
+        // Keep credentials for local profiles on the selected loopback connection.
+        let builder = if endpoint_url.starts_with("http://127.0.0.1:") {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let http = builder
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
@@ -289,8 +296,9 @@ impl DeepSeekCuaClient {
             _ => {}
         }
         if !self.api_key.is_empty() {
-            let auth_val = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose()))
+            let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose()))
                 .context("invalid characters in CUA API key header")?;
+            auth_val.set_sensitive(true);
             headers.insert(AUTHORIZATION, auth_val);
         }
 

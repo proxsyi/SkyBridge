@@ -145,6 +145,12 @@ impl RunningBridgeDaemon {
     }
 }
 
+/// Private mode of the bundled helper: save or forget one profile's API key.
+/// Returns its exit code, or `None` for a normal launch. Call before parsing arguments.
+pub fn run_profile_key_update_if_requested() -> Option<i32> {
+    profile_adapter::run_key_update_if_requested()
+}
+
 pub fn init_bridge_certs(cert_dir: Option<&Path>) -> Result<sky_bridge_protocol::LocalTlsCertBundle> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();

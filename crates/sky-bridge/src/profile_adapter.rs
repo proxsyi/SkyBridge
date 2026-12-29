@@ -1,4 +1,5 @@
-//! In-process native signaling for dedicated, keyless loopback model profiles.
+//! In-process native signaling for dedicated loopback model profiles, each with an
+//! optional API key of its own.
 use sky_bridge_agent_server::config::*;
 use sky_bridge_agent_server::orchestrator::CascadeOrchestratorBackend;
 use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
@@ -120,9 +121,348 @@ impl SkyBridgeAgentBackend for Backend {
     }
 }
 
+/// Why a profile cannot be used. The text is fixed, so nothing a server or the
+/// Keychain reports can reach a response or a log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileError {
+    KeyRequired,
+    KeyRejected,
+    KeyStorage,
+    Unavailable,
+}
+
+impl ProfileError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::KeyRequired => "API key required",
+            Self::KeyRejected => "API key rejected",
+            Self::KeyStorage => "Cannot access saved API key",
+            Self::Unavailable => "Profile unavailable or model mismatch",
+        }
+    }
+
+    /// Status for refusing a switch, or `None` when the key is not the problem.
+    pub(crate) fn key_status(self) -> Option<axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        match self {
+            Self::KeyRequired => Some(StatusCode::UNAUTHORIZED),
+            Self::KeyRejected => Some(StatusCode::FORBIDDEN),
+            Self::KeyStorage => Some(StatusCode::SERVICE_UNAVAILABLE),
+            Self::Unavailable => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
+/// Saved keys, looked up only by a profile's complete URL.
+trait KeyStore: Sync {
+    /// An empty key means none is saved. An unreadable key is an error.
+    fn load(&self, profile: &str) -> Result<SecretApiKey, ProfileError>;
+    fn save(&self, profile: &str, key: &SecretApiKey) -> Result<(), ProfileError>;
+    fn forget(&self, profile: &str) -> Result<(), ProfileError>;
+}
+
+/// Only the packaged helper may touch real credentials or the client's desktop.
+fn packaged() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::current_exe().is_ok_and(|path| path.ends_with("Contents/Helpers/sky-bridge"))
+}
+
+/// Header-safe characters only. This also keeps a blank key from reading as "none".
+fn usable_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The login Keychain in the packaged helper. Any other build has no saved keys.
+struct Keychain;
+
+#[cfg(target_os = "macos")]
+impl KeyStore for Keychain {
+    fn load(&self, profile: &str) -> Result<SecretApiKey, ProfileError> {
+        if !packaged() {
+            return Ok(SecretApiKey::default());
+        }
+        let Some(bytes) = keychain::read(&keychain::account(profile)).map_err(|_| ProfileError::KeyStorage)? else {
+            return Ok(SecretApiKey::default());
+        };
+        match String::from_utf8(bytes) {
+            Ok(key) if usable_key(&key) => Ok(SecretApiKey::new(key)),
+            _ => Err(ProfileError::KeyStorage),
+        }
+    }
+
+    fn save(&self, profile: &str, key: &SecretApiKey) -> Result<(), ProfileError> {
+        if !packaged() {
+            return Err(ProfileError::KeyStorage);
+        }
+        keychain::write(&keychain::account(profile), key.expose().as_bytes()).map_err(|_| ProfileError::KeyStorage)
+    }
+
+    fn forget(&self, profile: &str) -> Result<(), ProfileError> {
+        if !packaged() {
+            return Err(ProfileError::KeyStorage);
+        }
+        keychain::delete(&keychain::account(profile)).map_err(|_| ProfileError::KeyStorage)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl KeyStore for Keychain {
+    fn load(&self, _profile: &str) -> Result<SecretApiKey, ProfileError> {
+        Ok(SecretApiKey::default())
+    }
+    fn save(&self, _profile: &str, _key: &SecretApiKey) -> Result<(), ProfileError> {
+        Err(ProfileError::KeyStorage)
+    }
+    fn forget(&self, _profile: &str) -> Result<(), ProfileError> {
+        Err(ProfileError::KeyStorage)
+    }
+}
+
+/// Generic passwords under one service name, with the profile URL as the account.
+/// Every lookup names both, and errors are bare status codes.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    // Encode bytes so even a case-insensitive lookup distinguishes profile paths.
+    pub(super) fn account(url: &str) -> String {
+        url.bytes().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    const SERVICE: &str = "SkyBridge Profile API Key";
+    const NOT_FOUND: i32 = -25300;
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
+        fn SecKeychainFindGenericPassword(
+            keychain: *const c_void,
+            service_length: u32,
+            service: *const u8,
+            account_length: u32,
+            account: *const u8,
+            password_length: *mut u32,
+            password: *mut *mut c_void,
+            item: *mut *mut c_void,
+        ) -> i32;
+        fn SecKeychainAddGenericPassword(
+            keychain: *const c_void,
+            service_length: u32,
+            service: *const u8,
+            account_length: u32,
+            account: *const u8,
+            password_length: u32,
+            password: *const c_void,
+            item: *mut *mut c_void,
+        ) -> i32;
+        fn SecKeychainItemModifyAttributesAndData(
+            item: *mut c_void,
+            attributes: *const c_void,
+            length: u32,
+            data: *const c_void,
+        ) -> i32;
+        fn SecKeychainItemDelete(item: *mut c_void) -> i32;
+        fn SecKeychainItemFreeContent(attributes: *mut c_void, data: *mut c_void) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: *const c_void);
+    }
+
+    struct Item(*mut c_void);
+
+    impl Drop for Item {
+        fn drop(&mut self) {
+            // SAFETY: a non-null item reference this value owns, released once.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    fn check(status: i32) -> Result<(), i32> {
+        if status == 0 { Ok(()) } else { Err(status) }
+    }
+
+    /// A status poll must fail rather than wait behind a system prompt.
+    fn without_prompts() -> Result<(), i32> {
+        // SAFETY: takes a plain flag and has no pointer arguments.
+        check(unsafe { SecKeychainSetUserInteractionAllowed(0) })
+    }
+
+    pub(super) fn read(account: &str) -> Result<Option<Vec<u8>>, i32> {
+        without_prompts()?;
+        let (mut length, mut data) = (0u32, null_mut());
+        // SAFETY: both strings are valid for their stated lengths, both outputs are
+        // writable, and a null keychain or item is documented as optional.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                &mut length,
+                &mut data,
+                null_mut(),
+            )
+        };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
+        check(status)?;
+        if data.is_null() {
+            return Ok(Some(Vec::new()));
+        }
+        // SAFETY: on success the buffer holds `length` bytes. It is copied, then
+        // freed once with its matching function.
+        let bytes = unsafe {
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), length as usize).to_vec();
+            SecKeychainItemFreeContent(null_mut(), data);
+            bytes
+        };
+        Ok(Some(bytes))
+    }
+
+    /// Finds the item without reading its secret.
+    fn find(account: &str) -> Result<Option<Item>, i32> {
+        without_prompts()?;
+        let mut item = null_mut();
+        // SAFETY: as in `read`; null password outputs request no secret.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                null_mut(),
+                null_mut(),
+                &mut item,
+            )
+        };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
+        check(status)?;
+        Ok((!item.is_null()).then(|| Item(item)))
+    }
+
+    pub(super) fn write(account: &str, secret: &[u8]) -> Result<(), i32> {
+        if let Some(item) = find(account)? {
+            // SAFETY: a live item, no attribute changes, and a buffer valid for its length.
+            let status = unsafe {
+                SecKeychainItemModifyAttributesAndData(
+                    item.0,
+                    null(),
+                    secret.len() as u32,
+                    secret.as_ptr().cast(),
+                )
+            };
+            return check(status);
+        }
+        // SAFETY: every buffer is valid for its stated length; the item output is optional.
+        check(unsafe {
+            SecKeychainAddGenericPassword(
+                null(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr(),
+                account.len() as u32,
+                account.as_ptr(),
+                secret.len() as u32,
+                secret.as_ptr().cast(),
+                null_mut(),
+            )
+        })
+    }
+
+    pub(super) fn delete(account: &str) -> Result<(), i32> {
+        match find(account)? {
+            // SAFETY: a live item owned for the duration of the call.
+            Some(item) => check(unsafe { SecKeychainItemDelete(item.0) }),
+            None => Ok(()),
+        }
+    }
+}
+
+const KEY_FLAG: &str = "--profile-key-stdin";
+const MAX_KEY_REQUEST: u64 = 16 * 1024;
+
+// No `Debug`: this holds the key as plain text.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRequest {
+    url: String,
+    key: String,
+}
+
+/// Saves or forgets one profile's key if this process was started only for that.
+/// The request arrives on stdin and the only reply is the exit code.
+pub(crate) fn run_key_update_if_requested() -> Option<i32> {
+    use std::io::Read;
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != KEY_FLAG || args.next().is_some() {
+        return None;
+    }
+    if !packaged() {
+        return Some(4);
+    }
+    let mut input = Vec::new();
+    let read = std::io::stdin()
+        .lock()
+        .take(MAX_KEY_REQUEST + 1)
+        .read_to_end(&mut input);
+    if read.is_err() || input.len() as u64 > MAX_KEY_REQUEST {
+        return Some(2);
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        return Some(5);
+    };
+    Some(runtime.block_on(update_key(&input, &Keychain)))
+}
+
+/// 0 done, 2 unsupported profile or request, 3 key rejected, 4 storage error,
+/// 5 server unreachable or wrong model.
+async fn update_key(input: &[u8], keys: &dyn KeyStore) -> i32 {
+    let Ok(request) = serde_json::from_slice::<KeyRequest>(input) else {
+        return 2;
+    };
+    let Some(profile) = Profile::with_keys(&request.url, keys) else {
+        return 2;
+    };
+    let result = if request.key.is_empty() {
+        keys.forget(profile.base)
+    } else if !usable_key(&request.key) {
+        Err(ProfileError::KeyRejected)
+    } else {
+        let key = SecretApiKey::new(request.key);
+        match profile.discover(&key).await {
+            Ok(()) => keys.save(profile.base, &key),
+            Err(err) => Err(err),
+        }
+    };
+    match result {
+        Ok(()) => 0,
+        Err(ProfileError::KeyRequired | ProfileError::KeyRejected) => 3,
+        Err(ProfileError::KeyStorage) => 4,
+        Err(ProfileError::Unavailable) => 5,
+    }
+}
+
 pub(crate) struct Profile<'a> {
     base: &'a str,
     model: &'a str,
+    keys: &'a dyn KeyStore,
 }
 
 #[cfg(target_os = "macos")]
@@ -158,6 +498,10 @@ fn frontmost() -> Option<(String, String)> {
 
 impl<'a> Profile<'a> {
     pub(crate) fn parse(url: &'a str) -> Option<Self> {
+        Self::with_keys(url, &Keychain)
+    }
+
+    fn with_keys(url: &'a str, keys: &'a dyn KeyStore) -> Option<Self> {
         let (base, model) = if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
             // The socket is a consent identity, so accept exactly one spelling.
             let (port, path) = rest.split_once("/p/")?;
@@ -179,7 +523,7 @@ impl<'a> Profile<'a> {
         {
             return None;
         }
-        Some(Self { base, model })
+        Some(Self { base, model, keys })
     }
 
     fn is_socket(&self) -> bool {
@@ -198,14 +542,33 @@ impl<'a> Profile<'a> {
         }
     }
 
+    /// Check the profile with its own saved key, if it has one.
+    pub(crate) async fn verify(&self) -> Result<(), ProfileError> {
+        let key = self.keys.load(self.base)?;
+        self.discover(&key).await
+    }
+
     // Pin the full path and model; never retry at the origin or follow redirects.
-    pub(crate) async fn verify(&self) -> anyhow::Result<()> {
-        let mut response = DISCOVERY
+    async fn discover(&self, key: &SecretApiKey) -> Result<(), ProfileError> {
+        let mut request = DISCOVERY
             .get(self.models_url())
-            .timeout(Duration::from_millis(1200))
-            .send()
-            .await?;
-        anyhow::ensure!(response.status().is_success(), "profile unavailable");
+            .timeout(Duration::from_millis(1200));
+        if !key.is_empty() {
+            request = request.bearer_auth(key.expose());
+        }
+        let response = request.send().await.map_err(|_| ProfileError::Unavailable)?;
+        match response.status().as_u16() {
+            401 | 403 if key.is_empty() => Err(ProfileError::KeyRequired),
+            401 | 403 => Err(ProfileError::KeyRejected),
+            200..=299 => self
+                .check_model(response)
+                .await
+                .map_err(|_| ProfileError::Unavailable),
+            _ => Err(ProfileError::Unavailable),
+        }
+    }
+
+    async fn check_model(&self, mut response: reqwest::Response) -> anyhow::Result<()> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             anyhow::ensure!(bytes.len() + chunk.len() <= 65536, "model list too large");
@@ -271,7 +634,8 @@ impl<'a> Profile<'a> {
             }
             Some(_) => anyhow::bail!("Guardian URL must exactly match the saved profile"),
         };
-        // Never inherit unrelated provider credentials or CLI dotenv settings.
+        // Never inherit unrelated provider credentials or CLI dotenv settings. The only
+        // key a session gets is the one saved for this exact profile.
         let config = AgentServerConfig {
             host: std::net::Ipv4Addr::LOCALHOST.into(),
             port: 0,
@@ -281,7 +645,7 @@ impl<'a> Profile<'a> {
             voice_protocol,
             speech_helper,
             coordinate_space: CoordinateSpace::Auto,
-            dashscope_api_key: SecretApiKey::default(),
+            dashscope_api_key: self.keys.load(self.base)?,
             dashscope_http_url: chat_url,
             cua_model: self.model.to_owned(),
             guardian,
@@ -317,7 +681,7 @@ impl<'a> Profile<'a> {
         // Only the packaged daemon shares the native client's desktop. This
         // boundary is independent of voice availability and Guardian opt-in.
         #[cfg(target_os = "macos")]
-        let agent = if std::env::current_exe()?.ends_with("Contents/Helpers/sky-bridge") {
+        let agent = if packaged() {
             let agent = agent.with_frontmost(frontmost);
             if let Some(peer) = _peer {
                 if activation::authorized(peer).await {
@@ -352,6 +716,83 @@ impl<'a> Profile<'a> {
 
 #[cfg(test)]
 mod activation_tests;
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use std::collections::HashMap;
+
+    const KEY: &str = "fixture-profile-key";
+
+    #[derive(Default)]
+    struct MemoryKeys {
+        saved: Mutex<HashMap<String, SecretApiKey>>,
+    }
+
+    impl KeyStore for MemoryKeys {
+        fn load(&self, profile: &str) -> Result<SecretApiKey, ProfileError> {
+            Ok(self.saved.lock().unwrap().get(profile).cloned().unwrap_or_default())
+        }
+        fn save(&self, profile: &str, key: &SecretApiKey) -> Result<(), ProfileError> {
+            self.saved.lock().unwrap().insert(profile.to_owned(), key.clone());
+            Ok(())
+        }
+        fn forget(&self, profile: &str) -> Result<(), ProfileError> {
+            self.saved.lock().unwrap().remove(profile);
+            Ok(())
+        }
+    }
+
+    async fn serve(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        addr.to_string()
+    }
+
+    async fn protected_models(headers: HeaderMap) -> axum::response::Response {
+        let expected = format!("Bearer {KEY}");
+        match headers.get(header::AUTHORIZATION) {
+            Some(value) if value == expected.as_str() => {
+                axum::Json(serde_json::json!({"data": [{"id": "demo"}]})).into_response()
+            }
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }
+
+    async fn update(keys: &MemoryKeys, url: &str, key: &str) -> i32 {
+        let request = serde_json::json!({"url": url, "key": key}).to_string();
+        update_key(request.as_bytes(), keys).await
+    }
+
+    #[tokio::test]
+    async fn saved_key_reaches_discovery_and_the_session_config() {
+        let addr = serve(axum::Router::new().route("/p/demo/v1/models", get(protected_models))).await;
+        let url = format!("http://{addr}/p/demo/v1");
+        let keys = MemoryKeys::default();
+        let profile = Profile::with_keys(&url, &keys).unwrap();
+        assert_eq!(update(&keys, &url, KEY).await, 0);
+        assert_eq!(profile.verify().await, Ok(()));
+        let config = profile.agent_config(None, Some(&url)).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.api_key().expose(), KEY);
+        assert!(!format!("{config:?}").contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn rejected_key_is_not_saved() {
+        let addr = serve(axum::Router::new().route("/p/demo/v1/models", get(protected_models))).await;
+        let url = format!("http://{addr}/p/demo/v1");
+        let keys = MemoryKeys::default();
+        assert_eq!(update(&keys, &url, "wrong").await, 3);
+        assert!(keys.saved.lock().unwrap().is_empty());
+    }
+}
 
 #[cfg(test)]
 mod speech_tests {

@@ -1,5 +1,11 @@
 # OpenAI-compatible servers
 
+### Optional profile key in the menu app
+
+For a local `http://127.0.0.1:PORT/p/MODEL/v1` profile or its Realtime counterpart, enter the URL first. If the server requires authentication, fill in **API key** and click **Apply**. Use the key alone, not a `Bearer` prefix. The app checks the model list before saving the key in macOS Keychain. A successful check does not prove inference or voice support.
+
+A blank field keeps an existing key; a new profile without one uses no key. Changing the URL clears the draft. Use **Forget Key** for the selected URL to remove its saved key before deleting a preset. End existing sessions separately. HTTP and Realtime profiles use separate entries. The key goes to model discovery and model requests for that profile, including an enabled Guardian. Only use a trusted local server.
+
 ## Realtime sockets (standalone agent)
 
 For a compatible Realtime server, pass `--provider openai-compatible --cua-base-url wss://host/v1/realtime --cua-model MODEL`. Use the full socket path without credentials, query or fragment. The agent adds the model query parameter and uses the optional provider key as a bearer token. Plain `ws://` is restricted to loopback IPs. HTTP endpoints keep using Chat Completions.
