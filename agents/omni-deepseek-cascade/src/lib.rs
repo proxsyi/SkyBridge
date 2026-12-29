@@ -3152,6 +3152,33 @@ mod tests {
         const SUSPEND: &str = "Suspend what you are doing for the moment.";
         let routed = assert_spoken_stop(SUSPEND, false, |backend| backend).await;
         assert_eq!(routed, ["Click the center", SUSPEND], "one routing request each");
+        if early_routing() {
+            // Only this test runs in the process that turns early routing on.
+            let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
+            assert_eq!(logs.matches("speech_route_reused").count(), 2);
+        }
+    }
+
+    /// A launch setting. Tests that need it run in their own process.
+    fn early_routing() -> bool {
+        std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").as_deref() == Ok("1")
+    }
+
+    /// The first early request is still unanswered when its final arrives. Its reply must start
+    /// the task without a second request.
+    #[test]
+    fn a_final_waits_for_its_running_early_request() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it",
+            ])
+            .env("SKY_BRIDGE_SPECULATIVE_ROUTING", "1")
+            .env_remove("SKY_BRIDGE_PLAYBACK_GUARD")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && output.contains("1 passed"), "{output}");
     }
 
     /// The transcript in a speech routing request, or `None` for any other request.
@@ -4047,18 +4074,22 @@ while (read(STDIN, my $head, 9) == 9) {
     ) -> Vec<String> {
         capture_logs();
         use std::os::unix::fs::PermissionsExt;
+        let early = !split && early_routing();
         let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
         std::fs::write(
             &helper,
             r#"#!/usr/bin/perl
 $| = 1;
 my @say = ("Click the center", "SECOND_TRANSCRIPT");
+my %shown;
 while (read(STDIN, my $head, 9) == 9) {
     my ($tag, $id, $len) = unpack("a V V", $head);
     read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"preview":"), $say[0], qq("}\n) if SHOW_PREVIEWS && $tag eq "a" && !$shown{$id}++;
     print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
 }
 "#
+            .replace("SHOW_PREVIEWS", if early { "1" } else { "0" })
             .replace("\"Click the center\"", if split { "\"Click the\", \"center\"" } else { "\"Click the center\"" })
             .replace("SECOND_TRANSCRIPT", second),
         )
@@ -4076,6 +4107,8 @@ while (read(STDIN, my $head, 9) == 9) {
             "/v1/chat/completions",
             post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 assert_eq!(body["model"], "test");
+                // Hold the early reply until recognition finishes in the isolated test.
+                let slow = early && routed_transcript(&body).as_deref() == Some("Click the center");
                 let label = routed_transcript(&body).map(|transcript| {
                     if split && transcript == "center" {
                         let facts: serde_json::Value = serde_json::from_str(
@@ -4097,6 +4130,16 @@ while (read(STDIN, my $head, 9) == 9) {
                 }
                 async move {
                     if let Some(label) = label {
+                        if slow {
+                            tokio::time::timeout(Duration::from_secs(3), async {
+                                while !String::from_utf8_lossy(&LOGS.lock().unwrap())
+                                    .contains("local_speech_final")
+                                {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                            }).await.expect("recognition never finished");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                         return routing_reply(label);
                     }
                     let items = vec![
@@ -4201,6 +4244,7 @@ while (read(STDIN, my $head, 9) == 9) {
         let speech: Vec<_> = events
             .iter()
             .filter(|event| event["utterance"] == if split { 2 } else { 1 })
+            .filter(|event| event["stage"] != "local_speech_preview")
             .collect();
         let stages: Vec<_> = speech
             .iter()
