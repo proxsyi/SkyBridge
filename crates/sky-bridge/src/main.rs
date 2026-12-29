@@ -5,8 +5,17 @@ use sky_bridge::{init_bridge_certs, start_bridge_daemon, BridgeCli};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+fn main() -> Result<()> {
+    // The panel needs the main thread and none of the daemon's setup.
+    #[cfg(target_os = "macos")]
+    if let Some(code) = sky_bridge::guardian_prompt::run_if_requested() {
+        std::process::exit(code);
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = BridgeCli::parse();
     init_tracing(cli.json_logs);
 

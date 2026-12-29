@@ -65,6 +65,8 @@ static pid_t frontPID(void) {
     return pid;
 }
 
+pid_t sky_front_pid(void) { return frontPID(); }
+
 bool sky_frontmost(char *name, char *bundle, size_t capacity) {
     @autoreleasepool {
         pid_t pid = frontPID();

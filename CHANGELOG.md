@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optionally ask the person at the Mac when Guardian returns `confirm` for a managed HTTP or Realtime session. A panel shows the exact actions, and only a Touch ID match within the existing 10-second limit allows them once. Off by default; every other outcome denies. There is no approve button, password fallback or approval endpoint.
+
 - Compact long tasks in the background and optionally warm a replacement Realtime connection without requesting a model response. Switch between turns only when the connection is idle; discard stale preparation on new input.
 
 - Stop queued actions from starting after a managed profile is stopped or replaced, even if review already approved them. Release and cancellation cleanup can still finish.

@@ -9,6 +9,8 @@
 //! - Local control API for the macOS Menu Bar App (`:8766`)
 
 pub mod admin_api;
+#[cfg(target_os = "macos")]
+pub mod guardian_prompt;
 mod profile_adapter;
 pub mod profile_vault;
 pub mod route_watchdog;
