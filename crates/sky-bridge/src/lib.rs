@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::info;
+use tracing::{info, warn};
 
 #[derive(Parser, Clone, Debug)]
 #[command(
@@ -140,6 +140,7 @@ pub struct RunningBridgeDaemon {
 impl RunningBridgeDaemon {
     pub async fn shutdown(&self) {
         // Immediately release the Route Watchdog lease so `/etc/hosts` + `pf` are restored cleanly
+        let _switch = self.control_state.switching.lock().await;
         self.control_state.route_lease.deactivate_and_stop().await;
     }
 }
@@ -185,7 +186,9 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
             anyhow::bail!("Invalid routing mode: expected official or custom");
         };
     }
-    persisted.save(&config_path);
+    if let Err(err) = persisted.save(&config_path) {
+        warn!(kind = ?err.kind(), "could not save bridge settings at startup");
+    }
 
     let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(persisted.mode, persisted.upstream_url.clone())));
 
@@ -261,6 +264,7 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
 
     let control_state = Arc::new(BridgeControlState {
         config_path,
+        switching: Default::default(),
         persisted: Mutex::new(persisted.clone()),
         target,
         split_proxy: Some(Arc::clone(&split_proxy)),
