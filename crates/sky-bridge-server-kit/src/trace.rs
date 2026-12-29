@@ -386,6 +386,19 @@ impl TraceWorkerState {
                 }
             }
             Value::Object(map) => {
+                // Normalize embedded provider images before the recursive URL pass below.
+                // Never leave raw image bytes in JSONL, even for an unsupported encoding.
+                if map.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(source) = map.get_mut("source") {
+                        if source["type"] == "base64" {
+                            let url = match (source["media_type"].as_str(), source["data"].as_str()) {
+                                (Some("image/jpeg"), Some(data)) => format!("data:image/jpeg;base64,{data}"),
+                                _ => String::new(),
+                            };
+                            *source = json!({"type": "url", "url": url});
+                        }
+                    }
+                }
                 for field in ["url", "image_url"] {
                     let Some(Value::String(url_str)) = map.get_mut(field) else {
                         continue;
@@ -1665,6 +1678,14 @@ mod tests {
         }]}]}});
         worker.rewrite_image_urls_in_value(&mut body).await;
         assert_eq!(body["response"]["input"][0]["content"][0]["image_url"], reference);
+
+        let mut block = json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/jpeg", "data": "YWJj"}
+        });
+        worker.rewrite_image_urls_in_value(&mut block).await;
+        assert_eq!(block["source"]["url"], reference);
+        assert!(!block.to_string().contains("YWJj"));
     }
 
     #[cfg(unix)]

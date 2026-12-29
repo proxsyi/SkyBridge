@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Replace embedded Anthropic screenshots with local video references in opt-in Inspector request logs.
+
 - Count readable Inspector sessions from their headers without scanning every recorded turn on each status poll.
 
 - Confirm that the Route Watchdog has activated the route before switching from Official to Custom. If it refuses, or the settings file cannot be saved, the switch returns an error and the mode, settings and task vault stay as they were. Switches now run one at a time through the vault change, and a client that disconnects midway cannot leave one half applied.
