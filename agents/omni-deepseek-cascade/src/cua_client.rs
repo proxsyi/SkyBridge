@@ -38,6 +38,18 @@ impl CuaClient {
         }
     }
 
+    /// Interrupted receipts can retire text without advancing the video cutoff.
+    pub(crate) fn with_text_frame_floor(
+        &self,
+        expected: u64,
+        live: impl Fn() -> (i64, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        self.with_frame_floor(std::sync::Arc::new(move || {
+            let (minimum, epoch) = live();
+            (epoch == Some(expected)).then_some(minimum)
+        }))
+    }
+
     /// A run-local clone shares the transport, but speech and review keep the original client.
     pub(crate) fn with_frame_floor(&self, floor: crate::realtime_socket::FrameFloor) -> Self {
         let mut guarded = self.clone();
@@ -130,7 +142,7 @@ pub(crate) fn admit_http_frame(
     capture: i64,
     already_sent: bool,
 ) -> Result<()> {
-    if floor.as_ref().is_some_and(|current| capture < current()) {
+    if floor.as_ref().is_some_and(|current| crate::realtime_socket::frame_retired(capture, current)) {
         if already_sent {
             anyhow::bail!("Screen frame retired before HTTP compatibility retry");
         }
@@ -1456,6 +1468,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_text_is_rejected_even_when_the_video_floor_did_not_move() -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = CuaClient::OpenAiCompat(DeepSeekCuaClient::with_params(
+            format!("http://{}", listener.local_addr()?), Default::default(), "fixture".into(),
+        )?);
+        let epoch = Arc::new(AtomicU64::new(7));
+        let current = epoch.clone();
+        let guarded = client.with_text_frame_floor(7, move || {
+            (1, Some(current.load(Ordering::Acquire)))
+        });
+        let frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![],
+        };
+        let mut sink = FnDeltaSink(|_: &str| Ok(()));
+        let turn = guarded.stream_turn_with_thinking(
+            1, &frame, vec![json!({"role":"user", "content":"old view"})], false,
+            CancellationToken::new(), &mut sink,
+        );
+        epoch.store(8, Ordering::Release);
+        tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("retired text opened a connection"),
+            result = turn => assert!(result.is_err_and(|e| e.is::<crate::realtime_socket::RetiredFrame>())),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("admission stalled"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn retired_http_frame_never_reaches_the_listener() -> Result<()> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
@@ -1468,7 +1512,7 @@ mod tests {
             )?),
         ];
         for client in clients {
-            let guarded = client.with_frame_floor(std::sync::Arc::new(|| 2));
+            let guarded = client.with_frame_floor(std::sync::Arc::new(|| Some(2)));
             let frame = CuaFrameInput {
                 width: 16, height: 16, capture_ntp_ms: 1, jpeg_bytes: vec![1],
             };

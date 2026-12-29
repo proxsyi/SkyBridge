@@ -255,7 +255,7 @@ async fn realtime_rejects_a_frame_retired_during_handshake() {
         let CuaClient::Realtime(mut client) = client else { unreachable!() };
         let floor = Arc::new(AtomicI64::new(1));
         let current = floor.clone();
-        client.frame_floor = Some(Arc::new(move || current.load(Ordering::Acquire)));
+        client.frame_floor = Some(Arc::new(move || Some(current.load(Ordering::Acquire))));
         let request = |capture, image: &'static str| {
             let client = client.clone();
             tokio::spawn(async move {

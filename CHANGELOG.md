@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Withhold screen text if input changes or the session closes between reading the window and submitting the request, even when the video timestamp remains valid.
+
 - Allow one fresh screen replacement even after a transient provider failure. A frame rejected before sending no longer consumes a provider retry or prolongs a video outage with repeated backoff.
 
 - Check the live screen cutoff after HTTP request preparation. Resample once if a desktop frame expired before the first request, and stop if it expired before a reasoning compatibility retry.
