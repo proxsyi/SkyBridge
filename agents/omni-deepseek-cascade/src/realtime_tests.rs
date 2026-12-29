@@ -266,7 +266,7 @@ async fn realtime_rejects_contradictory_output() {
         ]);
         let config = AgentServerConfig::from_cli(args).unwrap();
         let mut outcomes = Vec::new();
-        for id in ["start", "chunk", "tail", "failed", "cancelled", "details"] {
+        for id in ["start", "chunk", "tail", "failed", "cancelled", "details", "refusing", "refused", "part"] {
             let client = CuaClient::new(&config).unwrap();
             let (turn, mut deltas) = start_turn(&client, 1, "one", CancellationToken::new());
             let (stream, _) = listener.accept().await.unwrap();
@@ -281,9 +281,20 @@ async fn realtime_rejects_contradictory_output() {
                 "details" => start["response"]["status_details"] = json!({"type":"failed"}),
                 "start" => start["response"]["error"] = json!({"message":"private"}),
                 "chunk" => chunk["error"] = json!({"message":"private"}),
-                _ => end["response"]["output"][0]["content"][0]["refusal"] = json!("private"),
+                "tail" => end["response"]["output"][0]["content"][0]["refusal"] = json!("private"),
+                _ => {}
             }
             send(ws, start).await;
+            let refusal = match id {
+                "refusing" => json!({"type":"response.refusal.delta", "response_id":id, "delta":"no"}),
+                "refused" => json!({"type":"response.refusal.done", "response_id":id, "refusal":"no"}),
+                "part" => json!({"type":"response.content_part.added", "response_id":id,
+                                 "part":{"type":"refusal", "refusal":""}}),
+                _ => Value::Null,
+            };
+            if !refusal.is_null() {
+                send(ws, refusal).await;
+            }
             send(ws, chunk).await;
             send(ws, end).await;
             let result = turn.await.unwrap();
@@ -293,7 +304,7 @@ async fn realtime_rejects_contradictory_output() {
             }
             outcomes.push((result.is_err(), delivered_line));
         }
-        assert_eq!(outcomes, [(true, false); 6]);
+        assert_eq!(outcomes, [(true, false); 9]);
     }).await.unwrap();
 }
 
