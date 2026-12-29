@@ -167,18 +167,51 @@ impl PersistedBridgeConfig {
         Self::default()
     }
 
-    pub fn save(&self, path: &Path) {
+    /// Replace the file atomically; on failure the previous file is left as it was.
+    /// A symlinked file and its existing permissions are kept.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = fs::write(path, bytes);
-        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        let path = match fs::symlink_metadata(path) {
+            Ok(_) => fs::canonicalize(path)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+            Err(err) => return Err(err),
+        };
+        let permissions = fs::metadata(&path).ok().map(|meta| meta.permissions());
+        replace_file(&path, &bytes, permissions)
     }
+}
+
+/// Write a private temporary file beside `path`, then rename it into place.
+fn replace_file(path: &Path, bytes: &[u8], permissions: Option<fs::Permissions>) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.write(true).create_new(true).open(&temp)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| permissions.map_or(Ok(()), |permissions| file.set_permissions(permissions)))
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 pub struct BridgeControlState {
     pub config_path: PathBuf,
+    /// Held for a whole mode switch, including the vault. Taken before `persisted`.
+    pub switching: Arc<Mutex<()>>,
     pub persisted: Mutex<PersistedBridgeConfig>,
     pub target: Arc<RwLock<DynamicUpstreamTarget>>,
     pub split_proxy: Option<Arc<RunningSplitProxy>>,
@@ -378,7 +411,9 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             if let Some(p) = cfg.presets.iter_mut().find(|p| p.url == upstream_url) {
                 if p.kind != ConnectionKind::OpenAiCompatible {
                     p.kind = ConnectionKind::OpenAiCompatible;
-                    cfg.save(&state.config_path);
+                    if let Err(err) = cfg.save(&state.config_path) {
+                        warn!(kind = ?err.kind(), "could not save refreshed connection kind");
+                    }
                 }
             }
         }
@@ -483,18 +518,20 @@ async fn handle_switch(
     State(state): State<Arc<BridgeControlState>>,
     Json(req): Json<SwitchModeRequest>,
 ) -> Response {
+    // Until the commit below, a dropped request changes nothing and frees any reserved route.
+    let switching = Arc::clone(&state.switching).lock_owned().await;
     let mut cfg = state.persisted.lock().await;
+    let entering_custom =
+        cfg.mode == BridgeRoutingMode::Official && req.mode == BridgeRoutingMode::Custom;
     // Reject before probing a new endpoint, saving it, or changing the active vault.
-    if cfg.mode == BridgeRoutingMode::Official
-        && req.mode == BridgeRoutingMode::Custom
-        && !state.route_lease.probe_watchdog_ready().await
-    {
+    if entering_custom && !state.route_lease.probe_watchdog_ready().await {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Route Watchdog is not ready for Custom mode" })),
         )
             .into_response();
     }
+    let mut next = cfg.clone();
     if let Some(raw_url) = req.upstream_url.as_deref() {
         let clean = normalize_upstream_url(raw_url);
         if clean.is_empty() {
@@ -504,12 +541,44 @@ async fn handle_switch(
             )
                 .into_response();
         }
-        cfg.upstream_url = clean.clone();
-        cfg.refresh_preset(&state.probe_client, &clean, req.preset_name.clone()).await;
+        next.upstream_url = clean.clone();
+        next.refresh_preset(&state.probe_client, &clean, req.preset_name.clone()).await;
     }
-    cfg.mode = req.mode;
-    let effective_url = cfg.upstream_url.clone();
-    cfg.save(&state.config_path);
+    next.mode = req.mode;
+    let effective_url = next.upstream_url.clone();
+
+    // A ready Watchdog can still refuse, so confirm the route before changing anything.
+    let reservation = if entering_custom {
+        match state.route_lease.reserve().await {
+            Ok(reservation) => Some(reservation),
+            Err(_) => {
+                warn!("Custom route was not activated; staying in Official mode");
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "ok": false,
+                        "error": "Route Watchdog could not activate Custom mode",
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(err) = next.save(&state.config_path) {
+        warn!(kind = ?err.kind(), "could not save bridge settings; mode unchanged");
+        if let Some(reservation) = reservation {
+            reservation.release().await;
+        }
+        return settings_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Bridge settings could not be saved. The mode was not changed.",
+        );
+    }
+
+    // Commit: no await from the save above until the rest is running in its own task.
+    *cfg = next;
     drop(cfg);
 
     // 1. Hot-flip dynamic upstream target and L4 split-proxy interception flag (`0 sudo`!)
@@ -521,15 +590,47 @@ async fn handle_switch(
         proxy.set_intercept_enabled(req.mode == BridgeRoutingMode::Custom);
     }
 
+    let route_confirmed = reservation.is_some();
+    if let Some(reservation) = reservation {
+        state.route_lease.adopt(reservation);
+    }
+
+    // A client disconnect must not leave the route or vault behind the committed mode.
+    let finish = tokio::spawn(async move {
+        let _switching = switching;
+        finish_switch(&state, &req, effective_url, route_confirmed).await
+    });
+    match finish.await {
+        Ok(response) => response,
+        Err(err) => {
+            warn!(%err, "mode switch did not finish");
+            settings_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The mode changed, but the switch did not finish.",
+            )
+        }
+    }
+}
+
+/// Bring the route and vault in line with a mode that has already been committed.
+async fn finish_switch(
+    state: &BridgeControlState,
+    req: &SwitchModeRequest,
+    effective_url: String,
+    route_confirmed: bool,
+) -> Response {
     // 1b. Synchronize on-demand `/etc/hosts` + `pf` route with the root Route Watchdog daemon
     //     (active ONLY in Custom mode while sky-bridge holds an open Unix socket lease;
     //      immediately removed on Official mode, exit, or crash — zero `sudo` prompts!).
-    let route_synced = state
-        .route_lease
-        .set_active(req.mode == BridgeRoutingMode::Custom)
-        .await;
-    if req.mode == BridgeRoutingMode::Custom && !route_synced {
-        debug_or_warn_route_not_synced(&state.route_lease).await;
+    //     Entering Custom from Official has already confirmed and handed over its lease.
+    if !route_confirmed {
+        let route_synced = state
+            .route_lease
+            .set_active(req.mode == BridgeRoutingMode::Custom)
+            .await;
+        if req.mode == BridgeRoutingMode::Custom && !route_synced {
+            debug_or_warn_route_not_synced(&state.route_lease).await;
+        }
     }
 
     // 2. Atomically switch `Tasks` SQLite profile vault (`Tasks.vault/official` <-> `Tasks.vault/custom_<hash>`)
@@ -595,7 +696,9 @@ async fn handle_presets(
             }
         }
     }
-    cfg.save(&state.config_path);
+    if let Err(err) = cfg.save(&state.config_path) {
+        warn!(kind = ?err.kind(), "could not save connection presets");
+    }
     (
         StatusCode::OK,
         Json(json!({
@@ -709,25 +812,7 @@ impl AiCheckPreferences {
 
     /// Replace the file atomically; on failure the previous file is left as it was.
     fn save(&self, path: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let temp = path.with_file_name(format!(".ai-checks.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let mut options = fs::OpenOptions::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.write(true).create_new(true).open(&temp)?;
-        let result = file
-            .write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result
+        replace_file(path, &serde_json::to_vec_pretty(self)?, None)
     }
 }
 
@@ -1282,7 +1367,7 @@ mod tests {
         };
         config.refresh_preset(&client, &url, Some("Realtime".into())).await;
         let path = std::env::temp_dir().join(format!("skybridge-realtime-{}.json", uuid::Uuid::new_v4()));
-        config.save(&path);
+        config.save(&path).unwrap();
         let loaded = PersistedBridgeConfig::load_or_default(&path);
         let _ = fs::remove_file(&path);
 

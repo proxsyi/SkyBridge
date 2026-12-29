@@ -42,6 +42,52 @@ fn capability_test_cli(temp_dir: &std::path::Path, upstream_url: Option<String>,
 }
 
 #[tokio::test]
+async fn rejected_route_lease_leaves_official_unchanged() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = std::env::temp_dir().join(format!("sb{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cli = capability_test_cli(&dir, None, "official");
+    cli.watchdog_socket = dir.join("w");
+    cli.no_route_watchdog = false;
+    let socket = tokio::net::UnixListener::bind(&cli.watchdog_socket).unwrap();
+    let enables = Arc::new(AtomicUsize::new(0));
+    let count = enables.clone();
+    let fixture = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            let (read, mut write) = stream.split();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "STATUS" {
+                    write.write_all(b"OK INACTIVE PF3\n").await.unwrap();
+                } else {
+                    assert!(line.starts_with("ENABLE "));
+                    count.fetch_add(1, Ordering::SeqCst);
+                    write.write_all(b"ERR refused\n").await.unwrap();
+                }
+            }
+        }
+    });
+    let daemon = start_bridge_daemon(cli).await.unwrap();
+    let path = dir.join("bridge_config.json");
+    let before = std::fs::read(&path).unwrap();
+    let response = reqwest::Client::builder().no_proxy().build().unwrap()
+        .post(format!("http://{}/admin/v1/switch", daemon.admin_addr))
+        .json(&json!({"mode":"custom", "relaunch_skydive":false}))
+        .send().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let intercept = daemon.split_proxy.is_intercept_enabled();
+    let after = std::fs::read(path).unwrap();
+    daemon.shutdown().await;
+    fixture.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(enables.load(Ordering::SeqCst), 1);
+    assert!(!intercept);
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
 async fn routing_guard_first_run_stays_official() {
     let dir = std::env::temp_dir().join(format!("sky_first_{}", uuid::Uuid::new_v4()));
     let mut cli = capability_test_cli(&dir, None, "official");

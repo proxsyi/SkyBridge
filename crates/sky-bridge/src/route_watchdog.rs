@@ -490,8 +490,26 @@ async fn handle_watchdog_client(
 // Unprivileged Bridge Lease Client (runs inside `sky-bridge`)
 // ---------------------------------------------------------------------------
 
+/// A confirmed route lease that is not yet owned by the reconcile loop.
+/// Dropping it closes the socket, so the Watchdog revokes the lease.
+pub(crate) struct RouteReservation {
+    reader: BufReader<UnixStream>,
+}
+
+impl RouteReservation {
+    /// Release explicitly so the route is normally gone before the caller replies.
+    pub(crate) async fn release(mut self) {
+        if let Err(err) = send_and_read_reply(&mut self.reader, "DISABLE\n").await {
+            warn!(%err, "Route Watchdog did not confirm release; closing the lease socket");
+        }
+    }
+}
+
 pub struct RouteLeaseClient {
     socket_path: Option<PathBuf>,
+    /// Reservation handed over by `adopt`. Its lock also orders `desired_active` and `stopped`
+    /// against the reconcile loop, so a handover is never missed or mistaken for a release.
+    adopted: std::sync::Mutex<Option<RouteReservation>>,
     desired_active: Arc<AtomicBool>,
     lease_held: Arc<AtomicBool>,
     last_error: std::sync::Mutex<Option<String>>,
@@ -504,6 +522,7 @@ impl RouteLeaseClient {
     pub fn disabled() -> Arc<Self> {
         Arc::new(Self {
             socket_path: None,
+            adopted: std::sync::Mutex::new(None),
             desired_active: Arc::new(AtomicBool::new(false)),
             lease_held: Arc::new(AtomicBool::new(false)),
             last_error: std::sync::Mutex::new(None),
@@ -516,6 +535,7 @@ impl RouteLeaseClient {
     pub fn spawn(socket_path: PathBuf, initial_desired_active: bool) -> Arc<Self> {
         let client = Arc::new(Self {
             socket_path: Some(socket_path.clone()),
+            adopted: std::sync::Mutex::new(None),
             desired_active: Arc::new(AtomicBool::new(initial_desired_active)),
             lease_held: Arc::new(AtomicBool::new(false)),
             last_error: std::sync::Mutex::new(None),
@@ -530,6 +550,32 @@ impl RouteLeaseClient {
         });
 
         client
+    }
+
+    /// Try once to activate the route, without changing the desired state or starting retries.
+    pub(crate) async fn reserve(&self) -> Result<RouteReservation> {
+        let path = self
+            .socket_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("Route Watchdog is disabled"))?;
+        anyhow::ensure!(!self.stopped.load(Ordering::Acquire), "sky-bridge is shutting down");
+        let reader = acquire_lease(path).await?;
+        Ok(RouteReservation { reader })
+    }
+
+    /// Hand a confirmed lease to the reconcile loop, which keeps it alive from here on.
+    /// Synchronous so a caller can commit its own state without a cancellation point.
+    pub(crate) fn adopt(&self, reservation: RouteReservation) {
+        let mut adopted = self.adopted.lock().unwrap();
+        if self.stopped.load(Ordering::Acquire) {
+            return; // Shutting down: dropping the reservation releases the route.
+        }
+        *adopted = Some(reservation);
+        *self.last_error.lock().unwrap() = None;
+        self.lease_held.store(true, Ordering::Release);
+        self.desired_active.store(true, Ordering::Release);
+        drop(adopted);
+        self.wake.notify_one();
     }
 
     /// Flip desired route state (`true` for Custom mode, `false` for Official mode) and wait
@@ -596,13 +642,22 @@ impl RouteLeaseClient {
         let mut active_stream: Option<BufReader<UnixStream>> = None;
 
         loop {
-            let want = self.desired_active.load(Ordering::Acquire);
-            let is_stopped = self.stopped.load(Ordering::Acquire);
+            let (want, is_stopped, adopted) = {
+                let mut adopted = self.adopted.lock().unwrap();
+                (
+                    self.desired_active.load(Ordering::Acquire),
+                    self.stopped.load(Ordering::Acquire),
+                    adopted.take(),
+                )
+            };
 
             if !want || is_stopped {
                 if let Some(mut reader) = active_stream.take() {
                     let _ = send_and_read_reply(&mut reader, "DISABLE\n").await;
                     drop(reader);
+                }
+                if let Some(reservation) = adopted {
+                    reservation.release().await;
                 }
                 self.lease_held.store(false, Ordering::Release);
                 *self.last_error.lock().unwrap() = None;
@@ -615,6 +670,13 @@ impl RouteLeaseClient {
             }
 
             // want == true
+            if let Some(reservation) = adopted {
+                // Replaces any older stream; closing that one revokes only its own lease.
+                active_stream = Some(reservation.reader);
+                *self.last_error.lock().unwrap() = None;
+                self.lease_held.store(true, Ordering::Release);
+                self.synced.notify_waiters();
+            }
             if active_stream.is_none() {
                 match acquire_lease(&socket_path).await {
                     Ok(reader) => {
@@ -671,7 +733,7 @@ async fn acquire_lease(socket_path: &Path) -> Result<BufReader<UnixStream>> {
     anyhow::ensure!(status.trim_end().ends_with(" PF3"), "Route Watchdog update required");
     let cmd = format!("ENABLE {}\n", std::process::id());
     let reply = send_and_read_reply(&mut reader, &cmd).await?;
-    if reply.starts_with("OK ACTIVE") {
+    if matches!(reply.as_str(), "OK ACTIVE\n" | "OK ACTIVE\r\n") {
         Ok(reader)
     } else {
         Err(anyhow!("Watchdog rejected ENABLE: {}", reply.trim()))
