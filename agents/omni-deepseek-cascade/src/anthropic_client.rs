@@ -22,6 +22,7 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 #[derive(Clone)]
 pub struct AnthropicCuaClient {
+    pub(crate) frame_floor: Option<crate::realtime_socket::FrameFloor>,
     http: reqwest::Client,
     endpoint_url: String,
     api_key: SecretApiKey,
@@ -53,6 +54,7 @@ impl AnthropicCuaClient {
             .build()
             .context("failed to build rustls reqwest client for Anthropic CUA")?;
         Ok(Self {
+            frame_floor: None,
             http,
             endpoint_url,
             api_key,
@@ -158,12 +160,13 @@ impl AnthropicCuaClient {
 
         let body = self.build_request_body(messages);
         let mut window = InferenceWindow::new();
-        let send_fut = self
+        let request = self
             .http
             .post(&self.endpoint_url)
             .headers(headers)
-            .json(&body)
-            .send();
+            .json(&body);
+        crate::cua_client::admit_http_frame(&self.frame_floor, frame.capture_ntp_ms, false)?;
+        let send_fut = request.send();
         let send_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
