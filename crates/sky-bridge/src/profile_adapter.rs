@@ -19,18 +19,21 @@ static DISCOVERY: LazyLock<reqwest::Client> = LazyLock::new(|| {
 
 // None is terminal. Registration and retirement share a lock so an offer
 // completing after a switch cannot join the replacement generation.
-pub(crate) struct Generation(Mutex<Option<Vec<Weak<Session>>>>);
+pub(crate) struct Generation {
+    sessions: Mutex<Option<Vec<Weak<Session>>>>,
+    dispatch: Arc<sky_bridge_protocol::DispatchGate>,
+}
 
 impl Default for Generation {
     fn default() -> Self {
-        Self(Mutex::new(Some(Vec::new())))
+        Self { sessions: Mutex::new(Some(Vec::new())), dispatch: Default::default() }
     }
 }
 
 impl Generation {
     #[cfg(test)]
     pub(crate) fn test_handle(&self) -> SessionHandle {
-        self.0.lock().unwrap().as_ref().unwrap()[0]
+        self.sessions.lock().unwrap().as_ref().unwrap()[0]
             .upgrade()
             .unwrap()
             .handle
@@ -38,10 +41,14 @@ impl Generation {
     }
 
     pub(crate) fn retired(&self) -> bool {
-        self.0.lock().unwrap().is_none()
+        self.sessions.lock().unwrap().is_none()
     }
     pub(crate) fn retire(&self) {
-        let sessions = self.0.lock().unwrap().take().unwrap_or_default();
+        let sessions = {
+            let mut sessions = self.sessions.lock().unwrap();
+            self.dispatch.retire();
+            sessions.take().unwrap_or_default()
+        };
         for session in sessions.into_iter().filter_map(|s| s.upgrade()) {
             session.stop();
         }
@@ -94,6 +101,7 @@ impl SkyBridgeAgentBackend for Backend {
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
     ) -> anyhow::Result<Arc<dyn SkyBridgeSessionHandler>> {
+        handle.bind_dispatch_gate(self.0.dispatch.clone())?;
         let handler = self.1.on_session_started(id, offer, handle.clone()).await?;
         let session = Arc::new(Session {
             generation: self.0.clone(),
@@ -101,7 +109,7 @@ impl SkyBridgeAgentBackend for Backend {
             handler,
             closed: Default::default(),
         });
-        let mut generation = self.0 .0.lock().unwrap();
+        let mut generation = self.0.sessions.lock().unwrap();
         let Some(list) = generation.as_mut() else {
             session.stop();
             anyhow::bail!("profile changed");

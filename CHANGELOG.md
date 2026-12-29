@@ -4,6 +4,8 @@
 
 - Compact long tasks in the background and optionally warm a replacement Realtime connection without requesting a model response. Switch between turns only when the connection is idle; discard stale preparation on new input.
 
+- Stop queued actions from starting after a managed profile is stopped or replaced, even if review already approved them. Release and cancellation cleanup can still finish.
+
 - Stop accepting commands for a Realtime response as soon as it emits a refusal event or refusal content part.
 
 - Retire previous command-format instructions on task replacement and report rejected finishes without implying another check occurred.
