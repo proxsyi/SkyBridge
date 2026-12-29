@@ -457,6 +457,23 @@ pub(crate) const UNACTED_FINISH_NOTICE: &str = "finish not accepted yet: no comm
 /// Shown to the model on the turn after a cut-off reply.
 pub(crate) const REPLY_CUT_OFF_NOTICE: &str = "your reply was cut off before it was finished, so any unfinished last line was not run; check the screen, send shorter replies, and split long text across several turns";
 
+pub(crate) const PARSE_GUIDANCE: &str = " — output ONLY valid newline-delimited og DSL commands";
+
+const PAST_NOTICES: [(&str, &str); 4] = [
+    (UNACTED_FINISH_NOTICE, "finish not accepted"),
+    (EMPTY_REPLY_NOTICE, "no command was given"),
+    (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
+    (PARSE_GUIDANCE, ""),
+];
+
+fn settle_feedback(text: &mut String) {
+    for (notice, settled) in PAST_NOTICES {
+        if text.contains(notice) {
+            *text = text.replace(notice, settled);
+        }
+    }
+}
+
 pub(crate) const INTERRUPTED_OUTCOME: &str =
     "interrupted by physical input; effects uncertain, do not replay";
 
@@ -484,12 +501,8 @@ impl RolledHistory {
         self.uncertain = self.uncertain.saturating_add(1);
 
         // Notices ask for something on one past turn, so keep only what happened.
-        let outcome = turn
-            .execution_outcome
-            .replace(UNACTED_FINISH_NOTICE, "finish not accepted")
-            .replace(EMPTY_REPLY_NOTICE, "no command was given")
-            .replace(REPLY_CUT_OFF_NOTICE, "the reply was cut off")
-            .replace(" — output ONLY valid newline-delimited og DSL commands", "");
+        let mut outcome = turn.execution_outcome.clone();
+        settle_feedback(&mut outcome);
         let mut summary = format!(
             "Turn {}: {} -> {}",
             turn.turn_index, turn.compact_commands, outcome
@@ -1032,26 +1045,20 @@ impl CuaConversationHistory {
 
     /// Notices ask for something on the next turn of one goal, so they must not reach another goal.
     fn settle_notices(&mut self) {
-        const SETTLED: [(&str, &str); 3] = [
-            (UNACTED_FINISH_NOTICE, "finish checked again"),
-            (EMPTY_REPLY_NOTICE, "no command was given"),
-            (REPLY_CUT_OFF_NOTICE, "the reply was cut off"),
-        ];
-        for turn in &mut self.turns {
-            // `make_mut` copies a shared turn, image included, so skip turns with no notice.
-            if !SETTLED.iter().any(|(notice, _)| {
-                turn.execution_outcome.contains(notice) || turn.user_prompt_text.contains(notice)
-            }) {
+        // Visit the previous turn while its successor still has the original feedback.
+        for i in 0..self.turns.len() {
+            let (past, next) = self.turns.split_at_mut(i + 1);
+            let turn = &mut past[i];
+            if !PAST_NOTICES.iter().any(|(notice, _)| turn.execution_outcome.contains(notice)) {
                 continue;
             }
+            // Only rewrite the generated feedback header, never matching text in the goal.
+            let header = format!("[Turn {}: {} -> {}]", turn.turn_index, turn.compact_commands, turn.execution_outcome);
             let turn = std::sync::Arc::make_mut(turn);
-            for (notice, settled) in SETTLED {
-                // The next turn's saved prompt repeats the notice.
-                for text in [&mut turn.execution_outcome, &mut turn.user_prompt_text] {
-                    if text.contains(notice) {
-                        *text = text.replace(notice, settled);
-                    }
-                }
+            settle_feedback(&mut turn.execution_outcome);
+            if let Some(next) = next.first_mut().filter(|t| t.user_prompt_text.starts_with(&header)) {
+                let updated = format!("[Turn {}: {} -> {}]", turn.turn_index, turn.compact_commands, turn.execution_outcome);
+                std::sync::Arc::make_mut(next).user_prompt_text.replace_range(..header.len(), &updated);
             }
         }
     }
@@ -1792,6 +1799,26 @@ mod tests {
         assert!(!history.adopt_prefix(&mut job));
         assert!(history.prefix_cache.borrow().is_none());
         assert_eq!(history.cache_generation.get(), generation);
+    }
+
+    #[test]
+    fn replacement_retires_parse_guidance_without_claiming_a_recheck() {
+        let mut history = CuaConversationHistory::new("first", 2);
+        let frame = CuaFrameInput { width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![1] };
+        let guidance = " — output ONLY valid newline-delimited og DSL commands";
+        let (prompt, image, _) = history.build_messages(&frame);
+        history.record_completed_turn(&frame, prompt, image, "bad".into(),
+            format!("0 commands executed [OgParseError: invalid{guidance}]"));
+        let (prompt, image, _) = history.build_messages(&frame);
+        assert!(prompt.contains(guidance));
+        history.record_completed_turn(&frame, prompt, image, "finish".into(), UNACTED_FINISH_NOTICE);
+        history.start_next_task_preserving_context("second", "replaced");
+        let (prompt, _, messages) = history.build_messages(&frame);
+        let wire = serde_json::to_string(&messages).unwrap();
+        assert!(!wire.contains(guidance));
+        assert_eq!(wire.matches("0 commands executed [OgParseError: invalid]").count(), 2);
+        assert!(prompt.contains("finish not accepted]"));
+        assert!(!wire.contains("finish checked again"));
     }
 
     #[test]
