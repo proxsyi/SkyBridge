@@ -5,19 +5,21 @@
 //! reasons are fixed strings, so provider text, URLs and keys never reach a log.
 
 use crate::config::SecretApiKey;
-use crate::realtime_wire::rejected;
+use crate::cua_client::CuaFrameInput;
+use crate::realtime_wire::{self, rejected};
 use anyhow::{anyhow, bail, Result};
+use futures_util::future::BoxFuture;
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -40,6 +42,18 @@ const MAX_FINISHED_IDS: usize = 256;
 const MAX_ID_BYTES: usize = 256;
 
 const CANCEL_PREFIX: &str = "skybridge-cancel-";
+const OBSERVATION_PREFIX: &str = "skybridge-observation-";
+
+/// Offered in the handshake only after an opt-in. The provider must answer with the same header.
+const EXTENSION_HEADER: &str = "skybridge-extensions";
+const DUPLEX_OBSERVATIONS: &str = "duplex-observations.v1";
+/// Shortest time between two pictures for one response.
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(500);
+const OBSERVATION_POLL: Duration = Duration::from_millis(50);
+/// A picture that waited longer for the writer is dropped, and a new one is taken.
+const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(1);
+/// Bounds how long one picture can hold up a cancellation behind it.
+const MAX_OBSERVATION_BYTES: usize = 2 * 1024 * 1024;
 
 const CLOSED: &str = "Realtime connection closed before the response finished";
 const SEND_FAILED: &str = "Realtime connection could not send";
@@ -61,6 +75,8 @@ struct Inner {
     endpoint: String,
     model: String,
     key: SecretApiKey,
+    /// Whether to offer the observation extension.
+    duplex: bool,
     next_serial: AtomicU64,
     connection: Mutex<Option<Connection>>,
 }
@@ -72,6 +88,131 @@ struct Connection {
     commands: mpsc::Sender<Start>,
     /// Carries at most one message per `Feed`, so it stays small.
     drops: mpsc::UnboundedSender<u64>,
+    /// Present only if this provider accepted the observation extension.
+    lane: Option<Arc<Lane>>,
+}
+
+/// Returns a screen newer than the given capture time, or `None` if there is none yet.
+pub(crate) type NextScreen =
+    Arc<dyn Fn(i64) -> BoxFuture<'static, Option<CuaFrameInput>> + Send + Sync>;
+
+/// Where one turn gets later screens, and whether they may still be sent.
+#[derive(Clone)]
+pub(crate) struct Observations {
+    /// `None` is final: it ends the updates of this turn.
+    pub(crate) floor: FrameFloor,
+    pub(crate) next: NextScreen,
+}
+
+/// Holds at most one picture, outside the message queue, so a newer one replaces it and
+/// cancellations never wait for one that has not started.
+#[derive(Default)]
+struct Lane {
+    waiting: std::sync::Mutex<Option<Picture>>,
+    ready: Notify,
+    issued: AtomicU64,
+}
+
+struct Picture {
+    // Weak, so a waiting picture never keeps an idle connection reserved.
+    shared: Weak<Shared>,
+    floor: FrameFloor,
+    offered: Instant,
+    capture: i64,
+    size: (u32, u32),
+    image_url: String,
+}
+
+impl Lane {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Option<Picture>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn offer(&self, picture: Picture) {
+        let replaced = self.waiting().replace(picture);
+        drop(replaced);
+        self.ready.notify_one();
+    }
+
+    /// The writer calls this when it is idle and sends the result at once. Every condition is
+    /// checked here, because the picture may have waited behind another write.
+    fn admit(&self) -> Option<Message> {
+        let picture = self.waiting().take()?;
+        let shared = picture.shared.upgrade()?;
+        let mut observing = shared.observing();
+        if !observing.wants_picture()
+            || picture.capture <= observing.after
+            || picture.offered.elapsed() > MAX_OBSERVATION_AGE
+        {
+            return None;
+        }
+        let response_id = observing.response_id.clone()?;
+        let id = format!("{OBSERVATION_PREFIX}{}", self.issued.load(Ordering::Relaxed));
+        let event = realtime_wire::observation(
+            &id,
+            &response_id,
+            picture.capture,
+            picture.size,
+            picture.image_url,
+        );
+        let message = Message::text(event.to_string());
+        // Last, so nothing slow separates this check from the write.
+        if frame_retired(picture.capture, &picture.floor) {
+            return None;
+        }
+        self.issued.fetch_add(1, Ordering::Relaxed);
+        observing.after = picture.capture;
+        observing.sent_at = Some(Instant::now());
+        observing.in_flight = Some(id);
+        Some(message)
+    }
+
+    /// Whether this exact event ID was sent on this connection.
+    fn has_issued(&self, serial: &str) -> bool {
+        serial.parse::<u64>().is_ok_and(|number| {
+            number < self.issued.load(Ordering::Relaxed) && serial == number.to_string()
+        })
+    }
+}
+
+/// Pends forever on a connection without the extension.
+async fn picture_offered(lane: Option<&Lane>) {
+    match lane {
+        Some(lane) => lane.ready.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What one response may still receive.
+#[derive(Default)]
+struct Observing {
+    /// Known once the provider created the response.
+    response_id: Option<String>,
+    /// Set for good when the text is final or the response ended, failed or was cancelled.
+    ended: bool,
+    /// The picture that the provider has not accepted yet.
+    in_flight: Option<String>,
+    sent_at: Option<Instant>,
+    /// Capture time of the newest picture the provider has.
+    after: i64,
+}
+
+impl Observing {
+    fn wants_picture(&self) -> bool {
+        !self.ended
+            && self.response_id.is_some()
+            && self.in_flight.is_none()
+            && self.sent_at.is_none_or(|sent| sent.elapsed() >= OBSERVATION_INTERVAL)
+    }
+}
+
+/// Takes later screens for one response. Dropping it stops that.
+pub(crate) struct Observer(tokio::task::JoinHandle<()>);
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,10 +242,22 @@ struct Shared {
     _lease: Arc<()>,
     queued_bytes: AtomicUsize,
     failure: OnceLock<Failure>,
+    observing: std::sync::Mutex<Observing>,
+}
+
+impl Shared {
+    fn observing(&self) -> std::sync::MutexGuard<'_, Observing> {
+        self.observing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end_observing(&self) {
+        self.observing().ended = true;
+    }
 }
 
 /// Events for one response. Dropping it early cancels the response.
 pub(crate) struct Feed {
+    lane: Option<Arc<Lane>>,
     serial: u64,
     events: mpsc::Receiver<(usize, Value)>,
     shared: Arc<Shared>,
@@ -179,11 +332,22 @@ impl Hub {
     }
 
     pub(crate) fn new(endpoint: String, model: String, key: SecretApiKey) -> Self {
+        Self::with_duplex(endpoint, model, key, false)
+    }
+
+    /// `duplex` offers the observation extension to the provider in each handshake.
+    pub(crate) fn with_duplex(
+        endpoint: String,
+        model: String,
+        key: SecretApiKey,
+        duplex: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 endpoint,
                 model,
                 key,
+                duplex,
                 next_serial: AtomicU64::new(0),
                 connection: Mutex::new(None),
             }),
@@ -225,8 +389,10 @@ impl Hub {
                 _lease: connection.leases.clone(),
                 queued_bytes: AtomicUsize::new(0),
                 failure: OnceLock::new(),
+                observing: Default::default(),
             });
             let feed = Feed {
+                lane: connection.lane.clone(),
                 serial,
                 events: receiver,
                 shared: shared.clone(),
@@ -267,16 +433,18 @@ impl Inner {
     }
 
     async fn open(&self) -> Result<Connection> {
-        let socket = self.connect().await?;
+        let (socket, duplex) = self.connect().await?;
+        let lane = duplex.then(Arc::<Lane>::default);
         let (commands, command_rx) = mpsc::channel(MAX_ACTIVE);
         let (drops, drop_rx) = mpsc::unbounded_channel();
         // Ends once its channels close or the socket fails; every wait after
         // that point has a deadline.
-        tokio::spawn(run(socket, command_rx, drop_rx));
-        Ok(Connection { leases: Arc::new(()), commands, drops })
+        tokio::spawn(run(socket, command_rx, drop_rx, lane.clone()));
+        Ok(Connection { leases: Arc::new(()), commands, drops, lane })
     }
 
-    async fn connect(&self) -> Result<Socket> {
+    /// Also returns whether the provider accepted the observation extension.
+    async fn connect(&self) -> Result<(Socket, bool)> {
         // Underlying errors can quote the URL, so they are replaced, not wrapped.
         let mut url =
             Url::parse(&self.endpoint).map_err(|_| anyhow!("Realtime endpoint is invalid"))?;
@@ -290,6 +458,10 @@ impl Inner {
                 .map_err(|_| anyhow!("Realtime API key is not a valid header value"))?;
             value.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, value);
+        }
+        if self.duplex {
+            let offer = HeaderValue::from_static(DUPLEX_OBSERVATIONS);
+            request.headers_mut().insert(EXTENSION_HEADER, offer);
         }
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             #[allow(deprecated)]
@@ -306,7 +478,14 @@ impl Inner {
         )
         .await
         {
-            Ok(Ok((socket, _))) => Ok(socket),
+            Ok(Ok((socket, response))) => {
+                let mut answers = response.headers().get_all(EXTENSION_HEADER).iter();
+                let accepted = answers
+                    .next()
+                    .is_some_and(|value| value.as_bytes() == DUPLEX_OBSERVATIONS.as_bytes())
+                    && answers.next().is_none();
+                Ok((socket, self.duplex && accepted))
+            }
             Ok(Err(_)) => bail!("Realtime connection failed"),
             Err(_) => bail!("Realtime connection timed out"),
         }
@@ -327,10 +506,50 @@ impl Feed {
             None => Err(anyhow!(self.shared.failure.get().copied().unwrap_or(CLOSED))),
         }
     }
+
+    /// Sends later screens while this response streams text. Returns `None` if the provider did
+    /// not accept the extension. `after` is the capture time of the picture in the request.
+    pub(crate) fn observe(&self, source: Observations, after: i64) -> Option<Observer> {
+        let lane = self.lane.clone()?;
+        self.shared.observing().after = after;
+        let shared = Arc::downgrade(&self.shared);
+        Some(Observer(tokio::spawn(async move {
+            loop {
+                sleep(OBSERVATION_POLL).await;
+                let wanted = {
+                    let Some(shared) = shared.upgrade() else { return };
+                    let observing = shared.observing();
+                    if observing.ended {
+                        return;
+                    }
+                    observing.wants_picture().then_some(observing.after)
+                };
+                if (source.floor)().is_none() {
+                    return;
+                }
+                let Some(after) = wanted else { continue };
+                let Some(screen) = (source.next)(after).await else { continue };
+                let image_url = realtime_wire::jpeg_url(&screen.jpeg_bytes);
+                if image_url.len() > MAX_OBSERVATION_BYTES {
+                    return;
+                }
+                lane.offer(Picture {
+                    shared: shared.clone(),
+                    floor: source.floor.clone(),
+                    offered: Instant::now(),
+                    capture: screen.capture_ntp_ms,
+                    size: (screen.width, screen.height),
+                    image_url,
+                });
+            }
+        })))
+    }
 }
 
 impl Drop for Feed {
     fn drop(&mut self) {
+        // Before the socket task sees the drop, so no picture can overtake the cancellation.
+        self.shared.end_observing();
         // Close first: if the request is still waiting to be accepted, the
         // socket task sees a closed channel and never sends it.
         self.events.close();
@@ -342,12 +561,29 @@ async fn run(
     socket: Socket,
     commands: mpsc::Receiver<Start>,
     drops: mpsc::UnboundedReceiver<u64>,
+    lane: Option<Arc<Lane>>,
 ) {
     let (mut sink, mut stream) = socket.split();
     let (outbound, mut queue) = mpsc::channel::<Message>(MAX_OUTBOUND);
+    let pictures = lane.clone();
     // Writes run beside reads so a large request cannot stall other responses.
     let write = async move {
-        while let Some(message) = queue.recv().await {
+        loop {
+            let message = tokio::select! {
+                // Requests and cancellations always go before a picture.
+                biased;
+                message = queue.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                // Each earlier write was flushed, so an admitted picture is written now.
+                () = picture_offered(pictures.as_deref()) => {
+                    match pictures.as_ref().and_then(|lane| lane.admit()) {
+                        Some(message) => message,
+                        None => continue,
+                    }
+                }
+            };
             if !matches!(timeout(SEND_TIMEOUT, sink.send(message)).await, Ok(Ok(()))) {
                 return;
             }
@@ -357,6 +593,7 @@ async fn run(
     tokio::pin!(write);
 
     let mut session = Session {
+        lane,
         commands,
         drops,
         outbound,
@@ -397,6 +634,7 @@ struct Entry {
 }
 
 struct Session {
+    lane: Option<Arc<Lane>>,
     commands: mpsc::Receiver<Start>,
     drops: mpsc::UnboundedReceiver<u64>,
     outbound: mpsc::Sender<Message>,
@@ -508,6 +746,7 @@ impl Session {
         if entry.events.take().is_none() {
             return Ok(());
         }
+        entry.shared.end_observing();
         entry.cancel_deadline = Some(Instant::now() + CANCEL_GRACE);
         match entry.response_id.clone() {
             Some(id) => self.send_cancel(&id),
@@ -590,6 +829,9 @@ impl Session {
                     return self.fail(&tag, MALFORMED);
                 }
                 entry.text_ended = ends;
+                if ends {
+                    entry.shared.end_observing();
+                }
                 self.deliver(&tag, text.len(), event)
             }
             Some("response.done") => {
@@ -609,6 +851,7 @@ impl Session {
                 }
                 // The provider is finished, so an overflow here needs no cancel.
                 if let Some(mut entry) = self.active.remove(tag) {
+                    entry.shared.end_observing();
                     if let Some(id) = entry.response_id.take() {
                         self.finished.push_back(id);
                         if self.finished.len() > MAX_FINISHED_IDS {
@@ -629,6 +872,18 @@ impl Session {
                         let _ = entry.shared.failure.set(MALFORMED);
                     } else if !entry.offer(text.len(), event) {
                         let _ = entry.shared.failure.set(OVERFLOW);
+                    }
+                }
+                Ok(())
+            }
+            // Frees the slot only for the exact picture and response. Anything else is ignored,
+            // because an acceptance can arrive after its response ended.
+            Some("skybridge.observation.accepted") => {
+                let entry = self.owner(&event["response_id"]).and_then(|tag| self.active.get(&tag));
+                if let Some(entry) = entry {
+                    let mut observing = entry.shared.observing();
+                    if observing.in_flight.as_deref() == event["observation_id"].as_str() {
+                        observing.in_flight = None;
                     }
                 }
                 Ok(())
@@ -660,6 +915,7 @@ impl Session {
         if let Some(entry) = self.active.get_mut(tag) {
             entry.response_id = Some(id.to_owned());
             cancelled = entry.events.is_none();
+            entry.shared.observing().response_id = Some(id.to_owned());
         }
         if cancelled {
             self.send_cancel(id)?;
@@ -679,6 +935,22 @@ impl Session {
             } else {
                 Err(REJECTED)
             };
+        }
+        // A refused picture ends the updates, not the response. It can also lose the race with
+        // completion. Only an exact ID issued on this socket is excused.
+        if let (Some(lane), Some(serial)) =
+            (&self.lane, event_id.strip_prefix(OBSERVATION_PREFIX))
+        {
+            if !lane.has_issued(serial) {
+                return Err(REJECTED);
+            }
+            for entry in self.active.values() {
+                let mut observing = entry.shared.observing();
+                if observing.in_flight.as_deref() == Some(event_id) {
+                    observing.ended = true;
+                }
+            }
+            return Ok(());
         }
         let entry = self.active.get(event_id).ok_or(REJECTED)?;
         if entry.response_id.is_some() {

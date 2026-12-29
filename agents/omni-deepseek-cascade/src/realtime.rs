@@ -26,6 +26,8 @@ const PRECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RealtimeClient {
     hub: Hub,
     pub(crate) frame_floor: Option<crate::realtime_socket::FrameFloor>,
+    /// Set for one turn. Used only if the provider accepted the observation extension.
+    pub(crate) observations: Option<crate::realtime_socket::Observations>,
     endpoint_url: String,
     model: String,
 }
@@ -36,10 +38,13 @@ impl RealtimeClient {
         let model = config.cua_model.clone();
         Ok(Self {
             frame_floor: None,
-            hub: Hub::new(
+            observations: None,
+            hub: Hub::with_duplex(
                 endpoint_url.clone(),
                 model.clone(),
                 config.api_key().clone(),
+                std::env::var("SKY_BRIDGE_REALTIME_DUPLEX_OBSERVATIONS")
+                    .is_ok_and(|value| value == "1"),
             ),
             endpoint_url,
             model,
@@ -121,6 +126,11 @@ impl RealtimeClient {
                 anyhow!("CUA Realtime request failed to start")
             }
         })?;
+        // Runs beside the loop below, which can wait on a delivery. Ends with this turn.
+        let _observer = self
+            .observations
+            .clone()
+            .and_then(|source| feed.observe(source, frame.capture_ntp_ms));
 
         loop {
             let received = tokio::select! {

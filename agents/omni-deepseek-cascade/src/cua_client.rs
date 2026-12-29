@@ -62,6 +62,18 @@ impl CuaClient {
         guarded
     }
 
+    /// Lets a Realtime turn send later screens if its provider negotiated that. Other clients
+    /// ignore it. Call this only on a run-local clone.
+    pub(crate) fn with_observations(
+        mut self,
+        observations: crate::realtime_socket::Observations,
+    ) -> Self {
+        if let Self::Realtime(client) = &mut self {
+            client.observations = Some(observations);
+        }
+        self
+    }
+
     pub fn model(&self) -> &str {
         match self {
             Self::OpenAiCompat(c) => c.model(),

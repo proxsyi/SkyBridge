@@ -16,8 +16,8 @@ use crate::text_context::{self, TextTurns};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
-    BootstrapSessionOffer, ClientEvent, OgTurnStreamer, SessionHandle, SkyBridgeAgentBackend,
-    SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
+    BootstrapSessionOffer, ClientEvent, DecodedVideoFrame, OgTurnStreamer, SessionHandle,
+    SkyBridgeAgentBackend, SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
 use sky_bridge_protocol::guardian::ConfirmResolver;
 use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
@@ -1468,6 +1468,61 @@ impl SessionOrchestrator {
             .await
     }
 
+    /// Later screens for the reply to `shown`. Cancellation, physical input or a closed session
+    /// ends them for good.
+    fn observations(
+        self: &Arc<Self>,
+        shown: Arc<DecodedVideoFrame>,
+        epoch: u64,
+        cancel: CancellationToken,
+    ) -> crate::realtime_socket::Observations {
+        use futures_util::FutureExt;
+
+        let (handle, stop) = (self.handle.clone(), cancel.clone());
+        let orch = self.clone();
+        crate::realtime_socket::Observations {
+            floor: Arc::new(move || {
+                let minimum = handle.min_fresh_ntp_ms();
+                (!stop.is_cancelled() && text_context::live_epoch(&handle) == Some(epoch))
+                    .then_some(minimum)
+            }),
+            next: Arc::new(move |after: i64| {
+                let (orch, shown, cancel) = (orch.clone(), shown.clone(), cancel.clone());
+                async move { orch.next_observation(&shown, after, &cancel).await }.boxed()
+            }),
+        }
+    }
+
+    async fn next_observation(
+        &self,
+        shown: &DecodedVideoFrame,
+        after: i64,
+        cancel: &CancellationToken,
+    ) -> Option<CuaFrameInput> {
+        // The reply's coordinates are scaled to the first picture, so the view must not change.
+        let same_view = |frame: &DecodedVideoFrame| {
+            (frame.width, frame.height, frame.view_id) == (shown.width, shown.height, shown.view_id)
+        };
+        // Wait here first: the sampler would ask an idle app for a new frame.
+        let fresh = self.handle.wait_fresh_frame(after, Duration::from_millis(500)).await?;
+        if !same_view(&fresh) {
+            return None;
+        }
+        let sampled = self
+            .sampler
+            .sample_with_encoder(&self.handle, Some(after), cancel, &self.encoder)
+            .await
+            .ok()??;
+        // The sampler can fall back to an older frame.
+        let usable = sampled.frame.capture_ntp_ms > after && same_view(&sampled.frame);
+        usable.then(|| CuaFrameInput {
+            width: sampled.frame.width,
+            height: sampled.frame.height,
+            capture_ntp_ms: sampled.frame.capture_ntp_ms,
+            jpeg_bytes: sampled.jpeg_bytes,
+        })
+    }
+
     async fn run_cua_loop(
         self: &Arc<Self>,
         epoch: u64,
@@ -1877,11 +1932,20 @@ impl SessionOrchestrator {
             // RTT, not provider inference) from the model-request critical path
             // without changing what either one does. See `fire_concurrently`.
             let handle = self.handle.clone();
-            let client = self.cua.with_observation_floor(
+            let mut client = self.cua.with_observation_floor(
                 observation_epoch,
                 text_context.as_ref().map(|context| context.valid_until()),
                 move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)),
             );
+            // Text-only turns never gain a picture. Guarded drafts and ordered dictation accept
+            // each picture as evidence for one step, so theirs stays fixed for the whole reply.
+            if !text_only && local.is_none() && policy.dictation_hint().is_none() {
+                client = client.with_observations(self.observations(
+                    sampled.frame.clone(),
+                    observation_epoch,
+                    cancel.clone(),
+                ));
+            }
             let stream_outcome = fire_concurrently(
                 self.handle.send_inspect_started(capture),
                 client.stream_turn_with_thinking(

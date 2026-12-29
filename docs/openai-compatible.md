@@ -12,6 +12,34 @@ To open the primary Realtime connection when a session becomes ready instead of 
 
 Long tasks compact history locally by default, without opening another connection. Set `SKY_BRIDGE_REALTIME_PARALLEL_SESSIONS=1` only for an agent process whose provider permits overlapping sessions and whose potential extra charges you accept. This is separate from startup preconnection. When the task has enough turns left, the agent may open an additional authenticated socket ahead of compaction. Even an unused socket may be billed. Warming sends no inference request or media. The agent switches only between turns when the original socket is idle. A failed warmup leaves the original socket selected.
 
+### Screen updates during a reply
+
+This is a SkyBridge extension, not part of the standard Realtime API. Do not expect a stock provider to support it. It is off by default. To offer it, set `SKY_BRIDGE_REALTIME_DUPLEX_OBSERVATIONS=1` in the agent's process environment. Pictures are sent only if the provider also accepts. They can contain anything on your screen and may add charges.
+
+**Negotiation.** The WebSocket handshake carries the request header `SkyBridge-Extensions: duplex-observations.v1`. A provider accepts by returning exactly one header with the same name and value. Otherwise the connection works as usual, without updates. The Guardian socket never offers the extension.
+
+**Update.** After `response.created`, and until the text is final, SkyBridge may send:
+
+```json
+{"type":"skybridge.observation","event_id":"skybridge-observation-0","response_id":"resp_1","capture_ntp_ms":1790000000000,"width":1280,"height":720,"image_url":"data:image/jpeg;base64,..."}
+```
+
+The picture is newer than every earlier one for that response, and has the same size and view as the one in the request. It applies only to that `response_id`. It must not start a response or change another one.
+
+**Acceptance.** The provider confirms each update once it has taken the picture:
+
+```json
+{"type":"skybridge.observation.accepted","event_id":"evt_9","response_id":"resp_1","observation_id":"skybridge-observation-0"}
+```
+
+- Only one update per response can be unconfirmed, and updates are at least 500 ms apart. Newer screens replace waiting ones locally. Without a confirmation, no further update is sent for that response.
+- To refuse an update, send an `error` whose `error.event_id` is the update's `event_id`. The response continues without further updates.
+- An update can cross with the end of its response. The provider must ignore it or refuse it as above.
+
+Before each write, SkyBridge checks the response, the session, physical input and cancellation again. Cancellations go ahead of any waiting picture, but can wait for one that is already being written. A picture is dropped if its encoded image is over 2 MiB or it waited more than one second. Nothing is resent after a lost connection.
+
+There are no updates for text-only turns, guarded local drafts or ordered dictation. An update does not confirm that an action worked, and may have been captured before its effect was visible. Commands are still checked against the picture in the original request. Updates are not added to the conversation history or the model trace.
+
 ### Realtime from the menu app
 
 To opt in, save the exact profile URL `ws://127.0.0.1:PORT/p/MODEL/v1/realtime`. Existing `http://127.0.0.1:PORT/p/MODEL/v1` profiles keep using Chat Completions. The socket behavior above applies to both the menu app and the standalone agent.
@@ -54,7 +82,7 @@ The endpoint can be a base URL or a full `/chat/completions` URL. A bare host su
 
 **Changed:** `--provider openai-compatible` used to be another name for `local`, which defaults to Ollama. It is now a separate provider and needs an endpoint and a model. `local`, `ollama`, `lmstudio`, `vllm` and `custom` are unchanged. `--cua-model` now sets `SKY_BRIDGE_CUA_MODEL` for every provider and wins over it.
 
-For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying.
+For spoken instructions, use [on-device speech](local-speech.md). There are no spoken replies. Each step is a separate request, so it does not watch the screen while the model is replying unless you turn on [screen updates](#screen-updates-during-a-reply) with a compatible Realtime provider.
 
 ## Provider independence (OpenAI-compatible and Anthropic)
 
