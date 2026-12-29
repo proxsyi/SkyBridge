@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Process complete speech frames directly from incoming packets and retain at most one frame of scratch space between packets.
+
 - Show provider-reported cached tokens instead of inferring a hit rate from inconsistent prompt totals. Missing or ambiguous legacy cache usage displays as unknown.
 
 - Distinguish missing image usage from a reported zero in the trajectory inspector. Older zero counts display as unknown.
