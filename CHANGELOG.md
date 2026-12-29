@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow one fresh screen replacement even after a transient provider failure. A frame rejected before sending no longer consumes a provider retry or prolongs a video outage with repeated backoff.
+
 - Check the live screen cutoff after HTTP request preparation. Resample once if a desktop frame expired before the first request, and stop if it expired before a reasoning compatibility retry.
 
 - Require a screenshot for the first text view after a reported input interruption, even in the same window. Late replies cannot restore the old comparison.
