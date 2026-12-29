@@ -25,6 +25,7 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
 sky-bridge-protocol = { path = "../../crates/sky-bridge-protocol" }
 sky-bridge-server-kit = { path = "../../crates/sky-bridge-server-kit" }
+text-vision = { path = "../../crates/text-vision" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

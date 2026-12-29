@@ -1601,6 +1601,7 @@ dependencies = [
  "serde_json",
  "sky-bridge-protocol",
  "sky-bridge-server-kit",
+ "text-vision",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
@@ -2399,6 +2400,7 @@ dependencies = [
  "serde_json",
  "sky-bridge-protocol",
  "sky-bridge-server-kit",
+ "text-vision",
  "tokio",
  "tokio-util",
  "tower",
@@ -2606,6 +2608,10 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "text-vision"
+version = "0.1.0"
 
 [[package]]
 name = "thiserror"

@@ -4,6 +4,7 @@ members = [
     "crates/sky-bridge-protocol",
     "crates/sky-bridge-server-kit",
     "crates/sky-bridge",
+    "crates/text-vision",
     "agents/omni-deepseek-cascade",
 ]
 

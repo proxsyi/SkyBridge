@@ -186,6 +186,11 @@ impl SessionHandle {
         self.inner.frames.mark_nack_fence()
     }
 
+    /// Distinguish interruptions even when no video frame arrives between them.
+    pub fn input_epoch(&self) -> u64 {
+        self.inner.input_epoch()
+    }
+
     pub fn min_fresh_ntp_ms(&self) -> i64 {
         self.inner.frames.min_fresh_ntp_ms()
     }

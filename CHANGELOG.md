@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optionally add the visible text of apps you name to model requests for a managed HTTP or Realtime profile, and leave out the screenshot on steps where the text is enough. Off by default. It needs an exact profile URL, a list of signed apps and Accessibility access, and falls back to screenshots whenever fresh, visible and redacted text cannot be established. The reader is a separate `text-vision` crate without dependencies.
+
 - Optionally ask the person at the Mac when Guardian returns `confirm` for a managed HTTP or Realtime session. A panel shows the exact actions, and only a Touch ID match within the existing 10-second limit allows them once. Off by default; every other outcome denies. There is no approve button, password fallback or approval endpoint.
 
 - Compact long tasks in the background and optionally warm a replacement Realtime connection without requesting a model response. Switch between turns only when the connection is idle; discard stale preparation on new input.
