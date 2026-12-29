@@ -179,8 +179,10 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
     if let Some(m) = cli.mode.as_deref() {
         persisted.mode = if m.eq_ignore_ascii_case("official") {
             BridgeRoutingMode::Official
-        } else {
+        } else if m.eq_ignore_ascii_case("custom") {
             BridgeRoutingMode::Custom
+        } else {
+            anyhow::bail!("Invalid routing mode: expected official or custom");
         };
     }
     persisted.save(&config_path);

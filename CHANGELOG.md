@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Start in Official mode without usable settings. Reject unknown mode overrides and require a ready Route Watchdog before switching from Official to Custom. Existing valid saved modes and explicit Custom starts are unchanged.
+
 - Retire buffered screenshots on interrupted or stale command receipts. Recheck input and session state before sending desktop requests while allowing fresh frames after an interruption.
 
 - Remember an explicit OpenRouter requirement for reasoning even if the screen changes before the retry. The next fresh turn avoids repeating the rejected request.
