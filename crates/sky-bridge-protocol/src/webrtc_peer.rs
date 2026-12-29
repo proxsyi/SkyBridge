@@ -112,6 +112,7 @@ pub(crate) struct SessionInner {
     command_owners: StdMutex<HashMap<String, CommandOwner>>,
     pub(crate) pending_batches: Mutex<HashMap<u64, PendingBatchWaiter>>,
     pub(crate) in_flight_begins: Mutex<BTreeSet<String>>,
+    abort_cleanup: Mutex<()>,
     abort_epoch: AtomicU64,
     // NACKs can retire the same picture repeatedly without aborting a turn.
     input_epoch: AtomicU64,
@@ -619,6 +620,10 @@ impl SessionInner {
     }
 
     pub(crate) async fn abort_turn(&self, expected: Option<u64>) -> Result<()> {
+        // A replacement abort must not overtake a prior turn's release or
+        // claim its press twice. Keep ownership through the write (or retry
+        // bookkeeping), without holding the begins lock across the send FIFO.
+        let _cleanup = self.abort_cleanup.lock().await;
         let unfinished: Vec<String> = {
             let mut begins = self.in_flight_begins.lock().await;
             if expected.is_some_and(|epoch| epoch != self.abort_epoch()) {
@@ -1195,6 +1200,7 @@ pub async fn accept_webrtc_session(
         command_owners: StdMutex::default(),
         pending_batches: Mutex::new(HashMap::new()),
         in_flight_begins: Mutex::new(BTreeSet::new()),
+        abort_cleanup: Mutex::new(()),
         abort_epoch: AtomicU64::new(0),
         input_epoch: AtomicU64::new(0),
         abort_notice: Notify::new(),
@@ -2301,6 +2307,7 @@ mod session_end_tests {
             command_owners: StdMutex::default(),
             pending_batches: Mutex::new(HashMap::new()),
             in_flight_begins: Mutex::new(BTreeSet::new()),
+            abort_cleanup: Mutex::new(()),
             abort_epoch: AtomicU64::new(0),
             input_epoch: AtomicU64::new(0),
             abort_notice: Notify::new(),
@@ -3961,6 +3968,26 @@ mod session_end_tests {
         assert_eq!(inner.open_press.lock().unwrap().as_deref(), Some("held"));
         assert!(close.await.unwrap());
         assert!(inner.pending_batches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sampling_failure_and_replacement_share_one_release() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = tokio::sync::mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        *inner.open_press.lock().unwrap() = Some("drag".into());
+        let guard = inner.dc_send_lock.lock().await;
+        let mut failure = Box::pin(inner.abort_turn(Some(0)));
+        let mut replacement = Box::pin(inner.abort_in_flight());
+        assert!(futures_util::poll!(&mut failure).is_pending());
+        assert!(futures_util::poll!(&mut replacement).is_pending());
+        drop(guard);
+        failure.await.unwrap();
+        replacement.await.unwrap();
+        assert!(writes.try_recv().unwrap().contains("cmd_release_"));
+        assert!(writes.try_recv().is_err(), "duplicate release after replacement");
+        assert_eq!(inner.abort_epoch(), 2);
+        inner.close_connection().await;
     }
 
     #[tokio::test]

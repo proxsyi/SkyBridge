@@ -1519,6 +1519,11 @@ impl SessionOrchestrator {
                         continue;
                     }
                     turn_log.outcome = "failed";
+                    // A drag may span turns. Losing the last usable picture must
+                    // not leave its button down when no more samples are possible.
+                    if let Some(cleanup) = previous_cleanup.take() {
+                        self.clean_up_failed_turn(cleanup).await;
+                    }
                     return Err(("no_screen_frame", err));
                 }
             };
