@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require a screenshot for the first text view after a reported input interruption, even in the same window. Late replies cannot restore the old comparison.
+
 - Redact credentials in text vision even when another URL parameter follows or a bearer scheme uses mixed case.
 
 - Keep local-only screenshots out of model trace videos on text-only turns. Preserve the capture time and dimensions.

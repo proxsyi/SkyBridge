@@ -57,7 +57,7 @@ Shown as `[redacted]`: values whose name suggests a secret, text that looks like
 
 Screen text is quoted on one line with its quotes and line breaks escaped, and invisible or direction-changing characters are removed. The message says that the content is untrusted. That makes injected instructions easier for a model to recognize, not harmless. The host must still limit what the model can do.
 
-`needs_screenshot` is true for the first view of a window, and when something visible has no usable text, items did not fit, or positions are unknown.
+`needs_screenshot` is true for the first view of a window or input generation, and when something visible has no usable text, items did not fit, or positions are unknown.
 
 ## Grants
 
