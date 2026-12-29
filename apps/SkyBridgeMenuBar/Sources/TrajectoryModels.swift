@@ -135,8 +135,8 @@ struct CuaTurnRecordItem: Identifiable, Hashable {
     let unixMs: UInt64
     let subgoal: String
     let isVerification: Bool
-    let frameIndex: Int
-    let videoTimeSec: Double
+    let frameIndex: Int?
+    let videoTimeSec: Double?
     let frameWidth: Int
     let frameHeight: Int
     let captureNtpMs: Int64?
@@ -1320,19 +1320,20 @@ final class TrajectoryStore: ObservableObject {
     }
 
     private func loadFrameForCurrentTurn() {
+        currentFrameImage = nil
         guard let summary = loadedDetail?.summary,
-              let turn = selectedCuaTurn else {
-            currentFrameImage = nil
+              let frameIdx = selectedCuaTurn?.frameIndex else {
+            isDecodingFrame = false
             return
         }
         isDecodingFrame = true
         let folderName = summary.folderName
-        let frameIdx = turn.frameIndex
         let candidates = [summary.cuaVideoFile ?? "", "cua_frames.mp4", "cua_frames.mjpeg"]
         Task {
             guard let mediaURL = await resolveMediaURL(for: summary, candidates: candidates) else {
                 await MainActor.run {
-                    if self.loadedDetail?.summary.folderName == folderName {
+                    if self.loadedDetail?.summary.folderName == folderName,
+                       self.selectedCuaTurn?.frameIndex == frameIdx {
                         self.currentFrameImage = nil
                         self.isDecodingFrame = false
                     }
@@ -1524,8 +1525,12 @@ final class TrajectoryStore: ObservableObject {
         let isVerif = (obj["is_verification"] as? Bool) ?? false
 
         let frameObj = (obj["frame"] as? [String: Any]) ?? [:]
-        let frameIndex = (frameObj["frame_index"] as? NSNumber)?.intValue ?? idx
-        let videoTimeSec = (frameObj["video_time_sec"] as? NSNumber)?.doubleValue ?? (Double(frameIndex) * 0.5)
+        // Preserve positional fallback for legacy rows and nonempty video references.
+        // An explicit empty reference means no frame was recorded for this turn.
+        let frameIndex = (frameObj["frame_index"] as? NSNumber)?.intValue
+            ?? ((frameObj["video_ref"] as? String) == "" ? nil : idx)
+        let videoTimeSec = (frameObj["video_time_sec"] as? NSNumber)?.doubleValue
+            ?? frameIndex.map { Double($0) * 0.5 }
         let frameWidth = (frameObj["width"] as? NSNumber)?.intValue ?? 1056
         let frameHeight = (frameObj["height"] as? NSNumber)?.intValue ?? 612
         let captureNtp = (frameObj["capture_ntp_ms"] as? NSNumber)?.int64Value
