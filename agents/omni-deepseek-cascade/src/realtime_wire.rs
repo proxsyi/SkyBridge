@@ -59,6 +59,35 @@ pub(crate) fn request(messages: Vec<Value>, tag: &str) -> Result<Value> {
     Ok(event)
 }
 
+/// Build one screen update for a response that is still streaming. `capture` and `size` describe
+/// the picture, and `size` always matches the picture in the original request.
+pub(crate) fn observation(
+    event_id: &str,
+    response_id: &str,
+    capture: i64,
+    size: (u32, u32),
+    image_url: String,
+) -> Value {
+    let mut event = json!({
+        "type": "skybridge.observation",
+        "event_id": event_id,
+        "response_id": response_id,
+        "capture_ntp_ms": capture,
+        "width": size.0,
+        "height": size.1,
+        "image_url": null,
+    });
+    event["image_url"] = Value::String(image_url);
+    event
+}
+
+pub(crate) fn jpeg_url(jpeg: &[u8]) -> String {
+    use base64::Engine;
+    let mut url = JPEG_DATA_URL.to_owned();
+    base64::engine::general_purpose::STANDARD.encode_string(jpeg, &mut url);
+    url
+}
+
 pub(crate) fn rejected(value: &Value) -> bool {
     !value["error"].is_null() || !value["refusal"].is_null()
 }

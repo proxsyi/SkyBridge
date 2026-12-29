@@ -467,6 +467,251 @@ async fn realtime_guardian_requires_complete_review() {
     }).await.unwrap();
 }
 
+const DUPLEX_SETTING: &str = "SKY_BRIDGE_REALTIME_DUPLEX_OBSERVATIONS";
+const DUPLEX_HEADER: &str = "skybridge-extensions";
+const DUPLEX_VERSION: &str = "duplex-observations.v1";
+
+/// The opt-in is a launch setting, so each value gets its own process. Returns true inside it.
+fn duplex_process(test: &str, settings: &[&str]) -> bool {
+    if std::env::var_os("SKY_TEST_DUPLEX").is_some() {
+        return true;
+    }
+    for setting in settings {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("realtime_tests::{test}")])
+            .env("SKY_TEST_DUPLEX", "1")
+            .env(DUPLEX_SETTING, setting)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && output.contains("1 passed"), "{setting}: {output}");
+    }
+    false
+}
+
+/// One session with an unfinished reply on a loopback provider.
+struct DuplexSession {
+    provider: TcpListener,
+    socket: Socket,
+    offered: Option<String>,
+    tag: String,
+    sim: sky_bridge_protocol::sim_client::SkyBridgeSimClient,
+    handle: sky_bridge_protocol::SessionHandle,
+    server: JoinHandle<()>,
+}
+
+impl DuplexSession {
+    #[allow(clippy::result_large_err)]
+    async fn start(supported: bool) -> Self {
+        use sky_bridge_protocol::sim_client::{
+            RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient,
+        };
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/realtime", provider.local_addr().unwrap());
+        let config = AgentServerConfig::from_cli(CliArgs::parse_from([
+            "agent", "--provider", "openai-compatible", "--cua-base-url", &url,
+            "--cua-model", "fixture", "--voice-model", "none", "--no-model-trace",
+            "--api-key", "loopback-only", "--env-file", "/dev/null",
+        ]))
+        .unwrap();
+        let (router, _backend, tracker) = crate::build_router(config, true).unwrap();
+        let tracker = tracker.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let sim = SkyBridgeSimClient::connect(
+            SimConnectOptions { base_url, ..SimConnectOptions::default() },
+            std::sync::Arc::new(RecordingActionExecutor::default()),
+        )
+        .await
+        .unwrap();
+        let handle = loop {
+            if let Some(handle) = tracker.open_sessions().pop() {
+                break handle;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let shade = vec![40u8; 640 * 360 * 3];
+        sim.send_video_frame_rgb24(640, 360, &shade, None).await.unwrap();
+        while handle.latest_frame().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sim.send_text_prompt("Press F1").await.unwrap();
+
+        let (stream, _) = provider.accept().await.unwrap();
+        let mut offered = None;
+        let mut socket = accept_hdr_async(stream, |request: &Request, mut response: Response| {
+            offered = request
+                .headers()
+                .get(DUPLEX_HEADER)
+                .map(|value| value.to_str().unwrap().to_owned());
+            if supported {
+                response.headers_mut().insert(DUPLEX_HEADER, DUPLEX_VERSION.parse().unwrap());
+            }
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        let tag = expect_create(&mut socket, &provider, "Press F1").await;
+        send(&mut socket, created("live", &tag)).await;
+        // An unfinished line keeps the reply active without dispatching anything.
+        send(&mut socket, delta("live", "press ")).await;
+        Self { provider, socket, offered, tag, sim, handle, server }
+    }
+
+    /// Shows a new screen and returns its capture time once the session has it.
+    async fn show(&self, shade: u8) -> i64 {
+        // Clear any interruption fence, which ends 51 ms after the last frame.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let rgb = vec![shade; 640 * 360 * 3];
+        let shown = self.sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap();
+        while self.handle.latest_frame().is_none_or(|frame| frame.capture_ntp_ms < shown) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        shown
+    }
+
+    async fn next(&mut self, what: &str) -> Value {
+        tokio::time::timeout(Duration::from_secs(3), next_event(&mut self.socket, &self.provider))
+            .await
+            .unwrap_or_else(|_| panic!("the provider never got {what}"))
+    }
+
+    async fn silent(&mut self, why: &str) {
+        let early = tokio::time::timeout(
+            Duration::from_millis(1_200),
+            next_event(&mut self.socket, &self.provider),
+        )
+        .await;
+        assert!(early.is_err(), "{why}: {}", early.unwrap()["type"]);
+    }
+
+    /// Checks one observation against the exact response and screen, and returns its ID.
+    async fn observation(&mut self, capture: i64) -> String {
+        let event = self.next("a screen update during active output").await;
+        assert_eq!(event["type"], "skybridge.observation");
+        assert_eq!(event["response_id"], "live");
+        assert_eq!(event["capture_ntp_ms"], capture);
+        assert_eq!((&event["width"], &event["height"]), (&json!(640), &json!(360)));
+        // Base64 of the JPEG start marker.
+        assert!(event["image_url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+        event["event_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn accept(&mut self, observation: &str) {
+        send(&mut self.socket, json!({
+            "type": "skybridge.observation.accepted", "event_id": format!("ack_{observation}"),
+            "response_id": "live", "observation_id": observation,
+        }))
+        .await;
+    }
+
+    async fn close(self) {
+        let _ = self.sim.close().await;
+        self.server.abort();
+    }
+}
+
+/// The screen changes while a reply is still streaming. The provider gets the newest picture for
+/// that reply, one at a time, and none once the text is final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplex_observation_updates_the_active_response() {
+    if !duplex_process("duplex_observation_updates_the_active_response", &["1"]) {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut session = DuplexSession::start(true).await;
+        let shown = session.show(90).await;
+        let first = session.observation(shown).await;
+        assert_eq!(session.offered.as_deref(), Some(DUPLEX_VERSION));
+
+        // Without an acknowledgement, screens replace each other locally.
+        session.show(120).await;
+        session.show(150).await;
+        let newest = session.show(180).await;
+        session.silent("a second update was sent before the first was accepted").await;
+        session.accept(&first).await;
+        let second = session.observation(newest).await;
+        assert_ne!(first, second);
+        session.accept(&second).await;
+
+        send(&mut session.socket, delta("live", "f1\n")).await;
+        send(&mut session.socket, json!({"type":"response.output_text.done", "response_id":"live",
+            "event_id":"live_text_done", "item_id":"live_item", "output_index":0,
+            "content_index":0, "text":"press f1\n"})).await;
+        // Ping and pong prove that the client has read the final text.
+        session.socket.send(Message::Ping(Default::default())).await.unwrap();
+        while !matches!(session.socket.next().await.unwrap().unwrap(), Message::Pong(_)) {}
+        session.show(210).await;
+        session.silent("an update followed the final text").await;
+        let end = done("live", &session.tag, "completed", "press f1\n");
+        send(&mut session.socket, end).await;
+        // Keep the video running past the fence that follows the action.
+        for step in 0..8 {
+            session.show(60 + step * 20).await;
+        }
+        // The next turn is an ordinary request on the same connection.
+        assert_eq!(session.next("the next turn").await["type"], "response.create");
+        session.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// Neither the setting nor the provider's support is enough alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplex_observation_needs_opt_in_and_support() {
+    if !duplex_process("duplex_observation_needs_opt_in_and_support", &["0", "1"]) {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let opted_in = std::env::var(DUPLEX_SETTING).unwrap() == "1";
+        let mut session = DuplexSession::start(!opted_in).await;
+        assert_eq!(session.offered.as_deref(), opted_in.then_some(DUPLEX_VERSION));
+        session.show(90).await;
+        session.silent("an update was sent without negotiation").await;
+        session.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+/// An accepted update frees the slot, but physical input or a cancelled turn has already
+/// withdrawn permission to send this response another picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplex_observation_stops_after_interruption_or_cancellation() {
+    if !duplex_process("duplex_observation_stops_after_interruption_or_cancellation", &["1"]) {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for cancelled in [false, true] {
+            let mut session = DuplexSession::start(true).await;
+            let shown = session.show(90).await;
+            let first = session.observation(shown).await;
+            if cancelled {
+                session.sim.send_text_prompt("  ").await.unwrap();
+                let cancel = session.next("the cancellation").await;
+                assert_eq!(cancel["type"], "response.cancel");
+                assert_eq!(cancel["response_id"], "live");
+            } else {
+                let epoch = session.handle.input_epoch();
+                session.sim.send_input_nack().await.unwrap();
+                while session.handle.input_epoch() == epoch {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            session.accept(&first).await;
+            session.show(150).await;
+            session.silent("a retired response got another picture").await;
+            session.close().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 pub(crate) fn created(id: &str, tag: &str) -> Value {
     json!({
         "type": "response.created",
