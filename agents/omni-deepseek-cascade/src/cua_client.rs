@@ -844,14 +844,23 @@ impl CuaConversationHistory {
         self.assemble_live_turn(frame, method, self.cached_prefix_messages(), true)
     }
 
-    /// Append the live user message, built from the current prompt and frame, to `messages`.
-    fn assemble_live_turn(
+    /// The caller has already established that fresh text is sufficient. Keep the same
+    /// prefix and prompt, but never encode or retain this frame as a data URL.
+    pub(crate) fn build_text_only(
         &self,
         frame: &CuaFrameInput,
         method: Option<&str>,
-        mut messages: Vec<Value>,
-        retain_url: bool,
     ) -> (String, String, Vec<Value>) {
+        let mut messages = self.take_prefix_messages();
+        let (prompt, live) = self.turn_prompts(frame, method);
+        messages.push(json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": live.as_deref().unwrap_or(&prompt) }]
+        }));
+        (prompt, String::new(), messages)
+    }
+
+    fn turn_prompts(&self, frame: &CuaFrameInput, method: Option<&str>) -> (String, Option<String>) {
         // Save the plain prompt in history. Only the current request gets the latest
         // correction, so repeated steering cannot accumulate conflicting directives.
         let current_prompt = self.build_turn_prompt(frame.width, frame.height);
@@ -862,6 +871,18 @@ impl CuaConversationHistory {
                  Do not repeat completed or uncertain side effects; ask if unsure."
             )
         });
+        (current_prompt, live_prompt)
+    }
+
+    /// Append the live user message, built from the current prompt and frame, to `messages`.
+    fn assemble_live_turn(
+        &self,
+        frame: &CuaFrameInput,
+        method: Option<&str>,
+        mut messages: Vec<Value>,
+        retain_url: bool,
+    ) -> (String, String, Vec<Value>) {
+        let (current_prompt, live_prompt) = self.turn_prompts(frame, method);
         let mut current_data_url = String::new();
         write_jpeg_url(&frame.jpeg_bytes, &mut current_data_url);
 

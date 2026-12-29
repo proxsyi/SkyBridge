@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skip Base64 encoding and copying the current screenshot when text vision has already selected a text-only request.
+
 - Discard incomplete text vision scans instead of sharing values whose sensitivity labels might be missing. This does not redact screenshots.
 
 - Apply a spoken correction that begins before its instruction has started a task. It was refused, and the task went on uncorrected. This only covers a task started while nothing was running, held or queued; corrections from older work are still refused. If such a correction is too long to apply, the task is held.
