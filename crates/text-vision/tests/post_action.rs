@@ -105,7 +105,11 @@ fn feedback_after_an_action_is_fresh_visible_and_redacted() {
         permits: Mutex::new(1),
         released: Condvar::new(),
     });
-    let observer = Observer::start(desktop.clone(), Arc::new(|| Some(1_i64))).unwrap();
+    let epoch = Arc::new(std::sync::atomic::AtomicI64::new(1));
+    let live = epoch.clone();
+    let observer = Observer::start(desktop.clone(), Arc::new(move || {
+        Some(live.load(std::sync::atomic::Ordering::SeqCst))
+    })).unwrap();
     let request = Request {
         goal: "Save the draft",
         viewport: Viewport {
@@ -134,7 +138,7 @@ fn feedback_after_an_action_is_fresh_visible_and_redacted() {
     observer.acted(Duration::ZERO);
     assert_eq!(observer.take(&request).unwrap_err(), Unavailable::Stale);
 
-    desktop.release(1_000);
+    desktop.release(1);
     let second = next();
     assert_eq!(
         second.text(),
@@ -148,6 +152,24 @@ Since the last text view: 2 new or changed, 1 no longer shown.
 Unrelated text items not listed: 1."#
     );
     assert!(!second.needs_screenshot());
+    // The latest capture may be unavailable while a reply is still streaming.
+    // Withhold capture permits so the observer cannot replace the error before delivery.
+    observer.acted(Duration::ZERO);
+    observer.delivered(&second);
+    desktop.release(1_000);
+    assert!(next().text().contains("0 new or changed, 0 no longer shown"),
+        "lost a delivered baseline while no current capture was available");
+
+    // Physical input retires the comparison even if the app and window did not change.
+    epoch.store(2, std::sync::atomic::Ordering::SeqCst);
+    observer.refresh();
+    let fresh = next();
+    assert!(fresh.needs_screenshot(), "pre-input view authorized text alone");
+    assert!(!fresh.text().contains("Since the last text view"));
+    observer.delivered(&fresh);
+    // A late response from before the input must not displace this new baseline.
+    observer.delivered(&first);
+    assert!(next().text().contains("0 new or changed, 0 no longer shown"));
 }
 
 /// The missing part of a scan might contain the only hint that a number is a code.

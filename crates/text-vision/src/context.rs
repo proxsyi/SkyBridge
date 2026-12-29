@@ -105,7 +105,9 @@ impl Context {
         delivered: Option<&Observation>,
         request: &Request<'_>,
     ) -> Self {
-        let before = delivered.filter(|view| view.scope == observation.scope);
+        let before = delivered.filter(|view| {
+            view.generation == observation.generation && view.scope == observation.scope
+        });
         let mut unmatched: HashMap<&Shown, usize> = HashMap::new();
         for item in before.iter().flat_map(|view| &view.items) {
             *unmatched.entry(&item.shown).or_default() += 1;

@@ -96,7 +96,16 @@ impl Observer {
 
     /// A model received `context`, so the next view reports changes relative to it.
     pub fn delivered(&self, context: &Context) {
-        self.shared.lock().delivered = Some(context.observation.clone());
+        let incoming = &context.observation;
+        if (self.live)() != Some(incoming.generation) {
+            return;
+        }
+        let mut state = self.shared.lock();
+        // A failed capture does not change what the model saw. Keep delivery
+        // independent of latest, but never let an older reply roll back the baseline.
+        if state.delivered.as_ref().is_none_or(|old| old.started <= incoming.started) {
+            state.delivered = Some(incoming.clone());
+        }
     }
 
     /// The latest view, if it is still true. Never waits for a new capture, but checks the
@@ -168,6 +177,11 @@ fn watch(shared: &Shared, source: &dyn Source, live: &Live) {
             (new, _) => new.is_err(),
         };
         interval = if quiet { (interval * 2).min(MAX_INTERVAL) } else { MIN_INTERVAL };
+        if let (Ok(new), Some(old)) = (&observed, &state.delivered) {
+            if new.generation != old.generation {
+                state.delivered = None;
+            }
+        }
         // A failure also retires the previous view.
         state.latest = observed.map(Arc::new);
         let next = Instant::now() + interval;
