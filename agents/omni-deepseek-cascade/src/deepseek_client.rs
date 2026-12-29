@@ -601,7 +601,8 @@ where
             .pointer("/prompt_tokens_details/image_tokens")
             .and_then(Value::as_u64)
         {
-            telemetry.image_tokens = img as u32;
+            telemetry.image_tokens = u32::try_from(img).unwrap_or(u32::MAX);
+            telemetry.image_tokens_reported = true;
         }
         if let Some(rt) = usage
             .pointer("/completion_tokens_details/reasoning_tokens")
@@ -813,6 +814,7 @@ mod tests {
                 assert_eq!(telemetry.prompt_tokens, 1923);
                 assert_eq!(telemetry.cached_tokens, 1920);
                 assert_eq!(telemetry.image_tokens, 407);
+                assert!(telemetry.image_tokens_reported);
                 assert_eq!(telemetry.completion_tokens, 8);
                 assert_eq!(telemetry.reasoning_tokens, 0);
                 assert!(telemetry.ttft_ms.is_some());
@@ -943,6 +945,23 @@ mod tests {
             outcomes.push((result.is_err_and(|e| !e.to_string().contains("private")), sent, accumulated));
         }
         assert_eq!(outcomes, vec![(true, String::new(), String::new()); 2]);
+    }
+
+    #[tokio::test]
+    async fn image_usage_distinguishes_missing_from_zero() {
+        let mut reported = Vec::new();
+        for details in [json!({}), json!({"image_tokens": 0})] {
+            let payload = json!({"choices": [], "usage": {"prompt_tokens_details": details}});
+            let mut telemetry = CuaTurnTelemetry::default();
+            let mut sink = FnDeltaSink(|_: &str| Ok(()));
+            process_sse_json_payload(
+                &payload.to_string(), false, Instant::now(), &mut telemetry,
+                &mut String::new(), &mut sink,
+            ).await.unwrap();
+            assert_eq!(telemetry.image_tokens, 0);
+            reported.push(serde_json::to_value(telemetry).unwrap()["image_tokens_reported"].clone());
+        }
+        assert_eq!(reported, [json!(false), json!(true)]);
     }
 
     #[tokio::test]
