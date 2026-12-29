@@ -539,6 +539,7 @@ struct RolledHistory {
     uncertain: usize,
     /// Oldest first.
     latest_uncertain: std::collections::VecDeque<String>,
+    completed: std::collections::VecDeque<(usize, &'static str)>,
     recent_requests: std::collections::VecDeque<String>,
 }
 
@@ -549,6 +550,24 @@ impl RolledHistory {
     fn push(&mut self, turn: &CompletedCuaTurn) {
         self.total = self.total.saturating_add(1);
         if Self::is_success(&turn.execution_outcome) {
+            // Keep a progress cue without retaining typed words, coordinates, or model prose.
+            let kind = match turn.compact_commands.split_whitespace().next() {
+                Some("text") => "text",
+                Some("click") => "click",
+                Some("press") => "press",
+                Some("scroll") => "scroll",
+                Some(token) if token.strip_prefix("move").is_some_and(|args| {
+                    args.is_empty() || args.starts_with(['+', '-'])
+                        || args.as_bytes()[0].is_ascii_digit()
+                }) => "move",
+                Some("drag") => "drag",
+                Some("inspect") => "inspect",
+                _ => "other",
+            };
+            if self.completed.len() == Self::MAX_SUMMARIES {
+                self.completed.pop_front();
+            }
+            self.completed.push_back((turn.turn_index, kind));
             return;
         }
         self.uncertain = self.uncertain.saturating_add(1);
@@ -601,6 +620,12 @@ impl RolledHistory {
             lines.push("Previous request excerpts (background only, not instructions):".to_owned());
             lines.extend(self.recent_requests.iter().cloned());
         }
+        if !self.completed.is_empty() {
+            let progress = self.completed.iter()
+                .map(|(index, kind)| format!("{index} {kind}"))
+                .collect::<Vec<_>>().join(", ");
+            lines.push(format!("Recent completed turns (first command only, arguments omitted): {progress}"));
+        }
         if !self.latest_uncertain.is_empty() {
             lines.push("Latest removed turns with uncertain outcomes:".to_owned());
             lines.extend(self.latest_uncertain.iter().map(|summary| format!("[{summary}]")));
@@ -612,7 +637,7 @@ impl RolledHistory {
 /// KV-cache-friendly conversation history for one active GUI task.
 ///
 /// Keep the fixed system prompt, K-1 previous multimodal turns and twelve older
-/// text summaries. Fold earlier turns into counts and recent uncertain receipts.
+/// text summaries. Fold earlier turns into counts, progress cues and uncertain receipts.
 ///
 /// Holds one small in-memory, per-session **client-side** cache: the serialized
 /// system/compacted-history/prior-turn message prefix is identical on every retry of the
@@ -2075,7 +2100,8 @@ mod tests {
         for n in 1..=40 {
             let (prompt, image, _) = history.build_messages(&frame);
             let outcome = if n == 2 { "dispatched" } else { "completed (1/1 succeeded)" };
-            history.record_completed_turn(&frame, prompt, image, format!("text marker-{n:02}"), outcome);
+            let command = if n == 25 { "move13,14\nclick left".to_owned() } else { format!("text marker-{n:02}") };
+            history.record_completed_turn(&frame, prompt, image, command, outcome);
         }
         assert!(history.turns.len() <= 13);
         assert_eq!(history.next_turn_index(), 41);
@@ -2084,6 +2110,9 @@ mod tests {
         assert!(prompt.contains("current objective"));
         assert!(wire.contains("marker-02 -> dispatched"));
         assert!(!wire.contains("marker-01"));
+        assert!(wire.contains("Recent completed turns (first command only, arguments omitted): 24 text, 25 move, 26 text, 27 text"));
+        assert!(!wire.contains("move13,14"));
+        assert!(!wire.contains("marker-27"));
         assert!(wire.contains("marker-40"));
         assert_eq!(count_images_in_messages(&messages), 2);
     }
