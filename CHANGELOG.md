@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recheck screen text age before HTTP submission and Realtime writer handoff. The original capture deadline applies through request preparation and Realtime handshake waits, not subsequent HTTP connection setup or queued writes.
+
 - Withhold screen text if input changes or the session closes between reading the window and submitting the request, even when the video timestamp remains valid.
 
 - Allow one fresh screen replacement even after a transient provider failure. A frame rejected before sending no longer consumes a provider retry or prolongs a video outage with repeated backoff.

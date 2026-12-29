@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// Longest time one capture may take.
 const BUDGET: Duration = Duration::from_millis(400);
 /// Oldest view that may be used, measured from the start of its capture.
-const MAX_AGE: Duration = Duration::from_millis(1_500);
+pub(crate) const MAX_AGE: Duration = Duration::from_millis(1_500);
 /// Pause between captures. It grows while nothing changes, and a view still stays usable.
 const MIN_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_INTERVAL: Duration = Duration::from_millis(600);
