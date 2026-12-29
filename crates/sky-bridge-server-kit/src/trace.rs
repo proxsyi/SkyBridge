@@ -648,6 +648,14 @@ fn detect_file_manifest(session_dir: &Path) -> TrajectoryFileManifest {
     }
 }
 
+/// Count readable sessions without opening the turn and voice logs on every status poll.
+pub fn trajectory_count(trace_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(resolve_trace_root(trace_dir)) else {
+        return 0;
+    };
+    entries.flatten().filter(|entry| session_header(&entry.path()).is_some()).count()
+}
+
 /// List all trajectory sessions under `trace_dir`, sorted newest first.
 pub fn list_trajectories(trace_dir: &Path) -> Vec<TrajectorySummary> {
     let root = resolve_trace_root(trace_dir);
@@ -753,7 +761,7 @@ pub fn delete_trajectory_session(trace_dir: &Path, folder_name: &str) -> Result<
     Ok(())
 }
 
-fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
+fn session_header(session_dir: &Path) -> Option<(String, Value)> {
     let folder_name = session_dir.file_name()?.to_str()?.to_owned();
     let meta_path = session_dir.join("session_meta.json");
     if !meta_path.is_file() {
@@ -761,7 +769,11 @@ fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
     }
     let meta_raw = fs::read_to_string(&meta_path).ok()?;
     let meta: Value = serde_json::from_str(&meta_raw).ok()?;
+    Some((folder_name, meta))
+}
 
+fn summarize_session_dir(session_dir: &Path) -> Option<TrajectorySummary> {
+    let (folder_name, meta) = session_header(session_dir)?;
     let session_id = meta
         .get("session_id")
         .and_then(Value::as_str)
@@ -1837,6 +1849,7 @@ mod tests {
 
         let list = list_trajectories(&root);
         assert_eq!(list.len(), 2);
+        assert_eq!(trajectory_count(&root), list.len());
         assert_eq!(list[0].session_id, "sess_v2");
         assert_eq!(list[0].source, "agent_server");
         assert_eq!(list[0].headline, "Open Safari");
