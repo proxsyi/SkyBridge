@@ -67,6 +67,8 @@ struct Inner {
 
 #[derive(Clone)]
 struct Connection {
+    // Cloning a connection under the slot lock reserves it through admission.
+    leases: Arc<()>,
     commands: mpsc::Sender<Start>,
     /// Carries at most one message per `Feed`, so it stays small.
     drops: mpsc::UnboundedSender<u64>,
@@ -89,8 +91,9 @@ struct Start {
     admitted: oneshot::Sender<Result<()>>,
 }
 
-#[derive(Default)]
 struct Shared {
+    // Held by both the consumer and the router, including pending cancellations.
+    _lease: Arc<()>,
     queued_bytes: AtomicUsize,
     failure: OnceLock<Failure>,
 }
@@ -103,7 +106,73 @@ pub(crate) struct Feed {
     drops: mpsc::UnboundedSender<u64>,
 }
 
+/// One transport-only handshake. The worker never writes the live slot; dropping
+/// this owner cancels a handshake or releases the idle candidate's channels.
+pub(crate) struct Replacement {
+    inner: Arc<Inner>,
+    original: std::sync::Weak<()>,
+    task: tokio::task::JoinHandle<()>,
+    result: oneshot::Receiver<Connection>,
+    candidate: Option<Connection>,
+}
+
+impl Drop for Replacement {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Replacement {
+    pub(crate) fn finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    pub(crate) fn obsolete(&mut self) -> bool {
+        if self.original.strong_count() == 0 {
+            return true;
+        }
+        if self.candidate.is_none() && self.finished() {
+            self.candidate = self.result.try_recv().ok();
+            if self.candidate.is_none() {
+                return true;
+            }
+        }
+        self.candidate.as_ref().is_some_and(|c| c.commands.is_closed())
+    }
+
+    pub(crate) fn try_install(&mut self) -> bool {
+        if self.obsolete() || self.candidate.is_none() {
+            return false;
+        }
+        let Ok(mut slot) = self.inner.connection.try_lock() else { return false };
+        let Some(current) = slot.as_ref() else { return false };
+        // No other lease can be acquired while we hold the slot. Don't replace
+        // a newer reconnect, a queued request, or a feed still draining events.
+        if !self.original.ptr_eq(&Arc::downgrade(&current.leases))
+            || Arc::strong_count(&current.leases) != 1
+        {
+            return false;
+        }
+        *slot = self.candidate.take();
+        true
+    }
+}
+
 impl Hub {
+    pub(crate) fn prepare_replacement(&self) -> Option<Replacement> {
+        let slot = self.inner.connection.try_lock().ok()?;
+        let current = slot.as_ref().filter(|c| !c.commands.is_closed())?;
+        let original = Arc::downgrade(&current.leases);
+        let inner = self.inner.clone();
+        let (tx, result) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            if let Ok(connection) = inner.open().await {
+                let _ = tx.send(connection);
+            }
+        });
+        Some(Replacement { inner: self.inner.clone(), original, task, result, candidate: None })
+    }
+
     pub(crate) fn new(endpoint: String, model: String, key: SecretApiKey) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -147,7 +216,11 @@ impl Hub {
             let serial = self.inner.next_serial.fetch_add(1, Ordering::Relaxed);
             let (events, receiver) = mpsc::channel(MAX_QUEUED_EVENTS);
             let (admitted, admission) = oneshot::channel();
-            let shared = Arc::new(Shared::default());
+            let shared = Arc::new(Shared {
+                _lease: connection.leases.clone(),
+                queued_bytes: AtomicUsize::new(0),
+                failure: OnceLock::new(),
+            });
             let feed = Feed {
                 serial,
                 events: receiver,
@@ -183,15 +256,19 @@ impl Inner {
             return Ok(connection.clone());
         }
         *slot = None;
+        let connection = self.open().await?;
+        *slot = Some(connection.clone());
+        Ok(connection)
+    }
+
+    async fn open(&self) -> Result<Connection> {
         let socket = self.connect().await?;
         let (commands, command_rx) = mpsc::channel(MAX_ACTIVE);
         let (drops, drop_rx) = mpsc::unbounded_channel();
         // Ends once its channels close or the socket fails; every wait after
         // that point has a deadline.
         tokio::spawn(run(socket, command_rx, drop_rx));
-        let connection = Connection { commands, drops };
-        *slot = Some(connection.clone());
-        Ok(connection)
+        Ok(Connection { leases: Arc::new(()), commands, drops })
     }
 
     async fn connect(&self) -> Result<Socket> {
