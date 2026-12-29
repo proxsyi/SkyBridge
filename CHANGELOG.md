@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Plan spoken clauses from previews by default and allow a single bounded scroll or pause before the final transcript. Tentative text may reach your provider and add cost. Set `SKY_BRIDGE_SPECULATIVE_ROUTING=0` to wait for final speech. Playback guard still requires finals.
+
 - Optionally send newer screenshots to a compatible Realtime provider while it is still replying, on the same socket and tied to that exact response. Off by default. It needs `SKY_BRIDGE_REALTIME_DUPLEX_OBSERVATIONS=1` and a provider that accepts the SkyBridge extension in its handshake. Interruption or cancellation stops the updates. Other providers and requests are unchanged.
 
 - Replace embedded Anthropic screenshots with local video references in opt-in Inspector request logs.

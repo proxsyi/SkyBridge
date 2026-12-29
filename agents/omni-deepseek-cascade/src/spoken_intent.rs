@@ -1,6 +1,6 @@
 use crate::cua_client::{CuaClient, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome};
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -86,6 +86,38 @@ const LABELS: [(&str, SpokenIntent); 10] = [
     ("ignore", SpokenIntent::Ignore),
 ];
 
+/// The only actions that a draft transcript may authorize before its final arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyAction {
+    /// Stop acting, and hold the goal and the queue. Never forgets anything.
+    Pause,
+    /// One small vertical scroll of the current viewport.
+    ScrollUp,
+    /// One small vertical scroll of the current viewport.
+    ScrollDown,
+}
+
+/// Follows the two messages of a preview's routing request. Finals never carry it, and their
+/// replies may not use its labels.
+const EARLY_PROMPT: &str = r#"This transcript is a live draft, not a final one. Three more labels exist for it. They let the agent act before the speaker has finished, so they are strict:
+early_pause: tells the agent itself to stop or pause its current work immediately
+early_scroll_up: tells the agent to scroll the current view up, once, by a small unspecified amount
+early_scroll_down: tells the agent to scroll the current view down, once, by a small unspecified amount
+Use one only if every point holds:
+- transcript is complete by itself and does not break off or lead into more words
+- it is unequivocally directed at the agent, and is not quoted, described, discussed or played back
+- it asks for exactly one action, now, that depends on nothing before it, after it or in active_goal
+- it has no condition, delay, negation, question, repetition or second request
+- for a scroll, it states the vertical direction itself, and names no target, destination, amount or duration; never infer a direction
+- for early_pause, it does not ask to cancel, discard, forget or undo anything, and does not mean something on the screen
+If any point fails or is in doubt, reply with exactly one of the earlier labels, chosen as if these three did not exist."#;
+
+const EARLY_LABELS: [(&str, EarlyAction); 3] = [
+    ("early_pause", EarlyAction::Pause),
+    ("early_scroll_up", EarlyAction::ScrollUp),
+    ("early_scroll_down", EarlyAction::ScrollDown),
+];
+
 /// Longer replies are abandoned while they stream.
 const MAX_REPLY_BYTES: usize = 32;
 /// The goal is only context here, so a very long one may be shortened. The transcript never is.
@@ -103,7 +135,8 @@ impl CuaDeltaSink for ReplyLimit {
     }
 }
 
-/// Routes without a retained final, so the decision is never `Join`. Previews use this.
+/// Routes without a retained final, so the decision is never `Join`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn route_with_primary_model(
     cua: &CuaClient,
     input: SpokenIntentInput<'_>,
@@ -122,6 +155,36 @@ pub(crate) async fn route_with_pending(
     cancel: CancellationToken,
     pending: Option<&str>,
 ) -> Result<SpokenIntent, &'static str> {
+    let reply = request_label(cua, routing_messages(input, pending), cancel).await?;
+    ordinary_intent(&reply, pending.is_some())
+}
+
+/// Routes a draft with one request that also offers the early labels. An ordinary label is only
+/// ever an ordinary decision.
+async fn route_preview(
+    cua: &CuaClient,
+    input: SpokenIntentInput<'_>,
+    cancel: CancellationToken,
+) -> Result<PreviewProgress, &'static str> {
+    let mut messages = routing_messages(input, None);
+    messages.push(json!({ "role": "system", "content": EARLY_PROMPT }));
+    let reply = request_label(cua, messages, cancel).await?;
+    match EARLY_LABELS.iter().find(|(label, _)| *label == reply) {
+        Some((_, action)) => Ok(PreviewProgress::Early(*action)),
+        None => ordinary_intent(&reply, false).map(PreviewProgress::Decided),
+    }
+}
+
+fn ordinary_intent(reply: &str, may_join: bool) -> Result<SpokenIntent, &'static str> {
+    LABELS
+        .iter()
+        .find(|(label, _)| *label == reply)
+        .map(|(_, intent)| *intent)
+        .filter(|intent| *intent != SpokenIntent::Join || may_join)
+        .ok_or("malformed")
+}
+
+fn routing_messages(input: SpokenIntentInput<'_>, pending: Option<&str>) -> Vec<Value> {
     let goal = input
         .active_goal
         .map(|goal| goal.chars().take(MAX_GOAL_CHARS).collect::<String>());
@@ -134,10 +197,18 @@ pub(crate) async fn route_with_pending(
     if let Some(pending) = pending {
         facts["pending"] = json!(pending);
     }
-    let messages = vec![
+    vec![
         json!({ "role": "system", "content": ROUTING_PROMPT }),
         json!({ "role": "user", "content": facts.to_string() }),
-    ];
+    ]
+}
+
+/// Sends one request and returns the text of a reply that ended normally.
+async fn request_label(
+    cua: &CuaClient,
+    messages: Vec<Value>,
+    cancel: CancellationToken,
+) -> Result<String, &'static str> {
     // The client copies these fields into its telemetry. No image is sent.
     let no_frame = CuaFrameInput {
         width: 0,
@@ -153,20 +224,16 @@ pub(crate) async fn route_with_pending(
         Ok(CuaStreamOutcome::Completed { telemetry, .. }) if telemetry.reply_cut_off => {
             Err("cut_off")
         }
-        Ok(CuaStreamOutcome::Completed { raw_content, .. }) => LABELS
-            .iter()
-            .find(|(label, _)| *label == raw_content)
-            .map(|(_, intent)| *intent)
-            .filter(|intent| *intent != SpokenIntent::Join || pending.is_some())
-            .ok_or("malformed"),
+        Ok(CuaStreamOutcome::Completed { raw_content, .. }) => Ok(raw_content),
         Ok(CuaStreamOutcome::Cancelled { .. }) => Err("cancelled"),
         Err(_) => Err("request_failed"),
     }
 }
 
-/// A preview waits this long before its request, so a draft that is still changing sends none.
-const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(300);
-/// Limits the whole preview, debounce included, and the age at which its decision is usable.
+/// A draft must stay unchanged this long before it may authorize an early action. Its request does
+/// not wait for this.
+const EARLY_MIN_UNCHANGED: Duration = Duration::from_millis(250);
+/// Limits the whole preview, and the age at which its decision is usable.
 const PREVIEW_MAX_AGE: Duration = Duration::from_secs(4);
 
 /// Everything an early decision depended on. Has no `Debug`, so it cannot be logged by accident.
@@ -182,21 +249,37 @@ pub(crate) struct PreviewKey {
     pub(crate) queued: usize,
 }
 
-/// How far an early request got. The channel closes without `Decided` if it failed.
+/// How far an early request got. The channel closes while still `Routing` if it failed.
 #[derive(Clone, Copy)]
 enum PreviewProgress {
-    /// Waiting for the draft to stop changing. Nothing was sent.
-    Settling,
     Routing,
+    /// An ordinary label. Only a final may use it.
     Decided(SpokenIntent),
+    /// A strict label, which may be used before the final.
+    Early(EarlyAction),
 }
 
-/// Routes a draft transcript in the background. It only decides and never acts, and its decision
-/// is only a guess until a final transcript asks for it. Dropping it cancels its own request, not
-/// the parent token.
+impl PreviewProgress {
+    /// What the reply means for a final. An early label that was not acted on is an ordinary
+    /// decision there.
+    fn intent(self) -> Option<SpokenIntent> {
+        match self {
+            Self::Routing => None,
+            Self::Decided(intent) => Some(intent),
+            Self::Early(EarlyAction::Pause) => Some(SpokenIntent::Pause),
+            Self::Early(EarlyAction::ScrollUp | EarlyAction::ScrollDown) => {
+                Some(SpokenIntent::Instruction)
+            }
+        }
+    }
+}
+
+/// Routes a draft transcript in the background, starting at once. It only decides and never acts.
+/// Its decision is only a guess until a final transcript asks for it, except for `early`. Dropping
+/// it cancels its own request, not the parent token.
 pub(crate) struct PreviewJob {
     key: PreviewKey,
-    /// Before the debounce.
+    /// When this exact text arrived.
     started: Instant,
     cancel: CancellationToken,
     progress: watch::Receiver<PreviewProgress>,
@@ -210,28 +293,23 @@ impl PreviewJob {
         let draft = key.clone();
         let cancel = parent.child_token();
         let child = cancel.clone();
-        let (report, progress) = watch::channel(PreviewProgress::Settling);
+        let (report, progress) = watch::channel(PreviewProgress::Routing);
         tokio::spawn(async move {
             let decision = async {
-                tokio::select! {
-                    biased;
-                    _ = child.cancelled() => return None,
-                    _ = tokio::time::sleep(PREVIEW_DEBOUNCE) => {}
-                }
+                // A newer draft may already have replaced this one.
                 if child.is_cancelled() {
                     return None;
                 }
-                report.send_replace(PreviewProgress::Routing);
                 let input = SpokenIntentInput {
                     transcript: &draft.text,
                     active_goal: draft.goal.as_deref(),
                     held: draft.held,
                     queued: draft.queued,
                 };
-                route_with_primary_model(&cua, input, child.clone()).await.ok()
+                route_preview(&cua, input, child.clone()).await.ok()
             };
-            if let Ok(Some(intent)) = tokio::time::timeout_at(deadline, decision).await {
-                report.send_replace(PreviewProgress::Decided(intent));
+            if let Ok(Some(decided)) = tokio::time::timeout_at(deadline, decision).await {
+                report.send_replace(decided);
             }
         });
         Self { key, started, cancel, progress }
@@ -241,11 +319,24 @@ impl PreviewJob {
         self.key.utterance
     }
 
-    /// Keeps a request that was already sent for exactly this final text. Any other is cancelled:
-    /// a draft that is still settling would only delay the final.
+    /// The action this draft authorizes before its final, and the state it was asked about. Never
+    /// waits. `None` unless the request has completed with an early label, was not cancelled, is
+    /// recent enough, and the text has stayed unchanged for `EARLY_MIN_UNCHANGED`. The caller must
+    /// check that the key still matches the current state, and dispatch at most once.
+    pub(crate) fn early(&self) -> Option<(PreviewKey, EarlyAction)> {
+        let age = self.started.elapsed();
+        if self.cancel.is_cancelled() || !(EARLY_MIN_UNCHANGED..=PREVIEW_MAX_AGE).contains(&age) {
+            return None;
+        }
+        match *self.progress.borrow() {
+            PreviewProgress::Early(action) => Some((self.key.clone(), action)),
+            PreviewProgress::Routing | PreviewProgress::Decided(_) => None,
+        }
+    }
+
+    /// Keeps the request for exactly this final text. Any other is cancelled.
     pub(crate) fn for_final(self, text: &str) -> Option<Self> {
-        let sent = !matches!(*self.progress.borrow(), PreviewProgress::Settling);
-        (sent && self.key.text == text).then_some(self)
+        (self.key.text == text).then_some(self)
     }
 
     /// Whether the request asked what a final in state `key` would ask, and is recent enough.
@@ -260,12 +351,12 @@ impl PreviewJob {
         if self.answers(key) {
             // Fails once the request has ended without a decision.
             let _ = progress
-                .wait_for(|progress| matches!(progress, PreviewProgress::Decided(_)))
+                .wait_for(|progress| progress.intent().is_some())
                 .await;
         }
-        let latest = *progress.borrow();
+        let latest = progress.borrow().intent();
         match latest {
-            PreviewProgress::Decided(intent) if self.answers(key) => Some(intent),
+            Some(intent) if self.answers(key) => Some(intent),
             _ => {
                 self.cancel();
                 None
@@ -289,7 +380,6 @@ mod tests {
     use super::*;
     use crate::deepseek_client::DeepSeekCuaClient;
     use axum::{routing::post, Json, Router};
-    use serde_json::Value;
     use std::sync::{Arc, Mutex};
 
     /// A request still running when the final arrives decides only that exact final, in the state
@@ -335,6 +425,32 @@ mod tests {
             assert_eq!(intent, expected, "{heard:?} {generation}");
             assert_eq!(cancelled, expected.is_none(), "{heard:?} {generation}");
         }
+    }
+
+    /// An ordinary instruction label never authorizes acting before the final, however settled the
+    /// draft is. In the same state, only an early label does.
+    #[test]
+    fn an_ordinary_instruction_cannot_authorize_an_early_action() {
+        let (report, progress) =
+            watch::channel(PreviewProgress::Decided(SpokenIntent::Instruction));
+        let job = PreviewJob {
+            key: PreviewKey {
+                utterance: 7,
+                epoch: 3,
+                generation: 3,
+                transitions: 0,
+                text: "draft".to_owned(),
+                goal: None,
+                held: false,
+                queued: 0,
+            },
+            started: Instant::now().checked_sub(EARLY_MIN_UNCHANGED * 2).unwrap(),
+            cancel: CancellationToken::new(),
+            progress,
+        };
+        assert!(job.early().is_none());
+        report.send_replace(PreviewProgress::Early(EarlyAction::ScrollDown));
+        assert_eq!(job.early().map(|(_, action)| action), Some(EarlyAction::ScrollDown));
     }
 
     /// The wire contract: a text-only request to the selected model without thinking, and a

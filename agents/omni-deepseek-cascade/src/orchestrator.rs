@@ -9,7 +9,7 @@ use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
 use crate::spoken_intent::{
-    route_with_pending, PreviewJob, PreviewKey, SpokenIntent, SpokenIntentClassifier,
+    route_with_pending, EarlyAction, PreviewJob, PreviewKey, SpokenIntent, SpokenIntentClassifier,
     SpokenIntentInput,
 };
 use crate::text_context::{self, TextTurns};
@@ -744,6 +744,10 @@ impl PendingSpeech {
 /// Applies finals in order except for a confirmed Stop Everything during active work. The speech
 /// worker must stay free to handle a cancellation while a decision is pending.
 struct WeakSpeechHandler {
+    /// Audio callbacks are serial. Retain the exact prefix until its own final, never a timer.
+    committed: Mutex<BTreeMap<u32, (Instant, String)>>,
+    preview_input: std::sync::atomic::AtomicU64,
+    routing: Arc<Mutex<bool>>,
     target: Weak<SessionOrchestrator>,
     undecided: tokio::sync::mpsc::Sender<HeardInstruction>,
     /// The routing request for the newest preview. `None` unless speculative routing is enabled.
@@ -755,6 +759,8 @@ impl WeakSpeechHandler {
         let (undecided, mut heard) =
             tokio::sync::mpsc::channel::<HeardInstruction>(MAX_UNDECIDED_SPEECH);
         let session = target.clone();
+        let routing = Arc::new(Mutex::new(false));
+        let busy = routing.clone();
         // Ends with the speech worker, which owns the only sender.
         tokio::spawn(async move {
             let mut pending: Option<PendingSpeech> = None;
@@ -769,26 +775,31 @@ impl WeakSpeechHandler {
                 };
                 let Some(next) = next else {
                     pending = None;
+                    *busy.lock().await = false;
                     continue;
                 };
                 let Some(first) = next else { break };
                 let Some(orch) = session.upgrade() else { break };
+                let mut retained = busy.lock().await;
                 orch.route_finals(first, &mut heard, &mut pending).await;
+                *retained = pending.is_some();
             }
         });
         // A later playback overlap can invalidate the entire utterance. A preview
         // already sent to the provider cannot be recalled.
-        let speculative = std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").as_deref() == Ok("1")
+        let speculative = std::env::var_os("SKY_BRIDGE_SPECULATIVE_ROUTING").is_none_or(|v| v == "1")
             && std::env::var("SKY_BRIDGE_PLAYBACK_GUARD").as_deref() != Ok("1");
         Self {
+            committed: Default::default(),
+            preview_input: Default::default(),
+            routing,
             target,
             undecided,
             preview: speculative.then(|| Mutex::new(None)),
         }
     }
 
-    /// Takes the early request for this final without waiting for it. One that was not sent yet or
-    /// has other text is cancelled. A job for another utterance stays.
+    /// Take only this final’s matching request. A job for another utterance stays.
     async fn take_preview(&self, utterance: u32, text: &str) -> Option<PreviewJob> {
         let mut slot = self.preview.as_ref()?.lock().await;
         if slot.as_ref()?.utterance() != utterance {
@@ -796,6 +807,15 @@ impl WeakSpeechHandler {
         }
         slot.take()?.for_final(text)
     }
+}
+
+/// Never guess where a revised prefix ends. A correction can be issued as a fresh instruction.
+fn clause_remainder<'a>(prefix: &str, transcript: &'a str) -> Option<&'a str> {
+    let separator = |c: char| c.is_whitespace() || ",.!?;:，。！？；：".contains(c);
+    let words = prefix.trim_end_matches(separator);
+    if words.is_empty() { return None; }
+    let tail = transcript.strip_prefix(words)?;
+    (tail.is_empty() || tail.starts_with(separator)).then(|| tail.trim_start_matches(separator))
 }
 
 #[async_trait]
@@ -836,10 +856,70 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
                 st.undecided_speech.clone(),
             )
         };
+        if self.committed.lock().await.contains_key(&utterance) {
+            return;
+        }
+        self.preview_input.store(orch.handle.input_epoch(), std::sync::atomic::Ordering::Relaxed);
         *slot = Some(PreviewJob::start(key, orch.cua.clone(), superseded));
     }
 
+    async fn on_natural_pause(&self, utterance: u32, epoch: u64) -> bool {
+        let Some(preview) = &self.preview else { return true };
+        let Some((key, action)) = preview.lock().await.as_ref().and_then(PreviewJob::early) else { return false };
+        if key.utterance != utterance || key.epoch != epoch || key.text.len() > MAX_PENDING_SPEECH_BYTES {
+            return true;
+        }
+        let Some(orch) = self.target.upgrade() else { return true };
+        let Ok(retained) = self.routing.try_lock() else { return true };
+        if *retained || self.undecided.capacity() != MAX_UNDECIDED_SPEECH { return true; }
+        let Ok(start) = orch.run_start.try_lock() else { return true };
+        let Ok(st) = orch.state.try_lock() else { return true };
+        let input = self.preview_input.load(std::sync::atomic::Ordering::Relaxed);
+        if st.closed || !st.session_ready || st.generation_epoch != epoch
+            || st.speech_epoch_floor > epoch || st.speech_order.0 >= utterance
+            || st.preview_key(utterance, epoch, &key.text) != key
+            || text_context::live_epoch(&orch.handle) != Some(input)
+        { return true; }
+        let Ok(mut committed) = self.committed.try_lock() else { return true };
+        committed.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(90));
+        if committed.len() >= MAX_UNDECIDED_SPEECH || committed.contains_key(&utterance) { return true; }
+        if action == EarlyAction::Pause {
+            if st.active_run.is_none() { return true; }
+            let fence = DecisionFence { epoch, stop_safe_transitions: st.stop_safe_transitions };
+            drop(st);
+            drop(start);
+            if orch.stop_work(fence, TrackedTaskLifecycle::Suspended).await {
+                committed.insert(utterance, (Instant::now(), key.text));
+            }
+            return true;
+        }
+        // No general planner or arbitrary command text here. A protected session waits for
+        // ordinary final routing and review. Never scroll into a running or suspended task.
+        if orch.guardian.is_some() || st.active_run.is_some() || st.hold.is_some()
+            || !st.queue.is_empty() || key.goal.is_some() { return true; }
+        let Some(frame) = orch.handle.latest_frame() else { return true };
+        if frame.received_at.elapsed() > Duration::from_millis(500) { return true; }
+        let mut turn = orch.handle.new_og_turn_streamer(frame.capture_ntp_ms);
+        let attempt = turn.dispatch_attempt();
+        let sent = tokio::time::timeout(Duration::from_millis(40),
+            turn.speech_scroll(action == EarlyAction::ScrollDown, input)).await;
+        if !attempt.started() && !matches!(sent, Ok(Ok(1))) { return true; }
+        // A timed-out write can already have reached the peer. Never replay that prefix.
+        committed.insert(utterance, (Instant::now(), key.text));
+        drop(st);
+        drop(start);
+        tokio::spawn(async move {
+            let receipt = turn.finish_with_timeout(Duration::from_secs(2)).await;
+            if !matches!(receipt, Ok(ref r) if r.ran_action && !r.uncertain_action && !r.was_interrupted) {
+                orch.report_refusal(("speech_scroll_uncertain", "Could not confirm the scroll. It will not be repeated.")).await;
+            }
+        });
+        true
+    }
+
     async fn on_preview_discard(&self, utterance: Option<u32>) {
+        // A global preview invalidation can leave older finals waiting on the helper.
+        if let Some(id) = utterance { self.committed.lock().await.remove(&id); }
         if let Some(preview) = &self.preview {
             let mut slot = preview.lock().await;
             if utterance.is_none() || slot.as_ref().map(PreviewJob::utterance) == utterance {
@@ -856,6 +936,22 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         text: String,
     ) {
         let arrived = Instant::now();
+        let prefix = self.committed.lock().await.remove(&utterance);
+        let text = if let Some((_, prefix)) = prefix {
+            self.take_preview(utterance, "").await;
+            match clause_remainder(&prefix, &text) {
+                Some("") => return,
+                Some(rest) => rest.to_owned(),
+                None => {
+                    if let Some(orch) = self.target.upgrade() {
+                        tokio::spawn(async move {
+                            orch.report_refusal(("speech_revision", "Recognition changed after an early action. Please repeat the correction.")).await;
+                        });
+                    }
+                    return;
+                }
+            }
+        } else { text };
         let preview = self.take_preview(utterance, &text).await;
         let Some(orch) = self.target.upgrade() else {
             return;
@@ -4556,6 +4652,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn committed_clause_is_not_replayed_with_the_continuation() {
+        let rest = clause_remainder("Scroll down", "Scroll down, then show me the date.");
+        assert_eq!(rest, Some("then show me the date."));
+    }
+
     fn handler_with_preview() -> WeakSpeechHandler {
         let key = PreviewKey {
             utterance: 7, epoch: 3, generation: 3, transitions: 0,
@@ -4569,6 +4671,9 @@ mod tests {
         // No session or provider is needed: a blank revision can only invalidate work.
         let job = PreviewJob::start(key, cua, CancellationToken::new());
         WeakSpeechHandler {
+            committed: Default::default(),
+            preview_input: Default::default(),
+            routing: Default::default(),
             target: Weak::new(),
             undecided: tokio::sync::mpsc::channel(1).0,
             preview: Some(Mutex::new(Some(job))),

@@ -230,6 +230,13 @@ impl OgTurnStreamer {
         self
     }
 
+    /// Bind a single hands-free viewport step to the physical input seen at planning time.
+    pub async fn speech_scroll(&mut self, down: bool, input_epoch: u64) -> Result<usize> {
+        anyhow::ensure!(self.handle.inner.last_held_modifiers.lock().await.is_empty(), "input held");
+        self.reviewed_input_epoch = Some(input_epoch);
+        self.push_delta(if down { "scroll 0,120\n" } else { "scroll 0,-120\n" }).await
+    }
+
     pub fn capture_ntp_ms(&self) -> i64 {
         self.capture_ntp_ms
     }
