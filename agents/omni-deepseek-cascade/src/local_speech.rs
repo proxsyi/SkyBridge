@@ -28,6 +28,10 @@ use tracing::{info, warn};
 const FRAME: usize = 320;
 const START_FRAMES: usize = 3;
 const END_FRAMES: usize = 40;
+/// 300 ms of quiet inside speech is a natural pause, well before the speech ends.
+const PAUSE_FRAMES: usize = 15;
+/// A pause found in audio older than this is no longer happening now.
+const MAX_PAUSE_LAG: Duration = Duration::from_millis(100);
 const PREROLL_SAMPLES: usize = 15 * FRAME;
 /// Longer speech is ignored, because acting on part of an instruction could be wrong.
 const MAX_SPEECH_FRAMES: usize = 3_000;
@@ -131,15 +135,17 @@ pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, ended: Instant, text: String);
 
     /// Optional incremental preview of a not-yet-final recognizer revision for
-    /// `utterance`, with the `epoch` its final would carry. Never an instruction:
-    /// it may be used to prepare routing, but the handler must not execute, queue
-    /// or otherwise act on this text. A recognizer that never emits previews
-    /// needs no override; the default does nothing.
+    /// `utterance`, with the `epoch` its final would carry. A preview alone never
+    /// authorizes action. A recognizer that never emits previews needs no override.
     async fn on_partial_preview(&self, _utterance: u32, _epoch: u64, _text: &str) {}
 
     /// An ignored final invalidates only its own preview. A gap, discard or
     /// helper failure invalidates all previews (`None`).
     async fn on_preview_discard(&self, _utterance: Option<u32>) {}
+
+    /// The speaker paused briefly inside `utterance`, which is still in progress.
+    /// Return false to check again while quiet audio continues. The final covers all speech.
+    async fn on_natural_pause(&self, _utterance: u32, _epoch: u64) -> bool { true }
 }
 
 /// One decoded event from a speech recognizer backend, independent of its wire
@@ -276,6 +282,11 @@ impl BackgroundTail {
     }
 }
 
+fn rms(samples: &[i16]) -> f32 {
+    let power = samples.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>();
+    (power / samples.len().max(1) as f32).sqrt()
+}
+
 /// Finds speech by comparing loudness with the recent background level.
 struct Segmenter {
     pending: Vec<i16>,
@@ -286,6 +297,8 @@ struct Segmenter {
     loud_frames: usize,
     onset_epoch: u64,
     quiet_frames: usize,
+    /// The current pause was already reported.
+    pause_reported: bool,
     speech_frames: usize,
     speaking: bool,
     /// Ignores the rest of a dropped sentence until the speaker pauses.
@@ -303,6 +316,7 @@ impl Segmenter {
             loud_frames: 0,
             onset_epoch: 0,
             quiet_frames: 0,
+            pause_reported: false,
             speech_frames: 0,
             speaking: false,
             muted: false,
@@ -320,6 +334,20 @@ impl Segmenter {
         let mid_sentence = self.speaking || self.muted || self.loud_frames > 0;
         self.reset();
         self.muted = mid_sentence;
+    }
+
+    fn is_loud(&self, rms: f32) -> bool {
+        rms > (self.floor * NOISE_RATIO).max(MIN_SPEECH_RMS)
+    }
+
+    /// True while speech is paused and that pause is unreported. A split frame that
+    /// already sounds like resumed speech counts against it.
+    fn unreported_pause(&self) -> bool {
+        self.speaking
+            && !self.muted
+            && !self.pause_reported
+            && self.quiet_frames >= PAUSE_FRAMES
+            && !self.is_loud(rms(&self.pending))
     }
 
     fn push(&mut self, samples: &[i16]) -> Vec<Segment> {
@@ -355,9 +383,8 @@ impl Segmenter {
     }
 
     fn push_frame(&mut self, frame: &[i16], epoch: u64, out: &mut Vec<Segment>) {
-        let power = frame.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / FRAME as f32;
-        let rms = power.sqrt();
-        let loud = rms > (self.floor * NOISE_RATIO).max(MIN_SPEECH_RMS);
+        let rms = rms(frame);
+        let loud = self.is_loud(rms);
         // Follow quieter sound quickly and louder sound slowly, so steady noise becomes background.
         self.floor = if rms < self.floor {
             self.floor * 0.8 + rms * 0.2
@@ -397,6 +424,7 @@ impl Segmenter {
         out.push(Segment::Audio(frame.to_vec(), self.onset_epoch));
         self.speech_frames += 1;
         self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
+        self.pause_reported &= !loud;
         if let Some(background) = self.tail.observe(rms) {
             // Keep the same noise from immediately starting another utterance.
             self.floor = self.floor.max(background * 0.5);
@@ -694,6 +722,15 @@ impl LocalSpeech {
             }
             if self.helper.is_none() {
                 break;
+            }
+        }
+        // Checked after the whole packet, so speech that already ended or resumed is not a pause.
+        if let Some(handler) = previews {
+            let live = self
+                .started
+                .is_some_and(|(id, _, onset)| id == self.id && onset == epoch);
+            if live && self.waiting.is_empty() && self.segmenter.unreported_pause() && queued.elapsed() <= MAX_PAUSE_LAG {
+                self.segmenter.pause_reported = handler.on_natural_pause(self.id, epoch).await;
             }
         }
     }
@@ -1288,6 +1325,56 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingHandler {
+        pauses: std::sync::Mutex<Vec<(u32, u64)>>,
+        finals: std::sync::Mutex<Vec<(u32, u64, String)>>,
+    }
+
+    #[async_trait]
+    impl SpokenInstructionHandler for RecordingHandler {
+        async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, _: Instant, text: String) {
+            self.finals.lock().unwrap().push((utterance, epoch, text));
+        }
+        async fn on_natural_pause(&self, utterance: u32, epoch: u64) -> bool {
+            let mut pauses = self.pauses.lock().unwrap();
+            pauses.push((utterance, epoch));
+            pauses.len() == 2
+        }
+    }
+
+    #[tokio::test]
+    async fn brief_pause_rechecks_until_handled_without_splitting_the_final() {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.helper = Some(Box::new(RecordingRecognizer(sent.clone())));
+        let handler = RecordingHandler::default();
+        let sound = |level: i16, frames: usize| vec![level; frames * FRAME];
+
+        let first = [sound(6_000, 20), sound(0, PAUSE_FRAMES - 1)].concat();
+        speech.audio(&first, Instant::now(), 7, Some(&handler)).await;
+        assert!(handler.pauses.lock().unwrap().is_empty(), "too short");
+        for frame in 1..=5 {
+            speech.audio(&sound(0, 1), Instant::now(), 7, Some(&handler)).await;
+            assert_eq!(handler.pauses.lock().unwrap().len(), frame.min(2));
+        }
+        assert!(sent.lock().unwrap().iter().all(|s| s.0 == 'a'), "still speaking");
+
+        let rest = [sound(6_000, 10), sound(0, END_FRAMES)].concat();
+        speech.audio(&rest, Instant::now(), 7, Some(&handler)).await;
+        let sent = sent.lock().unwrap().clone();
+        let ends: Vec<u32> = sent.iter().filter(|s| s.0 != 'a').map(|s| s.1).collect();
+        assert_eq!(ends, [1]);
+        assert!(sent.iter().all(|s| s.1 == 1));
+        let samples: usize = sent.iter().map(|s| s.2).sum();
+        assert_eq!(samples, (20 + PAUSE_FRAMES + 4 + 10 + END_FRAMES) * FRAME);
+        let text = "open the page and scroll down";
+        let event = RecognizerEvent::Final { id: 1, text: text.into() };
+        speech.deliver_event(event, &handler).await;
+        assert_eq!(*handler.finals.lock().unwrap(), [(1, 7, text.to_string())]);
+        assert_eq!(*handler.pauses.lock().unwrap(), [(1, 7), (1, 7)]);
     }
 
     #[tokio::test]
