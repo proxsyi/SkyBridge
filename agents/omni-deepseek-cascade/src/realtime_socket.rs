@@ -470,18 +470,31 @@ impl Session {
                 }
                 Ok(())
             }
-            Some(kind @ ("response.output_text.delta" | "response.output_text.done")) => {
-                let ends = kind == "response.output_text.done";
-                let field = if ends { "text" } else { "delta" };
+            Some(kind @ ("response.output_text.delta" | "response.output_text.done"
+                | "response.refusal.delta" | "response.refusal.done"
+                | "response.content_part.added" | "response.content_part.done")) => {
+                let refused = match kind {
+                    "response.refusal.delta" | "response.refusal.done" => true,
+                    "response.content_part.added" | "response.content_part.done" => {
+                        let part = &event["part"];
+                        if part["type"] != "refusal" && !rejected(part) && !rejected(&event) {
+                            return Ok(());
+                        }
+                        true
+                    }
+                    _ => rejected(&event),
+                };
                 let Some(tag) = self.owner(&event["response_id"]) else {
                     let id = valid_id(&event["response_id"]).ok_or(MALFORMED)?;
                     return if self.finished.iter().any(|old| old == id) { Ok(()) } else { Err(AMBIGUOUS) };
                 };
                 let entry = self.active.get_mut(&tag).ok_or(AMBIGUOUS)?;
                 if entry.events.is_none() { return Ok(()); }
-                if rejected(&event) {
+                if refused {
                     return self.fail(&tag, REJECTED);
                 }
+                let ends = kind == "response.output_text.done";
+                let field = if ends { "text" } else { "delta" };
                 let (Some(item), Some(id)) =
                     (valid_id(&event["item_id"]), valid_id(&event["event_id"]))
                 else {

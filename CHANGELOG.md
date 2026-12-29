@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Stop accepting commands for a Realtime response as soon as it emits a refusal event or refusal content part.
+
 - Retire previous command-format instructions on task replacement and report rejected finishes without implying another check occurred.
 
 - Process complete speech frames directly from incoming packets and retain at most one frame of scratch space between packets.
