@@ -227,8 +227,7 @@ impl Walk<'_> {
             };
             let role = role_of(&facts.role, &facts.subrole);
             if role == Some(Role::Input) {
-                // Batch error markers cannot distinguish unsupported attributes from timeouts.
-                // Resolve missing privacy signals explicitly before reading an editable value.
+                // Recheck protection immediately before reading editable values.
                 match optional_attribute(&node, "AXContainsProtectedContent") {
                     Some(None) => {}
                     Some(Some(value)) if flag(&value) == Some(false) => {}
@@ -301,7 +300,7 @@ impl Walk<'_> {
             }
             Cf::owned(out)?
         };
-        let values = items(&values);
+        let values = items(&values)?;
         // A missing attribute holds an error marker, which every reader below rejects by type.
         let [role, subrole, position, size, title, description, enabled, focused, protected] =
             values.as_slice()
@@ -312,19 +311,21 @@ impl Walk<'_> {
             (Some([x, y]), Some([width, height])) => Some(Rect::new(x, y, width, height)),
             _ => None,
         };
-        let label = [title, description]
-            .into_iter()
-            .filter_map(text_of)
-            .find(|text| !text.trim().is_empty())
+        let title = batch_optional(node, "AXTitle", title, text_of)?;
+        let description = batch_optional(node, "AXDescription", description, text_of)?;
+        let label = title
+            .filter(|s| !s.trim().is_empty())
+            .or(description)
             .unwrap_or_default();
         Some(Facts {
             role: text_of(role)?,
-            subrole: text_of(subrole).unwrap_or_default(),
+            subrole: batch_optional(node, "AXSubrole", subrole, text_of)?.unwrap_or_default(),
             frame,
             label,
             enabled: flag(enabled).unwrap_or(true),
             focused: flag(focused).unwrap_or(false),
-            protected: flag(protected).unwrap_or(false),
+            protected: batch_optional(node, "AXContainsProtectedContent", protected, flag)?
+                .unwrap_or(false),
         })
     }
 
@@ -338,7 +339,16 @@ impl Walk<'_> {
         let Some(region) = on_screen else {
             return;
         };
-        let exposed = role == Role::Opaque || self.exposed(node, region);
+        let exposed = match role {
+            Role::Opaque => true,
+            _ => match self.exposed(node, region) {
+                Some(visible) => visible,
+                None => {
+                    self.complete = false;
+                    return;
+                }
+            },
+        };
         let mut label = facts.label;
         let mut content = None;
         if exposed {
@@ -402,8 +412,7 @@ impl Walk<'_> {
         let children = match role {
             // All rows of a long table would be slow, and most are scrolled away.
             "AXTable" | "AXOutline" => list(node, "AXVisibleRows", MAX_CHILDREN),
-            "AXList" => list(node, "AXVisibleChildren", MAX_CHILDREN)
-                .or_else(|| list(node, "AXChildren", MAX_CHILDREN)),
+            "AXList" => list(node, "AXVisibleChildren", MAX_CHILDREN),
             _ => list(node, "AXChildren", MAX_CHILDREN),
         };
         let children = children.unwrap_or_else(|| {
@@ -416,10 +425,10 @@ impl Walk<'_> {
 
     /// Ask the system what is on top at several points. This sees every window that takes
     /// clicks, whoever owns it, and looks through transparent click-through overlays.
-    fn exposed(&self, node: &Cf, region: Rect) -> bool {
-        probe_points(region).into_iter().all(|(x, y)| {
+    fn exposed(&self, node: &Cf, region: Rect) -> Option<bool> {
+        for (x, y) in probe_points(region) {
             if self.out_of_time() {
-                return false;
+                return None;
             }
             let mut out = null();
             // SAFETY: `system` is live, and `out` receives a new reference on success.
@@ -431,16 +440,20 @@ impl Walk<'_> {
                     &mut out,
                 ) != 0
                 {
-                    return false;
+                    return None;
                 }
                 Cf::owned(out)
             };
-            let Some(hit) = hit else { return false };
+            let hit = hit?;
             // A popover can share both process and window with the covered node.
-            hit.same_as(node)
-                && process_of(&hit) == Some(self.front.scope.process)
-                && copy(&hit, "AXWindow").is_some_and(|w| w.same_as(&self.front.window))
-        })
+            if !hit.same_as(node)
+                || process_of(&hit)? != self.front.scope.process
+                || !copy(&hit, "AXWindow")?.same_as(&self.front.window)
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 }
 
@@ -528,14 +541,28 @@ fn list(element: &Cf, attribute: &str, limit: isize) -> Option<Vec<Cf>> {
     let values = unsafe {
         match AXUIElementCopyAttributeValues(element.0, name.0, 0, limit, &mut out) {
             0 => Cf::owned(out)?,
+            AX_NO_VALUE => return Some(Vec::new()),
             // Some apps reject index zero of an empty list instead of returning no value.
-            AX_NO_VALUE | AX_ILLEGAL_ARGUMENT => return Some(Vec::new()),
+            AX_ILLEGAL_ARGUMENT => {
+                let mut count = -1;
+                return (AXUIElementGetAttributeValueCount(element.0, name.0, &mut count) == 0
+                    && count == 0)
+                    .then(Vec::new);
+            }
+            AX_ATTRIBUTE_UNSUPPORTED if attribute == "AXVisibleChildren" => {
+                return list(element, "AXChildren", limit);
+            }
             // Leaf elements do not have this attribute at all.
             AX_ATTRIBUTE_UNSUPPORTED if attribute == "AXChildren" => return Some(Vec::new()),
             _ => return None,
         }
     };
-    Some(items(&values))
+    let children = items(&values)?;
+    // SAFETY: each retained item is a live CF object. Reject non-elements before AX calls.
+    children
+        .iter()
+        .all(|child| unsafe { CFGetTypeID(child.0) == AXUIElementGetTypeID() })
+        .then_some(children)
 }
 
 fn process_of(element: &Cf) -> Option<i32> {
@@ -625,15 +652,15 @@ fn strings(texts: &[&str]) -> Option<Cf> {
 }
 
 /// The entries of an array, or none if it is something else.
-fn items(array: &Cf) -> Vec<Cf> {
+fn items(array: &Cf) -> Option<Vec<Cf>> {
     // SAFETY: the type is checked first, indexes stay in range, and every entry is retained
     // before the array can go away.
     unsafe {
         if CFGetTypeID(array.0) != CFArrayGetTypeID() {
-            return Vec::new();
+            return None;
         }
         (0..CFArrayGetCount(array.0))
-            .filter_map(|index| {
+            .map(|index| {
                 let item = CFArrayGetValueAtIndex(array.0, index);
                 (!item.is_null()).then(|| Cf(CFRetain(item)))
             })
@@ -677,6 +704,38 @@ fn number(value: &Cf) -> Option<f64> {
             && CFNumberGetValue(value.0, CF_NUMBER_FLOAT64, (&mut number as *mut f64).cast()) != 0
     };
     read.then_some(number)
+}
+
+// A missing optional attribute is harmless. A timeout or malformed value can hide
+// a sensitivity cue. Only retry an ambiguous null placeholder, not a failed read.
+fn batch_optional<T>(
+    node: &Cf,
+    name: &str,
+    value: &Cf,
+    decode: fn(&Cf) -> Option<T>,
+) -> Option<Option<T>> {
+    if let Some(decoded) = decode(value) {
+        return Some(Some(decoded));
+    }
+    let mut error = 0_i32;
+    // SAFETY: check the CF and AX types before reading the signed 32-bit AXError.
+    unsafe {
+        let kind = CFGetTypeID(value.0);
+        if kind == CFNullGetTypeID() {
+            return match optional_attribute(node, name)? {
+                Some(single) => decode(&single).map(Some),
+                None => Some(None),
+            };
+        }
+        if kind == AXValueGetTypeID()
+            && AXValueGetType(value.0) == AX_ERROR
+            && AXValueGetValue(value.0, AX_ERROR, (&mut error as *mut i32).cast()) != 0
+            && matches!(error, AX_ATTRIBUTE_UNSUPPORTED | AX_NO_VALUE)
+        {
+            return Some(None);
+        }
+    }
+    None
 }
 
 fn flag(value: &Cf) -> Option<bool> {
@@ -727,6 +786,7 @@ mod ffi {
     pub const AX_POINT: u32 = 1;
     pub const AX_SIZE: u32 = 2;
     pub const AX_RANGE: u32 = 4;
+    pub const AX_ERROR: u32 = 5;
     pub const AX_ILLEGAL_ARGUMENT: i32 = -25201;
     pub const AX_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
     pub const AX_NO_VALUE: i32 = -25212;
@@ -742,6 +802,8 @@ mod ffi {
         pub fn AXUIElementGetPid(element: Ref, process: *mut i32) -> i32;
         pub fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
         pub fn AXUIElementCopyAttributeValue(element: Ref, name: Ref, value: *mut Ref) -> i32;
+        pub fn AXUIElementGetAttributeValueCount(element: Ref, name: Ref, count: *mut isize)
+            -> i32;
         pub fn AXUIElementCopyAttributeValues(
             element: Ref,
             name: Ref,
@@ -801,6 +863,7 @@ mod ffi {
         pub fn CFRelease(value: Ref);
         pub fn CFEqual(a: Ref, b: Ref) -> u8;
         pub fn CFHash(value: Ref) -> usize;
+        pub fn CFNullGetTypeID() -> usize;
         pub fn CFGetTypeID(value: Ref) -> usize;
         pub fn CFArrayGetTypeID() -> usize;
         pub fn CFArrayGetCount(array: Ref) -> isize;
