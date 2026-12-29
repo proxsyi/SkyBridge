@@ -672,6 +672,15 @@ mod tests {
     /// video for a while. The retired screen must not be sent, and the task must wait for a new one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn realtime_resample_after_video_gap() {
+        realtime_video_gap(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn realtime_video_loss_releases_drag() {
+        realtime_video_gap(true).await;
+    }
+
+    async fn realtime_video_gap(drag: bool) {
         use crate::config::CliArgs;
         use crate::realtime_tests::{created, delta, done, next_event, send};
         use clap::Parser;
@@ -724,7 +733,7 @@ mod tests {
             .await
             .unwrap();
         until("first frame", || handle.latest_frame_unfiltered().is_some()).await;
-        sim.send_text_prompt("Press F1").await.unwrap();
+        sim.send_text_prompt(if drag { "Start a drag" } else { "Press F1" }).await.unwrap();
 
         // Hold the WebSocket upgrade until the sampled frame has been retired.
         let (stream, _) = tokio::time::timeout(Duration::from_secs(5), provider.accept())
@@ -732,6 +741,51 @@ mod tests {
             .expect("the agent never connected")
             .unwrap();
         until("first sample", || stage_count("cua_turn_start") == 1).await;
+        if drag {
+            use sky_bridge_protocol::CommandPayload;
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), next_event(&mut socket, &provider))
+                .await.unwrap();
+            let tag = request["event_id"].as_str().unwrap();
+            send(&mut socket, created("drag", tag)).await;
+            send(&mut socket, delta("drag", "drag left\n")).await;
+            // Retire the only picture after the press, before the next sample.
+            until("drag started", || executor.updates.try_lock().is_ok_and(|updates| {
+                updates.iter().any(|(_, update)| matches!(update, CommandUpdate::Ready {
+                    command: CommandPayload::Hold { .. } | CommandPayload::Drag { .. }, ..
+                }))
+            })).await;
+            sim.send_input_nack().await.unwrap();
+            until("frame retired", || handle.min_fresh_ntp_ms() > retired).await;
+            send(&mut socket, done("drag", tag, "completed", "drag left\n")).await;
+            until("task failed", || !task_ends(&events(), 1).is_empty()).await;
+            assert_eq!(task_ends(&events(), 1), ["cua_task_failed no_screen_frame"]);
+            assert_eq!(stage_count("cua_turn_start"), 1);
+            // The lifecycle log is local. Check ordering on the wire, not callback timing.
+            let releases = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut rx = sim.server_events_rx.lock().await;
+                let mut count = 0;
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        ServerWireEvent::ComputerCommands { updates, .. } => {
+                            count += updates.iter().filter(|update| matches!(update,
+                                CommandUpdate::Ready { command: CommandPayload::Release {}, .. }
+                            )).count();
+                        }
+                        ServerWireEvent::Error { error } => {
+                            assert_eq!(error.code.as_deref(), Some("no_screen_frame"));
+                            return count;
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("closed before failure");
+            }).await.unwrap();
+            assert_eq!(releases, 1, "drag must be released before failure");
+            let _ = sim.close().await;
+            server_task.abort();
+            return;
+        }
         sim.send_input_nack().await.unwrap();
         until("frame retired", || handle.min_fresh_ntp_ms() > retired).await;
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();

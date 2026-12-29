@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Request release of held input before reporting a terminal screen sampling error between turns.
+
 - Give the playback guard priority over early routing so a discarded utterance cannot send speculative text to the model. Guarded speech now waits for final recognition.
 
 - Report the selected Realtime adapter in capability status even before the first model check.
