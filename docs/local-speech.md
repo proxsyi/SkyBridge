@@ -32,7 +32,7 @@ Each stdout line contains one JSON object. The helper reports readiness with `{"
 - `{"id":7,"preview":"current words"}` replaces the preceding preview for that utterance. This optional update cannot start, steer, stop or queue a task, and is never used to plan actions. It stays local unless early routing is on.
 - `{"id":7,"text":"final transcript"}` is the only executable form. The bridge accepts it once, after speech ends, for a recent pending utterance. Extra fields are rejected, even `"final":true`. Existing final-only helpers remain compatible.
 
-The selected primary model routes each accepted final transcript in a separate text-only request, unless early routing already has a matching label. This includes stop requests and anything the microphone picked up as background speech. The request includes up to 1,000 characters of the active or held goal, the hold flag and queue size. It adds latency and may cost tokens. No second model or local phrase list is used. Typed prompts bypass routing.
+The selected primary model routes each accepted final transcript in a separate text-only request, unless early routing already sent a matching one. This includes stop requests and anything the microphone picked up as background speech. The request includes up to 1,000 characters of the active or held goal, the hold flag and queue size. It adds latency and may cost tokens. No second model or local phrase list is used. Typed prompts bypass routing.
 
 The reply must be a single complete label. It cannot execute desktop commands. A new instruction starts or replaces a task with the original transcript. A correction changes only the method, not the goal or its permissions.
 
@@ -48,7 +48,19 @@ When a preview has not changed for 300 ms, the bridge sends its text to the sele
 - **Cost:** revisions can cause extra requests, which may be paid, even if their labels are never used.
 - **Safety:** nothing happens before the final transcript is accepted. An early request only yields a routing label; it never plans or runs an action.
 
-The label is reused only if it is ready, the final text matches the preview exactly, the task, goal, hold and queue state is unchanged, and no more than four seconds have passed since the early request started. Otherwise the label is discarded and the final transcript is routed as usual.
+The label is used only if the final text matches the preview exactly, the task, goal, hold and queue state is unchanged, and no more than four seconds have passed since the early request started, counting the 300 ms. If a matching request is still running when the final arrives, the bridge waits for it instead of sending the same request again. In every other case the early request is cancelled and the final transcript is routed as usual.
+
+The bridge waits at most one second from the final transcript for an unfinished request, reserving the remaining four seconds for normal routing if it stalls. Time spent in the queue counts toward both deadlines. Use the app's own controls for an immediate stop.
+
+### Why nothing runs mid-sentence
+
+An action needs proof that the speaker finished an instruction and will not change it. Nothing the bridge receives while you speak proves that:
+
+- Previews can be revised. When the recognizer marks part of a preview as final, it settles those words, not whether the instruction is complete. The second pass can still change them.
+- A routing label is a model's prediction.
+- Pauses, punctuation and timeouts do not show intent.
+
+Acting on a clause while you keep talking would need an explicit commit from you or the app, such as a push-to-talk release or a confirm control, tied to one utterance and the exact words it covers. The bridge receives no such signal today. Until then, each instruction waits for its final transcript. That still relies on a pause to end the utterance and on the model's label, so it can also [split a sentence](#saved-loopback-profiles). Later speech can [steer](#helper-replies), pause or replace the running task.
 
 ## Pause, continue and queue
 

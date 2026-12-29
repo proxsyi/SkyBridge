@@ -2,7 +2,7 @@ use crate::cua_client::{CuaClient, CuaDeltaSink, CuaFrameInput, CuaStreamOutcome
 use async_trait::async_trait;
 use serde_json::json;
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Routing decision for one accepted final transcript.
@@ -181,27 +181,24 @@ pub(crate) struct PreviewKey {
     pub(crate) queued: usize,
 }
 
-/// A decision made before the final transcript. It is only a guess until `matching` accepts it.
-pub(crate) struct PreparedIntent {
-    pub(crate) key: PreviewKey,
-    pub(crate) intent: SpokenIntent,
-    /// When the preview started, before its debounce.
-    pub(crate) started: Instant,
+/// How far an early request got. The channel closes without `Decided` if it failed.
+#[derive(Clone, Copy)]
+enum PreviewProgress {
+    /// Waiting for the draft to stop changing. Nothing was sent.
+    Settling,
+    Routing,
+    Decided(SpokenIntent),
 }
 
-impl PreparedIntent {
-    /// The decision, if nothing it depended on has changed and it is recent enough.
-    pub(crate) fn matching(&self, key: &PreviewKey) -> Option<SpokenIntent> {
-        (self.key == *key && self.started.elapsed() <= PREVIEW_MAX_AGE).then_some(self.intent)
-    }
-}
-
-/// Routes a draft transcript in the background. It only decides and never acts. Dropping it
-/// cancels its own request, not the parent token.
+/// Routes a draft transcript in the background. It only decides and never acts, and its decision
+/// is only a guess until a final transcript asks for it. Dropping it cancels its own request, not
+/// the parent token.
 pub(crate) struct PreviewJob {
-    utterance: u32,
+    key: PreviewKey,
+    /// Before the debounce.
+    started: Instant,
     cancel: CancellationToken,
-    result: oneshot::Receiver<PreparedIntent>,
+    progress: watch::Receiver<PreviewProgress>,
 }
 
 impl PreviewJob {
@@ -209,10 +206,10 @@ impl PreviewJob {
     pub(crate) fn start(key: PreviewKey, cua: CuaClient, parent: CancellationToken) -> Self {
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + PREVIEW_MAX_AGE;
-        let utterance = key.utterance;
+        let draft = key.clone();
         let cancel = parent.child_token();
         let child = cancel.clone();
-        let (send, result) = oneshot::channel();
+        let (report, progress) = watch::channel(PreviewProgress::Settling);
         tokio::spawn(async move {
             let decision = async {
                 tokio::select! {
@@ -223,29 +220,60 @@ impl PreviewJob {
                 if child.is_cancelled() {
                     return None;
                 }
+                report.send_replace(PreviewProgress::Routing);
                 let input = SpokenIntentInput {
-                    transcript: &key.text,
-                    active_goal: key.goal.as_deref(),
-                    held: key.held,
-                    queued: key.queued,
+                    transcript: &draft.text,
+                    active_goal: draft.goal.as_deref(),
+                    held: draft.held,
+                    queued: draft.queued,
                 };
                 route_with_primary_model(&cua, input, child.clone()).await.ok()
             };
-            // Without a decision the sender is dropped, and `ready` returns `None`.
             if let Ok(Some(intent)) = tokio::time::timeout_at(deadline, decision).await {
-                let _ = send.send(PreparedIntent { key, intent, started });
+                report.send_replace(PreviewProgress::Decided(intent));
             }
         });
-        Self { utterance, cancel, result }
+        Self { key, started, cancel, progress }
     }
 
     pub(crate) fn utterance(&self) -> u32 {
-        self.utterance
+        self.key.utterance
     }
 
-    /// Takes the decision without waiting. A preview that is still running is cancelled.
-    pub(crate) fn ready(mut self) -> Option<PreparedIntent> {
-        self.result.try_recv().ok()
+    /// Keeps a request that was already sent for exactly this final text. Any other is cancelled:
+    /// a draft that is still settling would only delay the final.
+    pub(crate) fn for_final(self, text: &str) -> Option<Self> {
+        let sent = !matches!(*self.progress.borrow(), PreviewProgress::Settling);
+        (sent && self.key.text == text).then_some(self)
+    }
+
+    /// Whether the request asked what a final in state `key` would ask, and is recent enough.
+    fn answers(&self, key: &PreviewKey) -> bool {
+        self.key == *key && self.started.elapsed() <= PREVIEW_MAX_AGE
+    }
+
+    /// The decision for a final in state `key`, waiting for a request that is still running. That
+    /// wait ends by `PREVIEW_MAX_AGE`. On `None` the request is cancelled, so ask again.
+    pub(crate) async fn decision(&self, key: &PreviewKey) -> Option<SpokenIntent> {
+        let mut progress = self.progress.clone();
+        if self.answers(key) {
+            // Fails once the request has ended without a decision.
+            let _ = progress
+                .wait_for(|progress| matches!(progress, PreviewProgress::Decided(_)))
+                .await;
+        }
+        let latest = *progress.borrow();
+        match latest {
+            PreviewProgress::Decided(intent) if self.answers(key) => Some(intent),
+            _ => {
+                self.cancel();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancel.cancel();
     }
 }
 
@@ -262,6 +290,51 @@ mod tests {
     use axum::{routing::post, Json, Router};
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
+
+    /// A request still running when the final arrives decides only that exact final, in the state
+    /// it was asked about. Otherwise it is cancelled and decides nothing.
+    #[tokio::test]
+    async fn a_running_preview_decides_only_an_unchanged_final() {
+        let key = |text: &str, generation| PreviewKey {
+            utterance: 7,
+            epoch: 3,
+            generation,
+            transitions: 0,
+            text: text.to_owned(),
+            goal: None,
+            held: false,
+            queued: 0,
+        };
+        for (heard, generation, expected) in [
+            ("draft", 3, Some(SpokenIntent::Instruction)),
+            ("draft nothing", 3, None),
+            ("draft", 4, None),
+        ] {
+            let (report, progress) = watch::channel(PreviewProgress::Routing);
+            let cancel = CancellationToken::new();
+            let job = PreviewJob {
+                key: key("draft", 3),
+                started: Instant::now(),
+                cancel: cancel.clone(),
+                progress,
+            };
+            let now = key(heard, generation);
+            let decision = async {
+                let Some(job) = job.for_final(heard) else {
+                    return (None, cancel.is_cancelled());
+                };
+                let intent = job.decision(&now).await;
+                (intent, cancel.is_cancelled())
+            };
+            // Polled second, so the reply comes after the final began to wait for it.
+            let reply = async {
+                report.send_replace(PreviewProgress::Decided(SpokenIntent::Instruction));
+            };
+            let ((intent, cancelled), ()) = tokio::join!(decision, reply);
+            assert_eq!(intent, expected, "{heard:?} {generation}");
+            assert_eq!(cancelled, expected.is_none(), "{heard:?} {generation}");
+        }
+    }
 
     /// The wire contract: a text-only request to the selected model without thinking, and a
     /// decision only from one exact label in a reply that ended normally.
