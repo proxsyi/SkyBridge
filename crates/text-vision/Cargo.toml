@@ -1,0 +1,15 @@
+[package]
+name = "text-vision"
+# Nothing is inherited from a workspace, so this directory also builds on its own.
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+publish = false
+description = "Concise, fresh and redacted text context for the visible window of an explicitly authorized macOS app"
+
+[lib]
+name = "text_vision"
+path = "src/lib.rs"
+
+[dependencies]

@@ -1129,7 +1129,8 @@ impl CuaConversationHistory {
             height: frame.height,
             capture_ntp_ms: frame.capture_ntp_ms,
             user_prompt_text,
-            image_data_url: Some(image_data_url),
+            // Empty when no picture was sent. Providers reject an image part without data.
+            image_data_url: Some(image_data_url).filter(|url| !url.is_empty()),
             assistant_commands: cleaned_assistant,
             compact_commands,
             execution_outcome: execution_outcome.into(),

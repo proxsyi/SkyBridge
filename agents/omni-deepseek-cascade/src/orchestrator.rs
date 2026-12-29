@@ -12,6 +12,7 @@ use crate::spoken_intent::{
     route_with_pending, PreparedIntent, PreviewJob, PreviewKey, SpokenIntent,
     SpokenIntentClassifier, SpokenIntentInput,
 };
+use crate::text_context::{self, TextTurns};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use sky_bridge_protocol::{
@@ -63,6 +64,7 @@ pub struct CascadeOrchestratorBackend {
     outcome_verifier: Arc<dyn OutcomeVerifier>,
     verifier_attached: bool,
     guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
+    text_vision: Option<Arc<dyn text_vision::Source>>,
 }
 
 impl CascadeOrchestratorBackend {
@@ -83,6 +85,7 @@ impl CascadeOrchestratorBackend {
             outcome_verifier: Arc::new(NoopOutcomeVerifier),
             verifier_attached: false,
             guardian_confirm: None,
+            text_vision: None,
         })
     }
 
@@ -135,6 +138,15 @@ impl CascadeOrchestratorBackend {
         self
     }
 
+    /// Add on-screen text from an explicitly authorized app to the live model request, and leave
+    /// out the screenshot where the text is enough. Attach only for a verified client on this
+    /// same desktop. The source is read only while a task runs.
+    #[must_use]
+    pub fn with_text_vision(mut self, source: Arc<dyn text_vision::Source>) -> Self {
+        self.text_vision = Some(source);
+        self
+    }
+
     /// Require confirmation before planner-driven completion in new sessions.
     /// Any other answer fails the task, including `Skipped` and a timeout.
     #[must_use]
@@ -180,6 +192,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             self.local_checks.clone(),
             self.verifier_attached.then(|| self.outcome_verifier.clone()),
             self.guardian_confirm.clone(),
+            self.text_vision.clone(),
         )?;
         info!(
             stage = "session_initialized",
@@ -629,6 +642,8 @@ pub struct SessionOrchestrator {
     local_checks: Option<LocalChecks>,
     /// Set only when a verifier was explicitly attached.
     outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
+    /// Set only when a source was explicitly attached.
+    text_vision: Option<Arc<dyn text_vision::Source>>,
     // A replacement must not start dispatching while steering stops the prior run.
     run_start: Mutex<()>,
     state: Mutex<OrchestratorState>,
@@ -837,6 +852,7 @@ impl SessionOrchestrator {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -851,6 +867,7 @@ impl SessionOrchestrator {
         local_checks: Option<LocalChecks>,
         outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
         guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
+        text_vision: Option<Arc<dyn text_vision::Source>>,
     ) -> Result<Arc<Self>> {
         let initial_bootstrap = offer
             .input
@@ -898,6 +915,7 @@ impl SessionOrchestrator {
             spoken_intent,
             local_checks,
             outcome_verifier,
+            text_vision,
             speech: speech_helper.map(|helper| {
                 let handler = WeakSpeechHandler::spawn(target.clone());
                 LocalSpeechClient::spawn(session_id, helper, Arc::new(handler))
@@ -1397,7 +1415,7 @@ impl SessionOrchestrator {
     ) -> std::result::Result<(), RunFailure> {
         // Resolve before sampling, outside both the state lock and the retry loop.
         // A replacement run has its own epoch; steering shares the original future.
-        let (local_task, focus, steered) = {
+        let (local_task, focus, steered, goal) = {
             let st = self.state.lock().await;
             if st.generation_epoch != epoch {
                 return Ok(());
@@ -1409,6 +1427,7 @@ impl SessionOrchestrator {
                 task.local_task.clone(),
                 task.focus,
                 task.method.is_some() || task.resumed,
+                task.goal.clone(),
             )
         };
         if let Some(target) = focus {
@@ -1467,10 +1486,19 @@ impl SessionOrchestrator {
         // after resume or steering the startup window, not every subsequent turn.
         let mut restarting = steered;
         let mut previous_cleanup = None;
+        // Reads the desktop from here until this run ends, and never between tasks.
+        let mut text_turns = self
+            .text_vision
+            .clone()
+            .and_then(|source| TextTurns::start(source, &self.handle));
 
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
+            }
+            // Read the screen text while the sampler waits for a frame.
+            if let Some(turns) = &text_turns {
+                turns.refresh();
             }
 
             let (task_id, prev_turn_ntp_ms, action_fence_ntp_ms, turn_index, policy, prefix_job) = {
@@ -1630,8 +1658,22 @@ impl SessionOrchestrator {
                 jpeg_bytes: sampled.jpeg_bytes,
             };
 
+            let text_context = match &text_turns {
+                Some(turns) => {
+                    let frame = (cua_frame.width, cua_frame.height);
+                    let extent = match self.config.resolved_coord_space() {
+                        ResolvedCoordSpace::Pixels => frame,
+                        ResolvedCoordSpace::Norm1000 => (1000, 1000),
+                    };
+                    turns
+                        .take(&goal, text_vision::Viewport { frame, extent }, &cancel)
+                        .await
+                }
+                None => None,
+            };
+
             let capture = sampled.frame.capture_ntp_ms;
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, messages, request_build_elapsed, mut streamer) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, mut data_url, mut messages, request_build_elapsed, mut streamer) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -1708,11 +1750,29 @@ impl SessionOrchestrator {
             };
             turn_log.request_build = Some(request_build_elapsed);
 
+            // A retry and ordered dictation always keep the screenshot.
+            let text_only = failed_requests == 0
+                && policy.dictation_hint().is_none()
+                && matches!((&text_turns, &text_context), (Some(turns), Some(context))
+                    if turns.may_skip_screenshot(context));
+            if text_only {
+                text_context::drop_screenshot(&mut messages);
+                data_url = String::new();
+            }
+
             let turn_started_unix_ms = unix_now_ms();
             let trace_req_body = self.tracer.as_ref().map(|_| {
+                let mut recorded = messages.clone();
+                if text_context.is_some() {
+                    text_context::attach(&mut recorded, text_context::WITHHELD);
+                }
                 self.cua
-                    .build_request_body_with_thinking(messages.clone(), turn_enable_thinking)
+                    .build_request_body_with_thinking(recorded, turn_enable_thinking)
             });
+            // Added last, so the text reaches the live request but not the trace or the history.
+            if let Some(context) = &text_context {
+                text_context::attach(&mut messages, &text_context::live_text(context, text_only));
+            }
 
             info!(
                 stage = "cua_turn_start",
@@ -1727,6 +1787,8 @@ impl SessionOrchestrator {
                 wait_fresh_ms = round2(sampled.wait_fresh_ms),
                 settle_ms = round2(sampled.settle_ms),
                 capture_ntp_ms = cua_frame.capture_ntp_ms,
+                text_vision = text_context.is_some(),
+                text_only,
                 "starting visual CUA turn"
             );
 
@@ -1795,7 +1857,12 @@ impl SessionOrchestrator {
                     if let (Some(tracer), Some(req_body)) =
                         (self.tracer.as_ref(), trace_req_body)
                     {
-                        let scrubbed_err = self.config.redact(&err.to_string());
+                        let scrubbed_err = if text_context.is_some() {
+                            // A provider error may repeat the request, and with it the screen text.
+                            "details withheld because text vision was attached".to_owned()
+                        } else {
+                            self.config.redact(&err.to_string())
+                        };
                         // The viewer marks a session as failed if any status starts with `error`.
                         let status = if retry_wait.is_some() {
                             "retried"
@@ -1870,6 +1937,9 @@ impl SessionOrchestrator {
             };
             failed_requests = 0;
             retry_after_ntp_ms = None;
+            if let (Some(turns), Some(context)) = (&text_turns, &text_context) {
+                turns.delivered(context);
+            }
 
             let (raw_content, telemetry) = match stream_outcome {
                 CuaStreamOutcome::Cancelled {
@@ -1949,6 +2019,7 @@ impl SessionOrchestrator {
             if delta_sink.filter.rejected || !og_parse_errors.is_empty() {
                 policy.revoke_submission();
             }
+            let feedback = streamer.dispatch_attempt();
             let summary = match streamer.finish().await {
                 Ok(summary) => summary,
                 Err(err) => {
@@ -1957,6 +2028,22 @@ impl SessionOrchestrator {
                     return Err(("command_send_failed", err));
                 }
             };
+            let needs_picture = text_turns.is_some() && feedback.needs_visual_feedback();
+            let render_margin_ms = if needs_picture {
+                MAX_RENDER_MARGIN_MS
+            } else {
+                post_action_render_margin_ms(&raw_content)
+            };
+            if let Some(turns) = text_turns.as_mut() {
+                let clean = summary.ran_action
+                    && !summary.skipped_or_failed_action
+                    && !summary.was_interrupted
+                    && !telemetry.reply_cut_off
+                    && og_parse_errors.is_empty()
+                    && !needs_picture;
+                let settle = render_margin_ms.max(0) as u64;
+                turns.acted(Duration::from_millis(settle), text_only, clean);
+            }
             if summary.uncertain_action {
                 // Stop before the planner can reinterpret a missing success as permission to retry.
                 turn_log.outcome = "failed";
@@ -2009,7 +2096,7 @@ impl SessionOrchestrator {
                         latest_ntp_ms,
                         mac_ntp_offset_ms,
                         unix_now_ms() as i64,
-                        post_action_render_margin_ms(&raw_content),
+                        render_margin_ms,
                     );
                     task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(fence));
                 }
@@ -2400,7 +2487,6 @@ impl SessionOrchestrator {
                 .latest_frame_unfiltered()
                 .map(|f| f.capture_ntp_ms)
                 .unwrap_or(cua_frame.capture_ntp_ms);
-            let render_margin_ms = post_action_render_margin_ms(&raw_content);
             let exec_done_unix_ms = unix_now_ms() as i64;
             {
                 let mut st = self.state.lock().await;

@@ -130,6 +130,10 @@ pub(crate) struct Profile<'a> {
 mod activation;
 
 #[cfg(target_os = "macos")]
+#[path = "screen_text.rs"]
+mod screen_text;
+
+#[cfg(target_os = "macos")]
 fn frontmost() -> Option<(String, String)> {
     unsafe extern "C" {
         fn sky_frontmost(name: *mut u8, bundle: *mut u8, capacity: usize) -> bool;
@@ -319,6 +323,11 @@ impl<'a> Profile<'a> {
                 if activation::authorized(peer).await {
                     let agent = agent
                         .with_app_activation(Arc::new(activation::Desktop(generation.clone())));
+                    // The verified client shows this same desktop, so its text may be read here.
+                    let agent = match screen_text::requested(self.base, &generation) {
+                        Some(source) => agent.with_text_vision(source),
+                        None => agent,
+                    };
                     // Only the verified local client may ask the person here.
                     if crate::guardian_prompt::requested() {
                         agent.with_guardian_confirm_resolver(Arc::new(

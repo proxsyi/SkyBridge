@@ -15,6 +15,7 @@ mod realtime_wire;
 mod realtime_tests;
 mod resource_log;
 pub mod spoken_intent;
+mod text_context;
 
 use crate::config::AgentServerConfig;
 use crate::orchestrator::CascadeOrchestratorBackend;

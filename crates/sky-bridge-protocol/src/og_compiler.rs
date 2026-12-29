@@ -51,11 +51,16 @@ pub struct OgTurnSummary {
 /// A write may reach the peer even when its future fails or is dropped.
 /// This signal prevents replay; it is not delivery or execution evidence.
 #[derive(Clone, Debug, Default)]
-pub struct DispatchAttempt(Arc<OnceLock<()>>);
+pub struct DispatchAttempt(Arc<OnceLock<()>>, Arc<OnceLock<()>>);
 
 impl DispatchAttempt {
     pub fn started(&self) -> bool {
         self.0.get().is_some()
+    }
+
+    /// The turn attempted keyboard input or requested a fresh visual inspection.
+    pub fn needs_visual_feedback(&self) -> bool {
+        self.1.get().is_some()
     }
 
     pub(crate) fn mark_started(&self) {
@@ -258,6 +263,16 @@ impl OgTurnStreamer {
         let wait = matches!(dispatch, Dispatch::Ready | Dispatch::FinishTyping);
         let times = (!matches!(dispatch, Dispatch::PartialTyping)).then(|| self.command_times());
         let continuation = matches!(dispatch, Dispatch::PartialTyping | Dispatch::FinishTyping);
+        // Inspect the compiled payload, not its spelling (including JSON and typing aliases).
+        if continuation || updates.iter().any(|update| matches!(update,
+            CommandUpdate::Ready {
+                command: CommandPayload::Text { .. } | CommandPayload::Inspect {}
+                    | CommandPayload::Press { .. } | CommandPayload::Hold { .. }
+                    | CommandPayload::Hotkey { .. }, ..
+            }
+        )) {
+            let _ = self.attempt.1.set(());
+        }
         let submission = self
             .target
             .as_ref()
