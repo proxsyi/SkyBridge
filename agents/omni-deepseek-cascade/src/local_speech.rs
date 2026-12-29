@@ -325,24 +325,31 @@ impl Segmenter {
         self.push_for_epoch(samples, 0)
     }
 
-    fn push_for_epoch(&mut self, samples: &[i16], epoch: u64) -> Vec<Segment> {
-        // A VAD frame can straddle packets. Its first samples determine the run.
-        let first_epoch = if self.pending.is_empty() {
-            epoch
-        } else {
-            self.pending_epoch
-        };
-        self.pending.extend_from_slice(samples);
-        let whole = self.pending.len() / FRAME * FRAME;
-        let ready: Vec<i16> = self.pending.drain(..whole).collect();
-        // These samples follow every whole frame, so a reset in the loop must not drop them.
-        let rest = std::mem::take(&mut self.pending);
+    fn push_for_epoch(&mut self, mut samples: &[i16], epoch: u64) -> Vec<Segment> {
         let mut out = Vec::new();
-        for (i, frame) in ready.chunks_exact(FRAME).enumerate() {
-            self.push_frame(frame, if i == 0 { first_epoch } else { epoch }, &mut out);
+        // Only a split frame needs scratch space. Keep it outside push_frame's resets.
+        let mut pending = std::mem::take(&mut self.pending);
+        if !pending.is_empty() {
+            let take = (FRAME - pending.len()).min(samples.len());
+            pending.extend_from_slice(&samples[..take]);
+            if pending.len() < FRAME {
+                self.pending = pending;
+                return out;
+            }
+            self.push_frame(&pending, self.pending_epoch, &mut out);
+            pending.clear();
+            samples = &samples[take..];
         }
-        self.pending = rest;
-        self.pending_epoch = if whole == 0 { first_epoch } else { epoch };
+        let mut frames = samples.chunks_exact(FRAME);
+        for frame in &mut frames {
+            self.push_frame(frame, epoch, &mut out);
+        }
+        if !frames.remainder().is_empty() {
+            pending.reserve_exact(FRAME);
+            pending.extend_from_slice(frames.remainder());
+            self.pending_epoch = epoch;
+        }
+        self.pending = pending;
         out
     }
 
@@ -1214,6 +1221,18 @@ mod tests {
         fn is_ready(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn speech_packet_buffer_only_holds_the_split_frame() {
+        let mut vad = Segmenter::new();
+        let mut burst = vec![0; MAX_SAMPLES];
+        *burst.last_mut().unwrap() = 6000;
+        assert!(vad.push_for_epoch(&burst[1..], 7).is_empty());
+        assert_eq!(vad.pending.len(), FRAME - 1);
+        assert!(vad.pending.capacity() <= FRAME, "retained {} samples", vad.pending.capacity());
+        let events = vad.push_for_epoch(&vec![6000; 1 + FRAME * (START_FRAMES - 1)], 8);
+        assert!(matches!(events.as_slice(), [Segment::Audio(_, 7)]));
     }
 
     #[tokio::test]
