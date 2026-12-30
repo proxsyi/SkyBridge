@@ -2398,7 +2398,14 @@ impl SessionOrchestrator {
                     )
                     .await?;
                 } else if self.state.lock().await.current_task.is_none() {
-                    self.retire_active_task(false).await;
+                    // The old channel could not clear its status. Only the snapshot's
+                    // active record needs reconciliation; it is never a new instruction.
+                    if let Some(id) = self.handle.active_task_id().await {
+                        let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
+                        self.handle
+                            .fail_task(id, None, "session_interrupted", "Connection lost. Task stopped.")
+                            .await?;
+                    }
                 }
             }
             ClientEvent::TextPrompt {

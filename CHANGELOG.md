@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Clear stale status on reconnect and report interrupted tasks without replaying them.
+
 - Pair automatic screen updates with on-demand screen, visible text and execution result tools. Execution Feedback now controls only unsolicited reports.
 
 - Move task interpretation and follow-ups to the selected model. Add interaction-mode, result-feedback and Stop steering preferences.

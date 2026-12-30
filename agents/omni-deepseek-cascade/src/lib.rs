@@ -309,7 +309,7 @@ mod tests {
         let first_id = first.session_id().to_owned();
         let first = Arc::new(first);
         first_app.spawn(camera(first.clone()));
-        first.send_text_prompt("First goal").await.unwrap();
+        let (_, submission) = first.send_text_prompt("First goal").await.unwrap();
         for _ in 0..200 {
             if !first_actions.clicks.lock().unwrap().is_empty() {
                 break;
@@ -317,20 +317,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         assert!(!first_actions.clicks.lock().unwrap().is_empty());
+        // Reconnect with the task the first peer actually received, including its submission ID.
+        let update = {
+            let mut rx = first.server_events_rx.lock().await;
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|event| match event {
+                    ServerWireEvent::MemoryUpdate { update: Some(update), .. }
+                        if update.upsert_tasks.iter().any(|task| task.state == TaskState::Active) =>
+                    {
+                        Some(update)
+                    }
+                    _ => None,
+                })
+                .expect("no active task before the first click")
+        };
         drop(first);
         first_app.shutdown_background();
 
-        let interrupted = sky_bridge_protocol::TaskRecord::new_active(
-            1,
-            "First goal",
-            "First goal",
-            sky_bridge_protocol::TaskSource::Typed,
-            None,
-        );
+        let revision = update.base_revision + 1;
         let snapshot = sky_bridge_protocol::TaskStateSnapshot {
-            revision: 1,
-            next_task_id: 2,
-            tasks: vec![interrupted],
+            revision,
+            next_task_id: update.next_task_id,
+            tasks: update.upsert_tasks,
             ..Default::default()
         };
         let actions = Arc::new(RecordingActionExecutor::default());
@@ -353,17 +361,32 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(bodies.lock().unwrap().len(), requests, "the old task still runs");
         assert!(actions.updates.lock().await.is_empty());
+        let mut cleared = false;
+        let mut notice = None;
         let mut closed_old_task = false;
         while let Ok(event) = sim.server_events_rx.lock().await.try_recv() {
-            if let ServerWireEvent::MemoryUpdate {
-                update: Some(update),
-                ..
-            } = event
-            {
-                closed_old_task |= update
-                    .upsert_tasks
-                    .iter()
-                    .any(|task| task.id == 1 && task.state == TaskState::Done);
+            match event {
+                ServerWireEvent::ComputerLabelUpdated { label_id, title } if label_id == "skydive_status" => {
+                    cleared = title.is_none();
+                }
+                ServerWireEvent::Error { error } => {
+                    assert_eq!(error.code.as_deref(), Some("session_interrupted"));
+                    notice = Some(error.message);
+                }
+                ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                    assert_eq!(update.base_revision, revision);
+                    assert_eq!(update.next_task_id, 2);
+                    assert!(cleared, "old task status still visible at completion");
+                    assert_eq!(notice.as_deref(), Some("Connection lost. Task stopped."));
+                    let task = &update.upsert_tasks[0];
+                    assert_eq!(task.submission_id.as_ref(), Some(&submission));
+                    assert_eq!(task.reason, notice);
+                    assert_eq!(task.id, 1);
+                    assert_eq!(task.state, TaskState::Done);
+                    assert!(!closed_old_task);
+                    closed_old_task = true;
+                }
+                _ => {}
             }
         }
         assert!(closed_old_task, "the app still shows the old task as running");
