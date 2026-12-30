@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Move task interpretation and follow-ups to the selected model. Add interaction-mode, result-feedback and Stop steering preferences.
+
 - Recover again if speech recognition keeps returning no words, without repeating prompts or dropping pending speech.
 
 - Separate direct answers from requests for input. Show when a reply is needed and keep listening during the handoff.

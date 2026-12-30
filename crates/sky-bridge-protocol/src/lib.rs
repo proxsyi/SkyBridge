@@ -11,7 +11,6 @@ pub mod cert;
 pub mod events;
 pub mod h264_sei;
 pub mod guardian;
-pub mod named_app;
 pub mod og_compiler;
 pub mod outcome_verifier;
 pub mod proxy;
@@ -302,6 +301,17 @@ impl SessionHandle {
         origin_event_id: Option<String>,
     ) -> Result<Option<u64>> {
         self.inner.finish_task(task_id, origin_event_id, None).await
+    }
+
+    /// Close an interrupted task without a success update or a transient error.
+    pub async fn cancel_task(
+        &self,
+        task_id: u64,
+        origin_event_id: Option<String>,
+        superseded: bool,
+    ) -> Result<Option<u64>> {
+        let reason = if superseded { "Superseded by a new instruction" } else { "Cancelled" };
+        self.inner.finish_task(task_id, origin_event_id, Some(reason)).await
     }
 
     /// End the active display without reporting either success or failure.

@@ -34,18 +34,13 @@ const PAUSE_FRAMES: usize = 15;
 /// A pause found in audio older than this is no longer happening now.
 const MAX_PAUSE_LAG: Duration = Duration::from_millis(100);
 const PREROLL_SAMPLES: usize = 15 * FRAME;
-/// Longer speech is ignored, because acting on part of an instruction could be wrong.
-const MAX_SPEECH_FRAMES: usize = 3_000;
 const MIN_SPEECH_RMS: f32 = 200.0;
 const NOISE_RATIO: f32 = 3.0;
 /// Ends speech when the client stops sending audio instead of sending silence.
 const AUDIO_GAP: Duration = Duration::from_millis(800);
-/// An instruction that arrives later than this may no longer match the screen.
-const MAX_RESULT_AGE: Duration = Duration::from_secs(5);
 /// A loaded helper that takes longer than this is stuck.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_FAILURES: u32 = 3;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 /// Consecutive empty results per helper before recovery.
 const MAX_EMPTY_FINALS: u32 = 2;
@@ -58,10 +53,7 @@ const RESTARTING: &str =
     "No final transcript. Restarting speech recognition.";
 const STILL_NOT_HEARD: &str =
     "Still no words recognized. Check the microphone and speech language, or type your request.";
-const TOO_LATE: &str = "Speech recognition took too long. Check for any earlier actions.";
 const HELPER_STOPPED: &str = "Speech recognition stopped responding. Check for any earlier actions.";
-const SPEECH_OFF: &str =
-    "Speech recognition is off for this session. Typed requests still work.";
 const BLOCKED: &str = "Speech was ignored because this Mac may be playing audio.";
 
 enum Command {
@@ -268,7 +260,6 @@ impl Drop for LocalSpeechClient {
 enum Segment {
     Audio(Vec<i16>, u64),
     End,
-    TooLong,
 }
 
 /// Track a sustained drop separately from ordinary quiet frames. Freeze the
@@ -330,7 +321,6 @@ struct Segmenter {
     quiet_frames: usize,
     /// The current pause was already reported.
     pause_reported: bool,
-    speech_frames: usize,
     speaking: bool,
     /// Ignores the rest of a dropped sentence until the speaker pauses.
     muted: bool,
@@ -349,7 +339,6 @@ impl Segmenter {
             onset_epoch: 0,
             quiet_frames: 0,
             pause_reported: false,
-            speech_frames: 0,
             speaking: false,
             muted: false,
         }
@@ -449,7 +438,6 @@ impl Segmenter {
                 self.speaking = true;
                 self.tail.speech_rms = rms;
                 self.quiet_frames = 0;
-                self.speech_frames = 0;
                 out.push(Segment::Audio(
                     self.preroll.drain(..).collect(),
                     self.onset_epoch,
@@ -459,7 +447,6 @@ impl Segmenter {
         }
 
         out.push(Segment::Audio(frame.to_vec(), self.onset_epoch));
-        self.speech_frames += 1;
         self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
         self.pause_reported &= !loud;
         if let Some(background) = self.tail.observe(rms) {
@@ -470,9 +457,6 @@ impl Segmenter {
         if self.quiet_frames >= END_FRAMES {
             self.reset();
             out.push(Segment::End);
-        } else if self.speech_frames >= MAX_SPEECH_FRAMES {
-            self.drop_sentence();
-            out.push(Segment::TooLong);
         }
     }
 }
@@ -625,7 +609,6 @@ struct LocalSpeech {
     /// Finished speech still waiting for text, oldest first.
     waiting: VecDeque<Waiting>,
     restart_at: Option<Instant>,
-    warned_loading: bool,
     /// When the newest audio arrived, not when it was handled.
     last_audio: Instant,
     /// Empty results since words were last recognized.
@@ -647,7 +630,6 @@ impl LocalSpeech {
             started: None,
             waiting: VecDeque::new(),
             restart_at: None,
-            warned_loading: false,
             last_audio: Instant::now(),
             empty_finals: 0,
             empty_recovery: None,
@@ -691,7 +673,6 @@ impl LocalSpeech {
             self.helper = None;
             let first = self.empty_recovery.is_none();
             self.empty_recovery = Some((Instant::now(), self.empty_finals));
-            self.warned_loading = false;
             return first.then_some(RESTARTING);
         }
         match self.empty_finals {
@@ -709,7 +690,6 @@ impl LocalSpeech {
 
     fn ensure_helper(&mut self) {
         if self.helper.is_some()
-            || self.failures >= MAX_FAILURES
             || self.restart_at.is_some_and(|at| Instant::now() < at)
         {
             return;
@@ -725,14 +705,9 @@ impl LocalSpeech {
         self.waiting.clear();
         self.segmenter.drop_sentence();
         self.id += 1;
-        self.failures += 1;
-        self.warned_loading = false;
+        self.failures = self.failures.saturating_add(1);
         self.restart_at = Some(Instant::now() + RESTART_DELAY);
-        if self.failures >= MAX_FAILURES {
-            warn!(%reason, "local speech is off for this session; typed instructions still work");
-        } else {
-            warn!(%reason, "speech helper stopped; it will restart when audio arrives");
-        }
+        warn!(%reason, "speech helper stopped; it will restart when audio arrives");
     }
 
     async fn send_audio_frame(&mut self, samples: &[i16]) {
@@ -777,18 +752,6 @@ impl LocalSpeech {
         if let (Some(helper), Some(oldest)) = (&self.helper, self.waiting.front()) {
             if helper.is_ready() && oldest.asked.elapsed() > REPLY_TIMEOUT {
                 self.helper_failed("the helper stopped answering");
-            } else if !helper.is_ready() && oldest.ended.elapsed() > MAX_RESULT_AGE {
-                // Still loading, and this would be too late to use. Do not let audio pile up.
-                if !self.warned_loading {
-                    warn!("speech is ignored until the speech helper finishes loading");
-                    self.warned_loading = true;
-                }
-                if let Some(handler) = previews {
-                    handler.on_preview_discard(None).await;
-                }
-                self.drop_speech().await;
-                self.ignore(samples);
-                return;
             }
         }
         self.ensure_helper();
@@ -805,17 +768,6 @@ impl LocalSpeech {
                     self.send_audio_frame(&samples).await;
                 }
                 Segment::End => self.end_speech().await,
-                Segment::TooLong => {
-                    if let Some(handler) = previews {
-                        handler.on_preview_discard(None).await;
-                    }
-                    if let Some(handler) = previews {
-                        handler.on_unheard(Some(epoch), "Speech was too long for one instruction.").await;
-                    }
-                    warn!("ignored speech that was too long to be one instruction");
-                    self.send_discard_current().await;
-                    self.id += 1;
-                }
             }
             if self.helper.is_none() {
                 break;
@@ -937,13 +889,9 @@ impl LocalSpeech {
                 if !ready {
                     return SpeechOutcome::None;
                 }
-                let expired = |waiting: &Waiting| waiting.ended.elapsed() > MAX_RESULT_AGE;
-                let lost = self.waiting.iter().rev().find(|w| expired(w)).map(|w| w.epoch);
-                self.waiting.retain(|waiting| !expired(waiting));
-                lost.map_or(SpeechOutcome::None, |epoch| SpeechOutcome::Unheard {
-                    epoch,
-                    message: TOO_LATE,
-                })
+                // Start the response watchdog when loading completes, not at speech end.
+                for waiting in &mut self.waiting { waiting.asked = Instant::now(); }
+                SpeechOutcome::None
             }
             RecognizerEvent::Blocked { id } => {
                 let Some(index) = self.waiting.iter().position(|waiting| waiting.id == id) else {
@@ -977,7 +925,7 @@ impl LocalSpeech {
                     self.waiting
                         .iter()
                         .find(|waiting| {
-                            waiting.id == id && waiting.ended.elapsed() <= MAX_RESULT_AGE
+                            waiting.id == id
                         })
                         .map(|waiting| waiting.epoch)
                 }) else {
@@ -1012,13 +960,6 @@ impl LocalSpeech {
                     self.empty_recovery = None;
                 }
                 let elapsed = ended.elapsed();
-                if elapsed > MAX_RESULT_AGE {
-                    warn!(
-                        elapsed_ms = elapsed.as_millis() as u64,
-                        "ignored a late speech result"
-                    );
-                    return SpeechOutcome::Unheard { epoch, message: TOO_LATE };
-                }
                 if text.is_empty() {
                     return self.empty_final(id).map_or(SpeechOutcome::None, |message| {
                         SpeechOutcome::Unheard { epoch, message }
@@ -1134,9 +1075,7 @@ async fn drive(
         // Any branch can lose the helper; only a final lowers the count.
         if speech.failures > failures {
             handler.on_preview_discard(None).await;
-            if speech.failures >= MAX_FAILURES {
-                handler.on_unheard(None, SPEECH_OFF).await;
-            } else if lost.is_some() {
+            if lost.is_some() {
                 handler.on_unheard(lost, HELPER_STOPPED).await;
             }
         }
@@ -1177,7 +1116,6 @@ mod tests {
                 asked: now,
             }]),
             restart_at: None,
-            warned_loading: false,
             last_audio: now,
             empty_finals: 0,
             empty_recovery: None,
@@ -1224,7 +1162,6 @@ mod tests {
                 asked: now,
             }]),
             restart_at: None,
-            warned_loading: false,
             last_audio: now,
             empty_finals: 0,
             empty_recovery: None,
@@ -1288,7 +1225,6 @@ mod tests {
                 asked: now,
             }]),
             restart_at: None,
-            warned_loading: false,
             last_audio: now,
             empty_finals: 0,
             empty_recovery: None,
@@ -1414,8 +1350,8 @@ mod tests {
         speech.end_speech().await;
         let second = r#"{"id":2,"preview":"stop"}"#;
         assert_eq!(receive(&mut speech, second), preview(2, 10, "stop"));
-        speech.waiting[0].ended -= MAX_RESULT_AGE + Duration::from_secs(1);
-        assert_eq!(receive(&mut speech, second), SpeechOutcome::None);
+        speech.waiting[0].ended -= Duration::from_secs(6);
+        assert_eq!(receive(&mut speech, second), preview(2, 10, "stop"));
         assert_eq!(speech.waiting.len(), 1, "a preview never consumes speech");
     }
 
@@ -1736,8 +1672,7 @@ mod tests {
         assert_eq!(ended.last(), Some(&Segment::End));
         assert_eq!(ended.iter().filter(|s| **s == Segment::End).count(), 1);
         // Steady noise may start once, but must stop counting as speech.
-        let noise = segmenter.push(&tone(900.0, 2 * MAX_SPEECH_FRAMES));
-        assert!(!noise.contains(&Segment::TooLong));
+        segmenter.push(&tone(900.0, 6_000));
         assert!(!segmenter.speaking);
         assert!(segmenter.push(&tone(900.0, 200)).is_empty());
         segmenter.push(&tone(9_000.0, 10));
@@ -1777,7 +1712,6 @@ mod tests {
                         audio_frames += samples.len() / FRAME;
                     }
                     Segment::End => ends.push(i + 1),
-                    Segment::TooLong => panic!("lost the instruction"),
                 }
             }
         }

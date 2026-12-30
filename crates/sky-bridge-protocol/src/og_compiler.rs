@@ -51,16 +51,11 @@ pub struct OgTurnSummary {
 /// A write may reach the peer even when its future fails or is dropped.
 /// This signal prevents replay; it is not delivery or execution evidence.
 #[derive(Clone, Debug, Default)]
-pub struct DispatchAttempt(Arc<OnceLock<()>>, Arc<OnceLock<()>>);
+pub struct DispatchAttempt(Arc<OnceLock<()>>);
 
 impl DispatchAttempt {
     pub fn started(&self) -> bool {
         self.0.get().is_some()
-    }
-
-    /// The turn attempted keyboard input or requested a fresh visual inspection.
-    pub fn needs_visual_feedback(&self) -> bool {
-        self.1.get().is_some()
     }
 
     pub(crate) fn mark_started(&self) {
@@ -92,22 +87,19 @@ pub struct OgTurnStreamer {
     emitted_commands: usize,
     model_signaled_finish: bool,
     pending_outcomes: Vec<(u64, Vec<String>, oneshot::Receiver<CommandBatchOutcome>)>,
-    pending_receipt: Option<(u64, String)>,
     next_local_idx: u64,
     turn_prefix: String,
     task_id: Option<u64>,
     command_times: Arc<TurnCommandTimes>,
     attempt: DispatchAttempt,
     abort_epoch: u64,
-    reviewed_input_epoch: Option<u64>,
+    input_epoch: u64,
     guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     /// Resolves a paused `Decision::Confirm`. `None` means Confirm fails
     /// closed exactly like Block.
     confirm: Option<Arc<dyn crate::guardian::ConfirmResolver>>,
     policy: crate::guardian::TaskInputPolicy,
-    target: Option<crate::named_app::Target>,
-    scroll_fence: Option<crate::named_app::ScrollFence>,
-    paced: bool,
+    generation: u64,
     sealed: bool,
 }
 
@@ -124,13 +116,11 @@ impl OgTurnStreamer {
         let short = &Uuid::new_v4().simple().to_string()[..8];
         Self {
             abort_epoch: handle.inner.abort_epoch(),
-            reviewed_input_epoch: None,
+            input_epoch: handle.input_epoch(),
             guardian: None,
             confirm: None,
             policy: Default::default(),
-            target: None,
-            scroll_fence: None,
-            paced: false,
+            generation: 0,
             sealed: false,
             handle,
             capture_ntp_ms,
@@ -140,7 +130,6 @@ impl OgTurnStreamer {
             emitted_commands: 0,
             model_signaled_finish: false,
             pending_outcomes: Vec::new(),
-            pending_receipt: None,
             next_local_idx: 1,
             turn_prefix: format!("cmd_{short}"),
             task_id: None,
@@ -159,7 +148,7 @@ impl OgTurnStreamer {
         Self::for_task(handle, capture_ntp_ms, Default::default(), Some(guardian))
     }
 
-    /// Apply the task's local limits before optional per-turn Guardian review.
+    /// Bind queued input to the task generation and optional Guardian review.
     pub fn for_task(
         handle: SessionHandle,
         capture_ntp_ms: i64,
@@ -167,6 +156,7 @@ impl OgTurnStreamer {
         guardian: Option<Arc<dyn crate::guardian::Guardian>>,
     ) -> Self {
         Self {
+            generation: policy.generation(),
             policy,
             guardian,
             ..Self::new(handle, capture_ntp_ms)
@@ -181,7 +171,7 @@ impl OgTurnStreamer {
     }
 
     fn requires_complete_lines(&self) -> bool {
-        self.policy.restricted() || self.guardian.is_some() || self.target.is_some()
+        self.guardian.is_some()
     }
 
     /// Supply a trusted decision source, so a paused `Decision::Confirm` can be
@@ -190,51 +180,6 @@ impl OgTurnStreamer {
     pub fn with_confirm_resolver(mut self, resolver: Arc<dyn crate::guardian::ConfirmResolver>) -> Self {
         self.confirm = Some(resolver);
         self
-    }
-
-    /// Only the embedded same-Mac profile owns a local foreground observer.
-    /// Bind the turn's original request before accepting the first delta.
-    #[must_use]
-    pub fn with_local_target(self, goal: &str, frontmost: crate::named_app::Frontmost) -> Self {
-        self.with_local_observation(goal, frontmost, None)
-    }
-
-    /// A fallback picture can guide planning but cannot validate a prior edit.
-    #[must_use]
-    pub fn with_local_observation(
-        self,
-        goal: &str,
-        frontmost: crate::named_app::Frontmost,
-        post_execution: Option<i64>,
-    ) -> Self {
-        let request = crate::named_app::LocalRequest::from_rules(goal, frontmost);
-        self.with_local_request(&request, post_execution)
-    }
-
-    #[must_use]
-    pub fn with_local_request(
-        mut self,
-        request: &crate::named_app::LocalRequest,
-        post_execution: Option<i64>,
-    ) -> Self {
-        self.target = Some(crate::named_app::Target::bind(
-            request,
-            &self.policy.local_input,
-            self.abort_epoch,
-            post_execution.is_some_and(|limit| self.capture_ntp_ms > limit),
-        ));
-        // Pin the bundled identity before inference, never after a slow review.
-        self.scroll_fence = self.target.as_ref().and_then(|target| {
-            target.scroll_fence(&self.policy.local_input, self.capture_ntp_ms)
-        });
-        self
-    }
-
-    /// Bind a single hands-free viewport step to the physical input seen at planning time.
-    pub async fn speech_scroll(&mut self, down: bool, input_epoch: u64) -> Result<usize> {
-        anyhow::ensure!(self.handle.inner.last_held_modifiers.lock().await.is_empty(), "input held");
-        self.reviewed_input_epoch = Some(input_epoch);
-        self.push_delta(if down { "scroll 0,120\n" } else { "scroll 0,-120\n" }).await
     }
 
     pub fn capture_ntp_ms(&self) -> i64 {
@@ -270,30 +215,6 @@ impl OgTurnStreamer {
         let wait = matches!(dispatch, Dispatch::Ready | Dispatch::FinishTyping);
         let times = (!matches!(dispatch, Dispatch::PartialTyping)).then(|| self.command_times());
         let continuation = matches!(dispatch, Dispatch::PartialTyping | Dispatch::FinishTyping);
-        // Inspect the compiled payload, not its spelling (including JSON and typing aliases).
-        if continuation || updates.iter().any(|update| matches!(update,
-            CommandUpdate::Ready {
-                command: CommandPayload::Text { .. } | CommandPayload::Inspect {}
-                    | CommandPayload::Press { .. } | CommandPayload::Hold { .. }
-                    | CommandPayload::Hotkey { .. }, ..
-            }
-        )) {
-            let _ = self.attempt.1.set(());
-        }
-        let submission = self
-            .target
-            .as_ref()
-            .filter(|target| target.submitting() || self.policy.local_input.dictation.is_some())
-            .filter(|_| {
-                matches!(
-                    updates.as_slice(),
-                    [CommandUpdate::Ready {
-                        command: CommandPayload::Text { .. } | CommandPayload::Press { .. },
-                        ..
-                    }]
-                )
-            })
-            .map(|target| (self.policy.local_input.as_ref(), target));
         // Bind evidence to the actual batch, not just a turn prefix or a peer-supplied ID.
         let action_ids = updates
             .iter()
@@ -304,19 +225,6 @@ impl OgTurnStreamer {
                 _ => None,
             })
             .collect();
-        let receipt_id = match updates.as_slice() {
-            [CommandUpdate::Ready {
-                command_id,
-                command: CommandPayload::Text { .. },
-                ..
-            }] if submission.is_some() => Some(command_id.clone()),
-            [CommandUpdate::Ready { command_id, .. }]
-                if self.policy.local_input.dictation.is_some() =>
-            {
-                Some(command_id.clone())
-            }
-            _ => None,
-        };
         match self
             .handle
             .inner
@@ -327,20 +235,17 @@ impl OgTurnStreamer {
                 Some(crate::webrtc_peer::TurnScope {
                     attempt: &self.attempt,
                     epoch: self.abort_epoch,
-                    reviewed_input_epoch: self.reviewed_input_epoch,
+                    input_epoch: self.input_epoch,
+                    policy: &self.policy,
+                    generation: self.generation,
                     task_id: self.task_id,
                     continuation,
                 }),
-                submission,
-                self.scroll_fence.as_ref().filter(|_| self.paced),
             )
             .await
         {
             Ok((seq, rx)) => {
                 if let Some(rx) = rx {
-                    if let Some(id) = receipt_id {
-                        self.pending_receipt = Some((seq, id));
-                    }
                     self.pending_outcomes.push((seq, action_ids, rx));
                     self.emitted_commands += n;
                 }
@@ -371,11 +276,11 @@ impl OgTurnStreamer {
         if self.requires_complete_lines() {
             // A dropped review future or failed write must not reopen the suffix.
             self.sealed = true;
-            anyhow::ensure!(
-                self.line_buf.len().saturating_add(chunk.len()) <= 65536,
-                "guarded input too large"
-            );
         }
+        anyhow::ensure!(
+            self.line_buf.len().saturating_add(chunk.len()) <= 65_536,
+            "input chunk too large"
+        );
         // Borrow complete lines instead of shifting the remaining chunk after
         // every command. Only a line split across deltas needs a buffer.
         let mut rest = chunk;
@@ -391,8 +296,7 @@ impl OgTurnStreamer {
             updates_sent += self
                 .flush_complete_line(line.strip_suffix('\r').unwrap_or(line))
                 .await?;
-            // An abort while awaiting admission invalidates even the partial
-            // tail. Don't parse it or reserve another task attempt.
+            // An abort while awaiting admission also invalidates the partial tail.
             if self.interrupted() {
                 self.sealed = false;
                 return Ok(updates_sent);
@@ -505,26 +409,13 @@ impl OgTurnStreamer {
                 return Ok(0);
             }
             OgCompiledLine::Commands(payloads) => (payloads, None),
-            OgCompiledLine::PacedScroll { ticks, interval } => {
-                // No local observer means no paced input, even with Guardian off.
-                self.sealed = true;
-                self.check_scroll_fence()?;
-                self.paced = true;
-                (ticks, Some(interval))
-            }
+            OgCompiledLine::PacedScroll { ticks, interval } => (ticks, Some(interval)),
         };
-        // Review the complete line and reserve its permissions just once.
+        // Review the complete line before dispatching any of its batches.
         if payloads.is_empty() {
             return Ok(0);
         }
-        self.policy.check_line(raw_line, &payloads)?;
-        anyhow::ensure!(
-            self.policy.local_input.dictation.is_none() || self.target.is_some(),
-            crate::named_app::InputBlocked
-        );
         if let Some(guardian) = &self.guardian {
-            // Bind every batch of this line to the input state before review.
-            self.reviewed_input_epoch = Some(self.handle.inner.input_epoch());
             crate::guardian::check(
                 &self.handle,
                 self.abort_epoch,
@@ -533,25 +424,6 @@ impl OgTurnStreamer {
                 &payloads,
             )
             .await?;
-        }
-        if pace.is_some()
-            || self.policy.restricted()
-            || (self.target.is_some()
-                && crate::named_app::Target::needs_free_input(&payloads))
-        {
-            // Check after review: an inherited modifier changes the
-            // meaning of an otherwise bare Return or Command-W.
-            let held = self.handle.inner.last_held_modifiers.lock().await;
-            anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
-        }
-        if let Some(target) = &mut self.target {
-            if !target.admit(&payloads, &self.policy.local_input) {
-                let blocked = anyhow::Error::new(crate::named_app::InputBlocked);
-                if self.emitted_commands == 0 && target.manual_return(&payloads, &self.policy.local_input) {
-                    return Err(blocked.context(crate::named_app::ManualReturn));
-                }
-                return Err(blocked);
-            }
         }
         if let Some(interval) = pace {
             return self.dispatch_paced_scroll(payloads, interval).await;
@@ -590,16 +462,6 @@ impl OgTurnStreamer {
         self.send_updates(updates, Dispatch::Ready).await
     }
 
-    fn check_scroll_fence(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.scroll_fence
-                .as_ref()
-                .is_some_and(|fence| fence.current(&self.handle.inner)),
-            crate::named_app::InputBlocked
-        );
-        Ok(())
-    }
-
     async fn dispatch_paced_scroll(
         &mut self,
         ticks: Vec<CommandPayload>,
@@ -611,7 +473,6 @@ impl OgTurnStreamer {
             if self.interrupted() {
                 break;
             }
-            self.check_scroll_fence()?;
             let command_id = self.alloc_command_id();
             sent += self
                 .send_updates(
@@ -637,7 +498,6 @@ impl OgTurnStreamer {
     /// Drop an unfinished last line instead of running it. Typing that has already started
     /// on the client is cancelled.
     pub async fn discard_partial_line(&mut self) -> Result<()> {
-        self.policy.revoke_submission();
         self.line_buf.clear();
         self.active_typing_sent_bytes = 0;
         if let Some(command_id) = self.active_typing_id.take() {
@@ -680,7 +540,7 @@ impl OgTurnStreamer {
                 && (self.emitted_commands > 0 || self.model_signaled_finish)
             {
                 if let Err(error) = self.flush_complete_line(&trailing).await {
-                    if error.is::<crate::named_app::InputBlocked>() {
+                    if error.is::<crate::guardian::InputBlocked>() {
                         return Err(error);
                     }
                     tracing::warn!(
@@ -701,7 +561,6 @@ impl OgTurnStreamer {
         };
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut receipt_succeeded = false;
         for (seq, mut action_ids, rx) in std::mem::take(&mut self.pending_outcomes) {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
@@ -709,15 +568,6 @@ impl OgTurnStreamer {
                 continue;
             }
             if let Ok(Ok(outcome)) = tokio::time::timeout(rem, rx).await {
-                if let (Some((seq, id)), [item]) =
-                    (&self.pending_receipt, outcome.results.as_slice())
-                {
-                    receipt_succeeded = *seq == outcome.batch_seq
-                        && *id == item.command_id
-                        && matches!(item.status.as_str(), "succeeded" | "completed" | "ok")
-                        && item.code.is_none()
-                        && outcome.held_modifiers.is_empty();
-                }
                 summary.held_modifiers = outcome.held_modifiers;
                 for item in outcome.results {
                     let stale = item.code.as_deref() == Some("stale_context");
@@ -732,11 +582,7 @@ impl OgTurnStreamer {
                     let uncertain = item.has_uncertain_effects();
                     summary.uncertain_action |= own_action && uncertain;
                     // Keep legacy statusless success only for code-free receipts.
-                    summary.ran_action |= own_action && !stale && !uncertain && if self.pending_receipt.is_some() {
-                        receipt_succeeded
-                    } else {
-                        matches!(item.status.as_str(), "" | "succeeded" | "completed" | "ok")
-                    };
+                    summary.ran_action |= own_action && item.confirms_execution();
                     summary.skipped_or_failed_action |= own_action
                         && (stale || matches!(item.status.as_str(), "skipped" | "failed"));
                     summary.results.push(item);
@@ -747,39 +593,11 @@ impl OgTurnStreamer {
             summary.uncertain_action |= !action_ids.is_empty();
         }
 
-        if self.handle.inner.abort_epoch() != self.abort_epoch {
+        if self.interrupted() || self.policy.generation() != self.generation
+            || self.handle.input_epoch() != self.input_epoch
+        {
             summary.was_interrupted = true;
             summary.model_signaled_finish = false;
-        }
-        // Interrupted summaries normally invite a fresh-frame retry. A partial
-        // scroll has no safe replay distance, even if receipts are missing.
-        if self.paced {
-            anyhow::ensure!(!summary.was_interrupted, crate::named_app::InputBlocked);
-            self.check_scroll_fence()?;
-        }
-        if let Some(plan) = &self.policy.local_input.dictation {
-            if summary.emitted_commands == 1
-                && receipt_succeeded
-                && !summary.was_interrupted
-                && !self.policy.local_input.revoked()
-            {
-                plan.confirm();
-            }
-            summary.model_signaled_finish &=
-                !self.policy.dictation_pending() && summary.emitted_commands == 0;
-            return Ok(summary);
-        }
-        // Only one clean, completed text command can arm the next turn.
-        // A timeout, dropped waiter, extra command or preemption cannot.
-        if receipt_succeeded
-            && !self.policy.local_input.revoked()
-            && summary.emitted_commands == 1
-            && !summary.was_interrupted
-            && !summary.model_signaled_finish
-        {
-            if let Some(target) = self.target {
-                target.confirm_text(&self.policy.local_input, self.abort_epoch);
-            }
         }
         Ok(summary)
     }

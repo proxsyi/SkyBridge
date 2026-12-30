@@ -676,6 +676,9 @@ final class BridgeViewModel: ObservableObject {
         if UserDefaults.standard.bool(forKey: "DisableLocalSpeech") {
             env["SKY_BRIDGE_SPEECH_PROFILE_URL"] = "off"
         }
+        env["SKY_BRIDGE_NATIVE_INTERACTION"] = (UserDefaults.standard.object(forKey: "NativeInteraction") as? Bool ?? true) ? "1" : "0"
+        env["SKY_BRIDGE_EXECUTION_FEEDBACK"] = (UserDefaults.standard.object(forKey: "ExecutionFeedback") as? Bool ?? true) ? "1" : "0"
+        env["SKY_BRIDGE_TELL_MODEL_TO_STOP"] = (UserDefaults.standard.object(forKey: "TellModelToStop") as? Bool ?? true) ? "1" : "0"
         if UserDefaults.standard.bool(forKey: "GuardianTouchID") {
             env["SKY_BRIDGE_GUARDIAN_TOUCH_ID"] = "1"
         }
@@ -1386,6 +1389,9 @@ private struct BridgeSettingsView: View {
     @StateObject private var channelCapture = ChannelCaptureModel()
     @AppStorage("DisableLocalSpeech") private var speechDisabled = false
     @AppStorage("GuardianTouchID") private var guardianTouchID = false
+    @AppStorage("NativeInteraction") private var nativeInteraction = true
+    @AppStorage("ExecutionFeedback") private var executionFeedback = true
+    @AppStorage("TellModelToStop") private var tellModelToStop = true
     @State private var loginError: String?
 
     var body: some View {
@@ -1419,6 +1425,17 @@ private struct BridgeSettingsView: View {
                 Text("Saved model profiles")
             } footer: {
                 Text("Restart SkyBridge to apply voice changes. On macOS 26 or later, the bundled speech helper transcribes English locally. The selected model receives the text. Profile restrictions still apply.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Section {
+                Toggle("Execution Feedback", isOn: $executionFeedback)
+                Toggle("Native Interaction", isOn: $nativeInteraction)
+                Toggle("Tell model to stop", isOn: $tellModelToStop)
+                    .disabled(nativeInteraction)
+            } header: {
+                Text("Model interaction")
+            } footer: {
+                Text("Restart SkyBridge to apply changes to saved model profiles. Feedback sends action results to the model. Native Interaction limits bridge tools to the screen, keyboard and pointer. Turn it off to allow supported provider tools under existing permissions. Remote servers control their own tools. With Native Interaction off, speech uses final transcripts. Tell model to stop sends “stop” to an active local provider turn. Standard HTTP streams cannot be steered and are cancelled.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {

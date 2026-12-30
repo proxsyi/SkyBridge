@@ -82,16 +82,16 @@ async fn concurrent_turns() {
         history.record_completed_turn(&frame, "goal".into(), String::new(), "move1,1".into(), "dispatched");
     }
     let cancel = CancellationToken::new();
-    for (enabled, remaining) in [(false, 2), (true, 0)] {
+    for (enabled, first_attempt) in [(false, true), (true, false)] {
         let mut scheduler = crate::orchestrator::SessionHandoff::new(enabled);
-        let _prefix = scheduler.prepare(&client, &history, &cancel, true, remaining);
+        let _prefix = scheduler.prepare(&client, &history, &cancel, first_attempt);
         assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
-            "unexpected parallel socket: enabled={enabled}, remaining={remaining}");
+            "unexpected parallel socket: enabled={enabled}, first_attempt={first_attempt}");
         assert!(scheduler.take_replacement().is_none());
     }
     // Positive control: the same scheduler opens one socket with permission and time.
     let mut scheduler = crate::orchestrator::SessionHandoff::new(true);
-    let _prefix = scheduler.prepare(&client, &history, &cancel, true, 2);
+    let _prefix = scheduler.prepare(&client, &history, &cancel, true);
     let mut replacement = scheduler.take_replacement().unwrap();
     let (stream, _) = listener.accept().await.unwrap();
     let mut next = tokio_tungstenite::accept_async(stream).await.unwrap();

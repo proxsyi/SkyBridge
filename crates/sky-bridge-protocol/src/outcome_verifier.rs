@@ -1,26 +1,12 @@
 //! Optional, off-by-default outcome-verification seam.
 //!
-//! This defines the same shape of replaceable role already established for
-//! `DraftClassifier` (`named_app.rs`, #56) and `SpokenIntentClassifier`
-//! (the agent crate's `spoken_intent.rs`, #10): a small typed trait that
-//! lets a future, independent outcome-verification role be swapped in
-//! later without touching any caller, defaulting to a no-op that reports
-//! verification as `Skipped` while unconfigured.
-//!
-//! **What this is:** the architectural seam only — a trait, typed
-//! input/output, and a no-op default implementation.
-//!
-//! **What this is not:** no real verifier ships here, and the default makes
-//! no model or network call. This module only returns a judgment; the caller
-//! decides when to ask for one and how it affects completion. A verdict
-//! grants no permission and does not replace deterministic enforcement
-//! (Guardian, `TaskInputPolicy`'s attempt budgets, draft checks).
+//! The default makes no model or network call and reports `Skipped`.
+//! A verdict is evidence only; it grants no permission and cannot replace Guardian.
 
 use async_trait::async_trait;
 
 /// Only facts already produced by the execution path; never planner text,
-/// reasoning or receipts. Mirrors `DraftInput`'s "facts, not permissions"
-/// shape in `named_app.rs`.
+/// reasoning or receipts.
 #[derive(Clone, Copy)]
 pub struct VerificationInput<'a> {
     /// The original user request/goal, unchanged by any turn.
