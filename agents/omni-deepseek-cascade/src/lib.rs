@@ -3756,6 +3756,20 @@ while (read(STDIN, my $head, 9) == 9) {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn standalone_answer_ends_without_suspending_or_replaying() {
+        let session = SpokenQueue::start(&[], None, |_, nth| {
+            (nth == 1).then_some("answer\t18 100,100:Blue.")
+        }).await;
+        session.sim.send_text_prompt("What color is the sky?").await.unwrap();
+        session.wait_for("answer delivered once", |s| {
+            !task_ends(&s.events(), 1).is_empty() || s.goals().len() > 1
+        }).await;
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_completed answered"]);
+        assert_eq!(session.goals().len(), 1);
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn standalone_note_waits_for_input_without_redrawing() {
         const GOAL: &str = "Find the selected item";
         let session = SpokenQueue::start(&[SAY_CONTINUE], None, |_, nth| match nth {

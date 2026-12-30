@@ -287,9 +287,9 @@ confirm duration_ms X,Y [label] | confirm.cancel
 task.activate ID | task.dismiss ID | task.finish ID
 stop (batch) | hangup (session) | finish (goal)
 
-Overlays never edit app content. Use controls for edits. Standalone note pauses for input; use once for answers or blockers. Use visible controls to bring needed apps forward. Ink may only show in receipts. annotations.clear erases ALL; only on request.
+Overlays never edit app content. Use controls for edits. answer ends a question; note waits for input. Use visible controls to bring needed apps forward. Ink may only show in receipts. annotations.clear erases ALL; only on request.
 bg on [COLOR] | bg off | bg down [COLOR] [SIZE] X,Y | bg move POINTS | bg lift
-text1 [COLOR] [SIZE] X,Y:TEXT | note [BG_COLOR] [SIZE] X,Y:TEXT
+text1 [COLOR] [SIZE] X,Y:TEXT | note|answer [BG_COLOR] [SIZE] X,Y:TEXT
 pen through pen7: TOOL [stroke|hold|lift] [COLOR] [SIZE] [@SPEED] POINTS
 eraser [SIZE] POINTS | selection POINTS | selection copy|cut|lift | selection paste [X,Y]
 annotations.clear | label X,Y [COLOR] [style STYLE] [id NAME] : TEXT
@@ -933,12 +933,12 @@ impl CuaConversationHistory {
     // Relays may separate the system reference from the latest spoken correction.
     const ACTION_FORMAT: &str = concat!(
         "Only og commands, one per line. Do not echo the request or narrate. Never stay silent. ",
-        "For actions, use app controls, not overlays. Take the next safe step now. ",
+        "Decide from the user’s intent. For actions, use app controls, not overlays. Take the next safe step now instead of giving instructions. ",
         "For a website, if an ordinary browser window is confirmed focused and navigation is safe, ",
         "prefer its address bar (press cmd+l). Verify focus before typing. Otherwise use visible controls. ",
         "After typing a web address, use one note asking the user to check the address and press Return. ",
         "Never submit the address yourself or claim it loaded. ",
-        "Use note for answers or necessary clarification. Never repeat uncertain actions."
+        "For a question needing no action, reply only with answer 18 100,100:TEXT. For missing input or a required handoff, use note 18 100,100:TEXT alone. Never repeat uncertain actions."
     );
 
     /// Build the exact dimension-grounded turn prompt for the attached screenshot.

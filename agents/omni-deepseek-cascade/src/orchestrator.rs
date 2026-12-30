@@ -1158,6 +1158,7 @@ impl SessionOrchestrator {
         let drops_speech = !matches!(
             reason,
             PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
+                | PreemptReason::AwaitingInput(_)
         );
         let automatic_hold = matches!(
             reason, PreemptReason::CommandInterrupted(_) | PreemptReason::AwaitingInput(_)
@@ -2311,12 +2312,15 @@ impl SessionOrchestrator {
                 return Err(("command_send_failed", err));
             }
             // Use sanitized commands, not the original stream with tool wrappers.
-            let standalone_note = {
+            let (standalone_note, answer) = {
                 let mut ops = delta_sink.filter.model_prefix.lines()
                     .filter_map(|line| line.split_whitespace().next())
                     .filter(|op| !op.starts_with(['#', '`']) && !op.starts_with("//"));
-                matches!(ops.next().map(str::to_ascii_lowercase).as_deref(), Some("note" | "computer.note"))
-                    && ops.next().is_none()
+                let first = ops.next();
+                let alone = ops.next().is_none();
+                let answer = alone && first == Some("answer");
+                (answer || (alone && matches!(first.map(str::to_ascii_lowercase).as_deref(),
+                    Some("note" | "computer.note"))), answer)
             };
             // Do not record skipped actions or extract notes from the rejected suffix.
             if delta_sink.filter.rejected {
@@ -2388,7 +2392,7 @@ impl SessionOrchestrator {
                 // turn would also count toward completion.
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_ran, only_unrun_commands) = {
+            let (mut turn_peer_errors, commands_ran, only_unrun_commands, resumed) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -2416,10 +2420,12 @@ impl SessionOrchestrator {
                 task.commands_not_run |= summary.skipped_or_failed_action;
                 let commands_ran = task.commands_ran;
                 let only_unrun_commands = !commands_ran && task.commands_not_run;
+                let resumed = task.resumed;
                 (
                     std::mem::take(&mut st.turn_peer_errors),
                     commands_ran,
                     only_unrun_commands,
+                    resumed,
                 )
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
@@ -2776,6 +2782,8 @@ impl SessionOrchestrator {
             // A delivered standalone reply yields the floor. It is not evidence of
             // desktop success. Mixed action turns still require normal verification.
             let await_input = summary.ran_action
+                && !summary.had_stale_context
+                && !telemetry.reply_cut_off
                 && !summary.skipped_or_failed_action
                 && turn_peer_errors.is_empty()
                 && standalone_note;
@@ -2863,11 +2871,31 @@ impl SessionOrchestrator {
             }
             if await_input {
                 let _ = cleanup.await;
+                let _start = self.run_start.lock().await;
+                // An answer can close a conversation, never certify prior desktop work.
+                if answer && !resumed && turn_index == 1 && !commands_ran && !only_unrun_commands
+                    && !policy.dictation_pending() && !summary.model_signaled_finish
+                    && summary.results.len() == summary.emitted_commands
+                {
+                    return self.complete_task_if_current(epoch, "answered").await;
+                }
                 let stopped = self.preempt_immediately(
                     PreemptReason::AwaitingInput(epoch), true, Some(TrackedTaskLifecycle::Suspended),
                 ).await;
                 if let Some(id) = stopped.task_id {
-                    self.show_task_stopped(id).await;
+                    // Close the active client record before showing the wait status. The
+                    // original record stays resumable; do not save a success note.
+                    self.handle.wait_for_input(id).await.map_err(|e| ("task_update_failed", e))?;
+                    let current = {
+                        let st = self.state.lock().await;
+                        !st.closed && stopped.epoch == Some(st.generation_epoch)
+                            && st.suspended_task().is_some_and(|t| t.task_id == id)
+                    };
+                    if current {
+                        let _ = self.handle.update_cursor_label(
+                            HUD_STATUS_LABEL_ID, Some("Waiting for your reply"),
+                        ).await;
+                    }
                 }
                 return Ok(());
             }
@@ -3014,7 +3042,7 @@ impl SessionOrchestrator {
             completed_info
         {
             // Local navigation grants no authority to write a note to an offer-supplied path.
-            if save_note {
+            if save_note && reason != "answered" {
                 // Saved before the app hears the task is done, so the note is complete by then.
                 let note_body = if !extracted_notes.is_empty() {
                     format!(
@@ -4423,6 +4451,12 @@ impl ResilientOgDeltaFilter {
                     let mut raw_line = std::mem::take(&mut self.current_line);
                     if raw_line.ends_with('\r') {
                         raw_line.pop();
+                    }
+                    // Keep the model's disposition in model_prefix. The client draws both
+                    // kinds of reply using the existing note command.
+                    if raw_line.split_whitespace().next() == Some("answer") {
+                        let args = raw_line.trim_start()["answer".len()..].trim_start();
+                        raw_line = format!("note {args}");
                     }
                     if self.coord_space == ResolvedCoordSpace::Norm1000 {
                         raw_line = rescale_og_line_norm1000(

@@ -304,6 +304,13 @@ impl SessionHandle {
         self.inner.finish_task(task_id, origin_event_id, None).await
     }
 
+    /// End the active display without reporting either success or failure.
+    pub async fn wait_for_input(&self, task_id: u64) -> Result<()> {
+        self.inner.finish_task(task_id, None, Some("Waiting for your reply")).await?
+            .ok_or_else(|| anyhow::anyhow!("missing task during handoff"))?;
+        Ok(())
+    }
+
     /// Report a short public error before closing its task. Keep the reason on the
     /// final update even for clients that do not display transient errors.
     pub async fn fail_task(
