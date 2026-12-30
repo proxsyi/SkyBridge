@@ -108,7 +108,7 @@ The DashScope, OpenAI Realtime and Gemini Live voice models are gone, and so are
 
 - Speech is found by loudness. Other voices or audio from your speakers can be taken as instructions.
 - With the playback guard enabled, `{"id":7,"blocked":true}` ends an utterance without recognition. It does not count as an empty transcript.
-- After two empty transcripts, the bridge replaces the recognizer once when it has no other speech pending. It releases an idle, ready recognizer after a minute without audio. The next audio starts it again.
+- After two empty transcripts, the bridge replaces the recognizer when no other speech is pending. If results stay empty, it can replace it again after 30 seconds and at least two more empty results, without repeating alerts or replaying audio. Recognized words reset this cooldown. It releases an idle, ready recognizer after a minute without audio. The next audio starts it again.
 - Three helper failures without a successful transcript disable speech for that session. Typed prompts keep working.
 
 **Privacy:** audio goes only to the helper on the same Mac, which does not receive your provider API keys. Every accepted final transcript goes to the configured model for routing, including background speech. Accepted instructions and corrections also go to Guardian if enabled. With default early routing and playback guard off, the configured model also receives tentative text, which may be wrong or later revised. Routine lifecycle logs omit the text; model traces can contain it.

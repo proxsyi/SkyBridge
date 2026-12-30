@@ -47,8 +47,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u32 = 3;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
-/// Consecutive empty results before the helper is replaced, once until words are recognized.
+/// Consecutive empty results per helper before recovery.
 const MAX_EMPTY_FINALS: u32 = 2;
+const EMPTY_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 /// A loaded helper is released after this long without any audio. New audio starts another.
 const HELPER_IDLE: Duration = Duration::from_secs(60);
 
@@ -629,8 +630,8 @@ struct LocalSpeech {
     last_audio: Instant,
     /// Empty results since words were last recognized.
     empty_finals: u32,
-    /// The helper was already replaced for the current run of empty results.
-    replaced: bool,
+    /// Time and consecutive count at the last replacement in this run of empty results.
+    empty_recovery: Option<(Instant, u32)>,
     blocked_reported: bool,
 }
 
@@ -649,7 +650,7 @@ impl LocalSpeech {
             warned_loading: false,
             last_audio: Instant::now(),
             empty_finals: 0,
-            replaced: false,
+            empty_recovery: None,
             blocked_reported: false,
         }
     }
@@ -670,8 +671,10 @@ impl LocalSpeech {
     fn empty_final(&mut self, utterance: u32) -> Option<&'static str> {
         self.empty_finals = self.empty_finals.saturating_add(1);
         // Never replace a helper that still holds other speech.
-        let replace = self.empty_finals >= MAX_EMPTY_FINALS
-            && !self.replaced
+        let replace = self.empty_recovery.map_or(self.empty_finals >= MAX_EMPTY_FINALS, |(at, count)| {
+            at.elapsed() >= EMPTY_RECOVERY_INTERVAL
+                && self.empty_finals.saturating_sub(count) >= MAX_EMPTY_FINALS
+        })
             && self.waiting.is_empty()
             && self.speaking_epoch().is_none();
         warn!(
@@ -686,9 +689,10 @@ impl LocalSpeech {
         if replace {
             // Dropping it stops the process. The next audio starts another.
             self.helper = None;
-            self.replaced = true;
+            let first = self.empty_recovery.is_none();
+            self.empty_recovery = Some((Instant::now(), self.empty_finals));
             self.warned_loading = false;
-            return Some(RESTARTING);
+            return first.then_some(RESTARTING);
         }
         match self.empty_finals {
             1..=MAX_EMPTY_FINALS => Some(NOT_HEARD),
@@ -1005,7 +1009,7 @@ impl LocalSpeech {
                     // Only words prove that the helper works.
                     self.failures = 0;
                     self.empty_finals = 0;
-                    self.replaced = false;
+                    self.empty_recovery = None;
                 }
                 let elapsed = ended.elapsed();
                 if elapsed > MAX_RESULT_AGE {
@@ -1176,7 +1180,7 @@ mod tests {
             warned_loading: false,
             last_audio: now,
             empty_finals: 0,
-            replaced: false,
+            empty_recovery: None,
             blocked_reported: false,
         };
         let mut receive = |line: &str| {
@@ -1223,7 +1227,7 @@ mod tests {
             warned_loading: false,
             last_audio: now,
             empty_finals: 0,
-            replaced: false,
+            empty_recovery: None,
             blocked_reported: false,
         };
         assert_eq!(
@@ -1287,7 +1291,7 @@ mod tests {
             warned_loading: false,
             last_audio: now,
             empty_finals: 0,
-            replaced: false,
+            empty_recovery: None,
             blocked_reported: false,
         };
         // Sanity: previews work for the live pending utterance, so the later
@@ -1532,6 +1536,25 @@ mod tests {
             [NOT_HEARD, RESTARTING, STILL_NOT_HEARD, NOT_HEARD, RESTARTING].map(|m| (Some(7), m))
         );
         assert_eq!(*handler.finals.lock().unwrap(), [(5, 7, "hello".to_string())]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prolonged_empty_finals_recover_again_without_replaying_audio() {
+        let handler = RecordingHandler::default();
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        for id in 1..=24 {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            // Model a fresh packet, not a late result for the very first one.
+            speech.last_audio = Instant::now();
+            if speech.helper.is_none() {
+                speech.helper = Some(Box::new(RecordingRecognizer(Default::default())));
+            }
+            say(&mut speech, &handler, "").await;
+            assert_eq!(speech.helper.is_none(), matches!(id, 2 | 12 | 22), "utterance {id}");
+        }
+        say(&mut speech, &handler, "hello").await;
+        assert_eq!(*handler.finals.lock().unwrap(), [(25, 7, "hello".to_owned())]);
+        assert_eq!(handler.unheard.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
