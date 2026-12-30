@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Distinguish short voice requests from background fragments. Guide website actions toward the browser, omit rejected prose from retries, and collect split click confirmations without repeating input.
+
 - Support optional Keychain credentials for local model profiles. Report missing or rejected keys instead of waiting for a connection.
 
 - Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.

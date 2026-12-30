@@ -2265,6 +2265,10 @@ impl SessionOrchestrator {
                 turns.acted(Duration::from_millis(settle), text_only, clean);
             }
             if summary.uncertain_action {
+                warn!(session_id = %self.session_id, task_id, turn = turn_index, batches = summary.terminal_batches,
+                    received = summary.results.len(),
+                    ambiguous = summary.results.iter().filter(|r| r.has_uncertain_effects()).count(),
+                    "incomplete or ambiguous command results; not replaying");
                 // Stop before the planner can reinterpret a missing success as permission to retry.
                 turn_log.outcome = "failed";
                 {
@@ -4282,7 +4286,7 @@ impl ResilientOgDeltaFilter {
                             out.push_str(&raw_line);
                             out.push('\n');
                         }
-                        Err(err) => {
+                        Err(_) => {
                             let trimmed = raw_line.trim();
                             warn!(
                                 line_bytes = trimmed.len(),
@@ -4293,9 +4297,10 @@ impl ResilientOgDeltaFilter {
                             let end = self.model_prefix.len() - remaining.len() - 1;
                             let start = self.model_prefix[..end].rfind('\n').map_or(0, |i| i + 1);
                             self.model_prefix.truncate(start);
-                            self.parse_errors.push(format!(
-                                "ignored malformed og line {trimmed:?} ({err}) and all following actions"
-                            ));
+                            // Do not feed rejected prose back as part of the next instruction.
+                            self.parse_errors.push(
+                                "Invalid command and following lines discarded. Check the screen and continue from the first unperformed step. Never replay uncertain actions.".to_owned()
+                            );
                             self.held_modifier_open = false;
                             if std::mem::take(&mut self.press_open) {
                                 out.push_str("release\n");
@@ -4782,7 +4787,9 @@ mod tests {
         assert_eq!(f.push("text unintended"), "");
         assert_eq!(f.push("\nfinish\n"), "");
         assert_eq!(f.finish(), "");
-        assert_eq!(f.take_parse_errors().len(), 1);
+        let errors = f.take_parse_errors();
+        assert_eq!(errors.len(), 1);
+        assert!(!errors[0].contains("oops"));
     }
 
     #[test]
@@ -4884,7 +4891,8 @@ mod tests {
 
         let errs = f.take_parse_errors();
         assert_eq!(errs.len(), 1);
-        assert!(errs[0].contains("I finished typing the route."));
+        assert!(errs[0].contains("Invalid command"));
+        assert!(!errs[0].contains("I finished typing the route."));
 
         // Norm1000 coordinate rescaling inside filter
         let mut nf = ResilientOgDeltaFilter::new(ResolvedCoordSpace::Norm1000, 1200, 800);
