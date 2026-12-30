@@ -828,7 +828,13 @@ impl CuaConversationHistory {
     }
 
     // Relays may separate the system reference from the latest spoken correction.
-    const ACTION_FORMAT: &str = "Only og commands, one per line. Do not echo the request or narrate. For app actions use controls, not overlays. Start with the next safe step. Use note for answers or clarification. Never repeat uncertain actions.";
+    const ACTION_FORMAT: &str = concat!(
+        "Only og commands, one per line. Do not echo the request or narrate. Never stay silent. ",
+        "For actions, use app controls, not overlays. Take the next safe step now. ",
+        "For a website, if an ordinary browser window is confirmed focused and navigation is safe, ",
+        "prefer its address bar (press cmd+l). Verify focus before typing. Otherwise use visible controls. ",
+        "Use note for answers or necessary clarification. Never repeat uncertain actions."
+    );
 
     /// Build the exact dimension-grounded turn prompt for the attached screenshot.
     pub fn build_turn_prompt(&self, width: u32, height: u32) -> String {
@@ -2101,6 +2107,9 @@ mod tests {
         let after_method = request.split_once("correction").unwrap().1;
         assert!(after_method.contains("Only og commands"));
         assert!(after_method.contains("Do not echo"));
+        assert!(after_method.contains("website"));
+        assert!(after_method.contains("press cmd+l"));
+        assert!(after_method.contains("Never stay silent"));
     }
 
     #[test]

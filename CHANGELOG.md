@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Ask for executable steps instead of echoes on spoken corrections, keep rejected prose out of retries, and collect split click confirmations without replaying input.
+- Distinguish short voice requests from background fragments. Guide website actions toward the browser, omit rejected prose from retries, and collect split click confirmations without repeating input.
 
 - Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.
 
