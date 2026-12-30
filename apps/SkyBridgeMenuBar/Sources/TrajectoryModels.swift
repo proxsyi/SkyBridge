@@ -264,7 +264,7 @@ enum SpatialMarkerStyle: Hashable {
         case .doubleClick: return .purple
         case .moveOnly: return .cyan
         case .scroll: return .mint
-        case .note: return .yellow
+        case .note: return .primary
         }
     }
 

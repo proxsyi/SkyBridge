@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show standalone replies once, color them only when specified, and wait for input instead of redrawing. Limit the initial wait for generic chat output to 15 seconds.
+
 - Distinguish short voice requests from background fragments. Guide website actions toward the browser, omit rejected prose from retries, and collect split click confirmations without repeating input.
 
 - Support optional Keychain credentials for local model profiles. Report missing or rejected keys instead of waiting for a connection.

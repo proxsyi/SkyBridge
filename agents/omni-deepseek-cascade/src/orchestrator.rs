@@ -215,6 +215,7 @@ enum PreemptReason {
     AudioClear,
     InputNack,
     CommandInterrupted(u64),
+    AwaitingInput(u64),
     NewTypedPrompt,
     SpokenInstruction(DecisionFence),
     SessionClosed,
@@ -226,6 +227,7 @@ impl PreemptReason {
             Self::AudioClear => "audio_clear",
             Self::InputNack => "computer.input.nack",
             Self::CommandInterrupted(_) => "command_interrupted",
+            Self::AwaitingInput(_) => "awaiting_input",
             Self::NewTypedPrompt => "new_text_prompt",
             Self::SpokenInstruction(_) => "spoken_instruction",
             Self::SessionClosed => "session_closed",
@@ -1122,10 +1124,15 @@ impl SessionOrchestrator {
             reason,
             PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
         );
+        let automatic_hold = matches!(
+            reason, PreemptReason::CommandInterrupted(_) | PreemptReason::AwaitingInput(_)
+        );
         let (was_running, should_fence, task_id, stopped, ended, epoch) = {
             let mut st = self.state.lock().await;
             let out_of_date = match reason {
-                PreemptReason::CommandInterrupted(epoch) => epoch != st.generation_epoch,
+                PreemptReason::CommandInterrupted(epoch) | PreemptReason::AwaitingInput(epoch) => {
+                    epoch != st.generation_epoch
+                }
                 PreemptReason::SpokenInstruction(decided) => {
                     !decided.still_applies(&st, next_lifecycle.is_some())
                 }
@@ -1145,7 +1152,7 @@ impl SessionOrchestrator {
             st.handoff.invalidate();
             // A command interruption holds work, but is not newer user intent. Discard
             // unfinished audio as before, while letting finalized stops resolve.
-            if drops_speech && !matches!(reason, PreemptReason::CommandInterrupted(_)) {
+            if drops_speech && !automatic_hold {
                 std::mem::take(&mut st.undecided_speech).cancel();
             }
             if let Some(task) = &st.current_task {
@@ -1159,7 +1166,7 @@ impl SessionOrchestrator {
             };
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
-                if matches!(reason, PreemptReason::InputNack | PreemptReason::CommandInterrupted(_)) {
+                if automatic_hold || matches!(reason, PreemptReason::InputNack) {
                     st.stop_safe_transitions += 1;
                 }
             }
@@ -1184,10 +1191,7 @@ impl SessionOrchestrator {
                 .and_then(TrackedTask::claim_end);
             // Newer user intent replaces a bootstrap prompt still waiting for `SessionReady`.
             // Physical input is not an instruction, so it leaves the prompt in place.
-            if !matches!(
-                reason,
-                PreemptReason::InputNack | PreemptReason::CommandInterrupted(_)
-            ) {
+            if !automatic_hold && !matches!(reason, PreemptReason::InputNack) {
                 st.pending_bootstrap_prompt = None;
             }
             if matches!(reason, PreemptReason::SessionClosed) {
@@ -1230,7 +1234,7 @@ impl SessionOrchestrator {
             );
         }
         // Interrupted turns already ran their own scoped cleanup.
-        if was_running && !matches!(reason, PreemptReason::CommandInterrupted(_)) {
+        if was_running && !automatic_hold {
             if let Err(err) = self.handle.abort_in_flight().await {
                 debug!(%err, "abort_in_flight during preemption returned benign error");
             }
@@ -2231,6 +2235,14 @@ impl SessionOrchestrator {
                 self.clean_up_failed_turn(cleanup).await;
                 return Err(("command_send_failed", err));
             }
+            // Use sanitized commands, not the original stream with tool wrappers.
+            let standalone_note = {
+                let mut ops = delta_sink.filter.model_prefix.lines()
+                    .filter_map(|line| line.split_whitespace().next())
+                    .filter(|op| !op.starts_with(['#', '`']) && !op.starts_with("//"));
+                matches!(ops.next().map(str::to_ascii_lowercase).as_deref(), Some("note" | "computer.note"))
+                    && ops.next().is_none()
+            };
             // Do not record skipped actions or extract notes from the rejected suffix.
             if delta_sink.filter.rejected {
                 raw_content = std::mem::take(&mut delta_sink.filter.model_prefix);
@@ -2324,7 +2336,7 @@ impl SessionOrchestrator {
                     );
                     task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(fence));
                 }
-                task.commands_ran |= summary.ran_action;
+                task.commands_ran |= summary.ran_action && !standalone_note;
                 task.commands_not_run |= summary.skipped_or_failed_action;
                 let commands_ran = task.commands_ran;
                 let only_unrun_commands = !commands_ran && task.commands_not_run;
@@ -2676,6 +2688,12 @@ impl SessionOrchestrator {
             consecutive_empty_turns = 0;
             consecutive_parse_error_turns = 0;
 
+            // A delivered standalone reply yields the floor. It is not evidence of
+            // desktop success. Mixed action turns still require normal verification.
+            let await_input = summary.ran_action
+                && !summary.skipped_or_failed_action
+                && turn_peer_errors.is_empty()
+                && standalone_note;
             let mut outcome_desc = format_turn_outcome(&summary);
             if !turn_peer_errors.is_empty() {
                 outcome_desc.push_str(&format!(
@@ -2757,6 +2775,16 @@ impl SessionOrchestrator {
                         outcome_desc,
                     );
                 }
+            }
+            if await_input {
+                let _ = cleanup.await;
+                let stopped = self.preempt_immediately(
+                    PreemptReason::AwaitingInput(epoch), true, Some(TrackedTaskLifecycle::Suspended),
+                ).await;
+                if let Some(id) = stopped.task_id {
+                    self.show_task_stopped(id).await;
+                }
+                return Ok(());
             }
             is_verification = true;
         }

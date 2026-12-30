@@ -3743,6 +3743,42 @@ while (read(STDIN, my $head, 9) == 9) {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn standalone_note_waits_for_input_without_redrawing() {
+        const GOAL: &str = "Find the selected item";
+        let session = SpokenQueue::start(&[SAY_CONTINUE], None, |_, nth| match nth {
+            1 => Some("```og\nog note 18 100,100:Which item?\n```\n"),
+            2 => Some("press f1\n"),
+            _ => Some("finish\n"),
+        }).await;
+        session.sim.send_text_prompt(GOAL).await.unwrap();
+        session.wait_for("hold or unexpected replay", |s| {
+            !task_ends(&s.events(), 1).is_empty() || s.goals().len() > 1
+        }).await;
+        {
+            use sky_bridge_protocol::CommandPayload;
+            let updates = session.executor.updates.lock().await;
+            let ink: Vec<_> = updates.iter().filter_map(|(_, update)| match update {
+                CommandUpdate::Ready { command: CommandPayload::Ink { tool, gesture, color, .. }, .. } =>
+                    Some((tool.as_str(), gesture.as_deref(), color.as_deref())),
+                _ => None,
+            }).collect();
+            assert_eq!(ink, [("bg", Some("off"), None), ("text1", None, None)]);
+        }
+        assert_eq!(session.goals(), [GOAL]);
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_cancelled awaiting_input"]);
+        use sky_bridge_protocol::{compile_og_line, CommandPayload, OgCompiledLine};
+        let colored = compile_og_line("note #ffcc00 18 100,100:Which item?", None, None).unwrap();
+        assert!(matches!(colored, Some(OgCompiledLine::Commands(ref cmds))
+            if matches!(cmds.first(), Some(CommandPayload::Ink {
+                gesture: Some(g), color: Some(c), ..
+            }) if g == "on" && c == "#ffcc00")));
+        session.speak().await;
+        session.wait_for("resume after note", |s| s.goals().len() >= 3).await;
+        assert_eq!(session.decisions(), [(Some(GOAL.to_owned()), true, 0)]);
+        session.close().await;
+    }
+
     /// The queued item waits out the pause, and the suspended goal goes first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spoken_queue_survives_pause_and_runs_after_the_resumed_goal() {
