@@ -2,16 +2,12 @@ use crate::config::AgentServerConfig;
 use crate::cua_client::{
     rescale_og_line_norm1000, CuaClient, CuaConversationHistory, CuaDeltaSink, CuaFrameInput,
     CuaStreamOutcome, DeepSeekTurnTelemetry, InferenceTimeout, RetryableRequestError, EMPTY_REPLY_NOTICE,
-    PARSE_GUIDANCE, REPLY_CUT_OFF_NOTICE, UNACTED_FINISH_NOTICE,
+    REPLY_CUT_OFF_NOTICE,
 };
 use crate::deepseek_client::DeepSeekCuaClient;
 use crate::local_speech::{LocalSpeechClient, SpokenInstructionHandler};
 use crate::model_trace::{CuaTurnTraceRecord, SessionModelTracer};
 use crate::providers::{ResolvedCoordSpace, VoiceProtocol};
-use crate::spoken_intent::{
-    route_with_pending, EarlyAction, PreviewJob, PreviewKey, SpokenIntent, SpokenIntentClassifier,
-    SpokenIntentInput,
-};
 use crate::text_context::{self, TextTurns};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -20,16 +16,11 @@ use sky_bridge_protocol::{
     SkyBridgeAgentBackend, SkyBridgeSessionHandler, TaskRecord, TaskSource, TurnCommandTimes,
 };
 use sky_bridge_protocol::guardian::ConfirmResolver;
-use sky_bridge_protocol::named_app::{classify_task, DraftClassifier, DraftRules, Frontmost, LocalTask};
-use sky_bridge_protocol::outcome_verifier::{
-    NoopOutcomeVerifier, OutcomeVerifier, VerificationEvidence, VerificationInput,
-    VerificationOutcome,
-};
 use sky_bridge_server_kit::frame_sampler::SessionJpeg;
 use sky_bridge_server_kit::{
     format_turn_outcome, parse_offer_notes_config, unix_now_ms, AdaptiveFrameSampler,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -37,18 +28,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-#[path = "activation.rs"]
-mod activation;
-pub use activation::{AppActivation, AppTarget};
-
 const HUD_STATUS_LABEL_ID: &str = "skydive_status";
-
-#[derive(Clone)]
-struct LocalChecks {
-    frontmost: Frontmost,
-    classifier: Arc<dyn DraftClassifier>,
-    activation: Option<Arc<dyn AppActivation>>,
-}
 
 /// `SkyBridgeAgentBackend` with one main vision model, built on `sky-bridge-server-kit`
 /// (100% decoupled from the `sky-bridge` proxy).
@@ -56,13 +36,6 @@ pub struct CascadeOrchestratorBackend {
     config: Arc<AgentServerConfig>,
     cua: CuaClient,
     sampler: AdaptiveFrameSampler,
-    /// `None` asks the session's own model.
-    spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
-    local_checks: Option<LocalChecks>,
-    /// Off by default (#19). Sessions only call it when `verifier_attached` is set.
-    /// See `sky_bridge_protocol::outcome_verifier`.
-    outcome_verifier: Arc<dyn OutcomeVerifier>,
-    verifier_attached: bool,
     guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
     text_vision: Option<Arc<dyn text_vision::Source>>,
 }
@@ -80,10 +53,6 @@ impl CascadeOrchestratorBackend {
             config: Arc::new(config),
             cua,
             sampler,
-            spoken_intent: None,
-            local_checks: None,
-            outcome_verifier: Arc::new(NoopOutcomeVerifier),
-            verifier_attached: false,
             guardian_confirm: None,
             text_vision: None,
         })
@@ -93,48 +62,8 @@ impl CascadeOrchestratorBackend {
     #[must_use]
     pub fn with_codex_settings(mut self, settings: crate::SharedCodexSettings) -> Self {
         if let CuaClient::Codex(native, _) = &mut self.cua {
-            *native = crate::native_codex::NativeCodex::with_settings(settings);
+            *native = crate::native_codex::NativeCodex::for_config(&self.config, settings);
         }
-        self
-    }
-
-    /// Only the embedded same-Mac profile owns a local foreground observer.
-    #[must_use]
-    pub fn with_frontmost(self, observer: Frontmost) -> Self {
-        self.with_local_classifier(observer, Arc::new(DraftRules))
-    }
-
-    /// Replace draft interpretation without replacing the same-host input guard.
-    #[must_use]
-    pub fn with_local_classifier(
-        mut self,
-        frontmost: Frontmost,
-        classifier: Arc<dyn DraftClassifier>,
-    ) -> Self {
-        self.local_checks = Some(LocalChecks {
-            frontmost,
-            classifier,
-            activation: None,
-        });
-        self
-    }
-
-    /// Attach only to a local profile whose signaling peer was authenticated.
-    #[must_use]
-    pub fn with_app_activation(mut self, desktop: Arc<dyn AppActivation>) -> Self {
-        if let Some(checks) = self.local_checks.as_mut() {
-            checks.activation = Some(desktop);
-        }
-        self
-    }
-
-    /// Override final transcript classification for sessions on this backend.
-    #[must_use]
-    pub fn with_spoken_intent_classifier(
-        mut self,
-        classifier: Arc<dyn SpokenIntentClassifier>,
-    ) -> Self {
-        self.spoken_intent = Some(classifier);
         self
     }
 
@@ -156,23 +85,10 @@ impl CascadeOrchestratorBackend {
         self
     }
 
-    /// Require confirmation before planner-driven completion in new sessions.
-    /// Any other answer fails the task, including `Skipped` and a timeout.
-    #[must_use]
-    pub fn with_outcome_verifier(mut self, verifier: Arc<dyn OutcomeVerifier>) -> Self {
-        self.outcome_verifier = verifier;
-        self.verifier_attached = true;
-        self
-    }
-
     pub fn config(&self) -> &AgentServerConfig {
         &self.config
     }
 
-    /// The attached verifier, or the no-op default that sessions never call.
-    pub fn outcome_verifier(&self) -> &Arc<dyn OutcomeVerifier> {
-        &self.outcome_verifier
-    }
 }
 
 #[async_trait]
@@ -186,7 +102,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
         let reasoning_effort = offer.reasoning_effort.clone();
         let static_thinking =
             DeepSeekCuaClient::reasoning_effort_enables_thinking(&reasoning_effort);
-        let orchestrator = SessionOrchestrator::new_with_classifier(
+        let orchestrator = SessionOrchestrator::new_with_adapters(
             session_id.clone(),
             offer,
             handle,
@@ -197,9 +113,6 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
                 _ => self.cua.clone(),
             },
             self.sampler.clone(),
-            self.spoken_intent.clone(),
-            self.local_checks.clone(),
-            self.verifier_attached.then(|| self.outcome_verifier.clone()),
             self.guardian_confirm.clone(),
             self.text_vision.clone(),
         )?;
@@ -223,10 +136,9 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
 enum PreemptReason {
     AudioClear,
     InputNack,
-    CommandInterrupted(u64),
     AwaitingInput(u64),
     NewTypedPrompt,
-    SpokenInstruction(DecisionFence),
+    SpokenInstruction(u64),
     SessionClosed,
 }
 
@@ -235,7 +147,6 @@ impl PreemptReason {
         match self {
             Self::AudioClear => "audio_clear",
             Self::InputNack => "computer.input.nack",
-            Self::CommandInterrupted(_) => "command_interrupted",
             Self::AwaitingInput(_) => "awaiting_input",
             Self::NewTypedPrompt => "new_text_prompt",
             Self::SpokenInstruction(_) => "spoken_instruction",
@@ -247,9 +158,10 @@ impl PreemptReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackedTaskLifecycle {
     Executing,
+    Superseded,
     /// Interrupted by the app or physical input.
     Paused,
-    /// Stopped by a spoken request, and held until the user continues.
+    /// The model explicitly requested an answer.
     Suspended,
     Completed,
     Cancelled,
@@ -308,46 +220,18 @@ struct TrackedTask {
     task_id: u64,
     title: String,
     goal: String,
-    /// What the app was told, to show the task as active again when it resumes.
-    record: TaskRecord,
-    /// The goal was held and then continued.
-    resumed: bool,
-    method: Option<String>,
     input_policy: sky_bridge_protocol::guardian::TaskInputPolicy,
-    local_task: Option<LocalTask>,
-    focus: Option<AppTarget>,
-    turns_started: usize,
     origin_event_id: Option<String>,
     last_turn_ntp_ms: Option<i64>,
     /// Only a frame newer than this can show the result of every command sent so far. Unlike
     /// `last_turn_ntp_ms`, it is never cleared or moved back.
     action_fence_ntp_ms: Option<i64>,
-    /// The client ran an action for this task. Kept across interrupted turns.
-    commands_ran: bool,
-    /// The client reported skipping or failing an action for this task. Missing results do not
-    /// count. Kept across turns.
-    commands_not_run: bool,
     lifecycle: TrackedTaskLifecycle,
     extracted_note_lines: Vec<String>,
     /// The newest turn that started.
     last_turn: Option<usize>,
     /// The end of this task has been logged, or is about to be.
     end_claimed: bool,
-    idle_start: Option<IdleStart>,
-}
-
-/// A task that a spoken instruction started while nothing was running, held or queued. Speech
-/// that followed the instruction before the run began had no other task to refer to.
-struct IdleStart {
-    utterance: u32,
-    /// From the epoch the instruction was decided in up to, but not including, that of its run.
-    before_run: std::ops::Range<u64>,
-}
-
-impl IdleStart {
-    fn preceded(&self, utterance: u32, heard: u64) -> bool {
-        self.utterance.checked_add(1) == Some(utterance) && self.before_run.contains(&heard)
-    }
 }
 
 /// Task id and newest turn of a task whose end must be logged now.
@@ -370,136 +254,37 @@ type RunFailure = (&'static str, anyhow::Error);
 /// Fixed error code and message for the app. Never includes a transcript or an app name.
 type Refusal = (&'static str, &'static str);
 
-const QUEUE_FULL: Refusal = (
-    "queue_full",
-    "The queue is full. The newest request was not added.",
-);
-const CONTINUE_NOT_READY: Refusal = (
-    "continue_not_ready",
-    "Could not continue: the session is not ready.",
-);
-const CONTINUE_INTERRUPTED: Refusal = (
-    "continue_interrupted",
-    "Could not continue: the session changed while work was held.",
-);
-const CONTINUE_APP_CHANGED: Refusal = (
-    "continue_app_changed",
-    "Could not continue: the front app changed or could not be checked.",
-);
-
-const SPEECH_NOT_ROUTED: Refusal = (
-    "speech_not_routed",
-    "Could not interpret the spoken request. It was not applied.",
-);
-
-const MAX_QUEUED_INSTRUCTIONS: usize = 4;
-/// Utterances that may wait while an earlier one is being decided.
-const MAX_UNDECIDED_SPEECH: usize = 4;
-/// Time for one decision, which is usually one short model request.
-const DECISION_TIMEOUT: Duration = Duration::from_secs(4);
-/// Total lifetime of a final, including queueing, classification and reclassification.
-const MAX_DECISION_WAIT: Duration = Duration::from_secs(5);
-/// A longer incomplete utterance is refused, never shortened.
-const MAX_PENDING_SPEECH_BYTES: usize = 4096;
-/// Method hint for a resumed goal that has no spoken correction.
-const RESUMED_METHOD: &str = "keep the current method";
-
-#[derive(Clone)]
-struct QueuedInstruction {
-    text: String,
-    utterance: u32,
-}
-
-/// The conditions under which held work may continue.
-struct WorkHold {
-    /// Read after the cancellation that caused the hold.
-    epoch: u64,
-    /// The suspended goal, still in `current_task`. `None` when only the queue is held.
-    task_id: Option<u64>,
-    /// Never logged. `None` without an observer or a reliable answer.
-    frontmost: Option<(String, String)>,
-}
-
-/// The state a spoken decision was made against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DecisionFence {
-    epoch: u64,
-    stop_safe_transitions: u64,
-}
-
-impl DecisionFence {
-    /// Only stops may cross a queue start or physical interruption. A typed replacement,
-    /// clear or other invalidation always wins. Check under the same lock as the action.
-    fn still_applies(self, st: &OrchestratorState, stops_work: bool) -> bool {
-        let stop_safe_transitions = st.stop_safe_transitions - self.stop_safe_transitions;
-        !st.closed
-            && st.generation_epoch == self.epoch + stop_safe_transitions
-            && (stop_safe_transitions == 0 || stops_work)
-    }
-}
-
 /// Where a new task comes from, and the epoch it needs to still be current.
 #[derive(Clone, Copy)]
 enum StartSource {
     Initial { epoch: u64 },
-    Typed,
-    /// `idle_epoch` is the epoch of the decision, if the session was idle since before the
-    /// instruction ended.
-    Spoken { utterance: u32, epoch: u64, idle_epoch: Option<u64> },
-    /// `held` is set when the queue starts from a hold instead of after a completed task.
-    Queued { utterance: u32, epoch: u64, held: bool },
+    Typed { epoch: u64 },
+    Spoken { utterance: u32, epoch: u64 },
 }
 
 impl StartSource {
     fn as_str(self) -> &'static str {
         match self {
             Self::Initial { .. } => "initial",
-            Self::Typed => "typed",
+            Self::Typed { .. } => "typed",
             Self::Spoken { .. } => "spoken",
-            Self::Queued { .. } => "queued",
         }
     }
 
     fn utterance(self) -> Option<u32> {
         match self {
-            Self::Initial { .. } | Self::Typed => None,
-            Self::Spoken { utterance, .. } | Self::Queued { utterance, .. } => Some(utterance),
+            Self::Initial { .. } | Self::Typed { .. } => None,
+            Self::Spoken { utterance, .. } => Some(utterance),
         }
     }
 
     fn may_start(self, st: &OrchestratorState) -> bool {
-        !st.closed
-            && match self {
-                Self::Typed => true,
-                Self::Initial { epoch } | Self::Spoken { epoch, .. } => st.generation_epoch == epoch,
-                Self::Queued { epoch, held, .. } => {
-                    st.generation_epoch == epoch
-                        && st.hold.is_some() == held
-                        && !st.queue.is_empty()
-                }
-            }
+        let epoch = match self {
+            Self::Initial { epoch } | Self::Typed { epoch } | Self::Spoken { epoch, .. } => epoch,
+        };
+        !st.closed && st.generation_epoch == epoch
     }
 }
-
-/// Final replies arrive serially, but a recognizer may complete them out of order.
-#[derive(Default)]
-struct SpeechOrder(u32);
-
-impl SpeechOrder {
-    fn accept(&mut self, id: u32, intent: SpokenIntent) -> bool {
-        if id > self.0 {
-            // A pending addition or an ignored correction does not replace work.
-            // Commit steering and queued starts only when they actually take effect.
-            if matches!(intent, SpokenIntent::Instruction | SpokenIntent::Stop
-                | SpokenIntent::Pause | SpokenIntent::StopEverything) {
-                self.0 = id;
-            }
-            return true;
-        }
-        matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything)
-    }
-}
-
 /// Opening the Realtime connection ahead of the first turn. Dropping it stops the attempt.
 struct PreconnectJob(tokio::task::JoinHandle<()>);
 
@@ -540,7 +325,6 @@ impl SessionHandoff {
         history: &CuaConversationHistory,
         cancel: &CancellationToken,
         first_attempt: bool,
-        remaining_turns: usize,
     ) -> Option<crate::cua_client::PrefixJob> {
         self.preparation = cancel.child_token();
         let mut allow_roll = first_attempt;
@@ -552,7 +336,7 @@ impl SessionHandoff {
                 self.replacement = None;
             }
             let turn = history.next_turn_index();
-            if first_attempt && history.should_warm(remaining_turns) && self.replacement.is_none()
+            if first_attempt && history.should_warm() && self.replacement.is_none()
                 && turn >= self.next_attempt && !cancel.is_cancelled()
             {
                 self.replacement = client.prepare_replacement();
@@ -580,26 +364,17 @@ struct OrchestratorState {
     handoff: SessionHandoff,
     /// Set at most once, by the first `SessionReady`. Cleared on close.
     preconnect: Option<PreconnectJob>,
-    speech_order: SpeechOrder,
-    /// Cancelled and replaced whenever speech that is not an instruction yet must be dropped.
-    undecided_speech: CancellationToken,
+    last_final: u32,
+    speech_scope: CancellationToken,
     speech_epoch_floor: u64,
     session_ready: bool,
     pending_bootstrap_prompt: Option<(String, Option<String>)>,
     generation_epoch: u64,
-    /// When a run last completed or failed. Unlike other ends, that does not advance the epoch.
-    run_ended: Option<tokio::time::Instant>,
     active_run: Option<ActiveCuaRun>,
     current_task: Option<TrackedTask>,
     /// Persistent conversation history shared across all tasks within the same WebRTC session so
     /// visual context is never lost.
     cua_history: Option<CuaConversationHistory>,
-    /// Spoken instructions waiting for the current work, oldest first.
-    queue: VecDeque<QueuedInstruction>,
-    /// Set while work waits for `SpokenIntent::Continue`. Never set during an active run.
-    hold: Option<WorkHold>,
-    /// Epoch advances due only to queue starts or a physical interruption of live typing.
-    stop_safe_transitions: u64,
     closed: bool,
     next_telemetry_frame_id: u64,
     turn_telemetries: Vec<DeepSeekTurnTelemetry>,
@@ -610,69 +385,28 @@ struct OrchestratorState {
 }
 
 impl OrchestratorState {
-    /// Call after the epoch has advanced. Repeating it keeps the original hold.
-    fn hold_work(&mut self, task_id: Option<u64>, observer: Option<Frontmost>) {
-        if self.hold.is_some() || (task_id.is_none() && self.queue.is_empty()) {
-            return;
-        }
-        self.hold = Some(WorkHold {
-            epoch: self.generation_epoch,
-            task_id,
-            frontmost: observer.and_then(|observe| observe()),
-        });
-    }
-
-    fn suspended_task(&self) -> Option<&TrackedTask> {
-        let task_id = self.hold.as_ref()?.task_id?;
-        self.current_task
-            .as_ref()
-            .filter(|task| task.task_id == task_id)
-    }
-
-    fn routing_goal(&self) -> Option<String> {
-        self.current_task
-            .as_ref()
-            .filter(|_| self.active_run.is_some())
-            .or_else(|| self.suspended_task())
-            .map(|task| task.goal.clone())
-    }
-
-    /// Everything a routing decision for `text` depends on.
-    fn preview_key(&self, utterance: u32, epoch: u64, text: &str) -> PreviewKey {
-        PreviewKey {
-            utterance,
-            epoch,
-            generation: self.generation_epoch,
-            transitions: self.stop_safe_transitions,
-            text: text.to_owned(),
-            goal: self.routing_goal(),
-            held: self.hold.is_some(),
-            queued: self.queue.len(),
+    fn carry_peer_errors(&mut self) {
+        let errors = std::mem::take(&mut self.turn_peer_errors);
+        if let (Some(task), Some(history)) = (&self.current_task, &mut self.cua_history) {
+            history.record_late_feedback(task.task_id, errors);
         }
     }
 
-    /// Whether held work may continue now.
-    fn check_hold(&self, observer: Option<Frontmost>) -> std::result::Result<(), Refusal> {
-        if !self.session_ready || self.closed {
-            return Err(CONTINUE_NOT_READY);
+    fn last_status(&self) -> &'static str {
+        match self.current_task.as_ref().map(|t| t.lifecycle) {
+            Some(TrackedTaskLifecycle::Completed) => "model finished",
+            Some(TrackedTaskLifecycle::Cancelled) => "cancelled",
+            Some(TrackedTaskLifecycle::Suspended) => "waiting for input",
+            Some(TrackedTaskLifecycle::Failed) => "stopped with error",
+            Some(TrackedTaskLifecycle::Paused) => "paused",
+            Some(TrackedTaskLifecycle::Executing | TrackedTaskLifecycle::Superseded) => "interrupted",
+            None => "none",
         }
-        let Some(hold) = self
-            .hold
-            .as_ref()
-            .filter(|hold| hold.epoch == self.generation_epoch)
-        else {
-            return Err(CONTINUE_INTERRUPTED);
-        };
-        if let Some(observe) = observer {
-            let now = observe();
-            if now.is_none() || now != hold.frontmost {
-                return Err(CONTINUE_APP_CHANGED);
-            }
-        }
-        Ok(())
+    }
+    fn accepts_speech(&self, utterance: u32, epoch: u64) -> bool {
+        !self.closed && self.session_ready && epoch >= self.speech_epoch_floor && utterance > self.last_final
     }
 }
-
 /// Per-session orchestrator bridging WebRTC events, on-device speech, `CuaClient`, and
 /// native `Skydive.app` floating screen notes + `SkydiveNotesWindow`.
 pub struct SessionOrchestrator {
@@ -692,11 +426,6 @@ pub struct SessionOrchestrator {
     guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
     tracer: Option<SessionModelTracer>,
     speech: Option<LocalSpeechClient>,
-    /// `None` asks `cua`.
-    spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
-    local_checks: Option<LocalChecks>,
-    /// Set only when a verifier was explicitly attached.
-    outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
     /// Set only when a source was explicitly attached.
     text_vision: Option<Arc<dyn text_vision::Source>>,
     // A replacement must not start dispatching while steering stops the prior run.
@@ -704,241 +433,83 @@ pub struct SessionOrchestrator {
     state: Mutex<OrchestratorState>,
 }
 
-/// One accepted final transcript that still needs a decision.
-struct HeardInstruction {
+// Only an unchanged, complete proposal for the exact final request can be
+// delivered. Revisions never write to the desktop or authorize a provider tool.
+struct Proposal {
+    messages: Vec<serde_json::Value>,
+    input_epoch: u64,
+    model: String,
+    outcome: CuaStreamOutcome,
+}
+
+struct PreviewJob {
+    ready: tokio::sync::oneshot::Receiver<Proposal>,
     utterance: u32,
-    /// The run that was active when the speech started.
-    epoch: u64,
-    /// When the speech ended.
-    ended: tokio::time::Instant,
-    text: String,
-    arrived: Instant,
-    /// Cancelled once this utterance must no longer take effect.
-    superseded: CancellationToken,
-    /// An early routing request for this exact text. It only counts if its key still matches.
-    preview: Option<PreviewJob>,
+    cancel: CancellationToken,
 }
 
-type SpeechDecision = (SpokenIntent, DecisionFence, PreviewKey);
-
-/// The latest incomplete final. It does nothing unless the very next final completes it.
-struct PendingSpeech {
-    /// The utterance, and the state its `Wait` decision was made against.
-    key: PreviewKey,
-    arrived: Instant,
-    superseded: CancellationToken,
+impl Drop for PreviewJob {
+    fn drop(&mut self) { self.cancel.cancel(); }
 }
 
-impl PendingSpeech {
-    /// Whether the given utterance may still complete this one. Check before asking for a
-    /// decision, and again under the lock that accepts it.
-    fn may_join(&self, st: &OrchestratorState, utterance: u32, epoch: u64) -> bool {
-        !st.closed
-            && !self.superseded.is_cancelled()
-            && self.arrived.elapsed() <= MAX_DECISION_WAIT
-            && self.key.utterance.checked_add(1) == Some(utterance)
-            && self.key.epoch == epoch
-            && epoch >= st.speech_epoch_floor
-            && st.preview_key(self.key.utterance, epoch, &self.key.text) == self.key
-    }
-
-    /// Returns once this can no longer be completed.
-    async fn expired(&self) {
-        let deadline = tokio::time::Instant::from_std(self.arrived + MAX_DECISION_WAIT);
-        tokio::select! {
-            _ = self.superseded.cancelled() => {}
-            _ = tokio::time::sleep_until(deadline) => {}
-        }
-    }
-}
-
-/// Applies finals in order except for a confirmed Stop Everything during active work. The speech
-/// worker must stay free to handle a cancellation while a decision is pending.
 struct WeakSpeechHandler {
-    /// Audio callbacks are serial. Retain the exact prefix until its own final, never a timer.
-    committed: Mutex<BTreeMap<u32, (Instant, String)>>,
-    preview_input: std::sync::atomic::AtomicU64,
-    routing: Arc<Mutex<bool>>,
     target: Weak<SessionOrchestrator>,
-    undecided: tokio::sync::mpsc::Sender<HeardInstruction>,
-    /// The routing request for the newest preview. `None` unless speculative routing is enabled.
     preview: Option<Mutex<Option<PreviewJob>>>,
 }
 
 impl WeakSpeechHandler {
     fn spawn(target: Weak<SessionOrchestrator>) -> Self {
-        let (undecided, mut heard) =
-            tokio::sync::mpsc::channel::<HeardInstruction>(MAX_UNDECIDED_SPEECH);
-        let session = target.clone();
-        let routing = Arc::new(Mutex::new(false));
-        let busy = routing.clone();
-        // Ends with the speech worker, which owns the only sender.
-        tokio::spawn(async move {
-            let mut pending: Option<PendingSpeech> = None;
-            loop {
-                let next = match &pending {
-                    Some(incomplete) => tokio::select! {
-                        biased;
-                        _ = incomplete.expired() => None,
-                        next = heard.recv() => Some(next),
-                    },
-                    None => Some(heard.recv().await),
-                };
-                let Some(next) = next else {
-                    pending = None;
-                    *busy.lock().await = false;
-                    continue;
-                };
-                let Some(first) = next else { break };
-                let Some(orch) = session.upgrade() else { break };
-                let mut retained = busy.lock().await;
-                orch.route_finals(first, &mut heard, &mut pending).await;
-                *retained = pending.is_some();
-            }
-        });
-        // A later playback overlap can invalidate the entire utterance. A preview
-        // already sent to the provider cannot be recalled.
-        let speculative = std::env::var_os("SKY_BRIDGE_SPECULATIVE_ROUTING").is_none_or(|v| v == "1")
+        // A playback rejection at endpoint cannot retract an external request.
+        let enabled = std::env::var_os("SKY_BRIDGE_SPECULATIVE_ROUTING").is_none_or(|v| v == "1")
             && std::env::var("SKY_BRIDGE_PLAYBACK_GUARD").as_deref() != Ok("1");
-        Self {
-            committed: Default::default(),
-            preview_input: Default::default(),
-            routing,
-            target,
-            undecided,
-            preview: speculative.then(|| Mutex::new(None)),
-        }
+        Self { target, preview: enabled.then(|| Mutex::new(None)) }
     }
-
-    /// Take only this final’s matching request. A job for another utterance stays.
-    async fn take_preview(&self, utterance: u32, text: &str) -> Option<PreviewJob> {
-        let mut slot = self.preview.as_ref()?.lock().await;
-        if slot.as_ref()?.utterance() != utterance {
-            return None;
-        }
-        slot.take()?.for_final(text)
-    }
-}
-
-/// Never guess where a revised prefix ends. A correction can be issued as a fresh instruction.
-fn clause_remainder<'a>(prefix: &str, transcript: &'a str) -> Option<&'a str> {
-    let separator = |c: char| c.is_whitespace() || ",.!?;:，。！？；：".contains(c);
-    let words = prefix.trim_end_matches(separator);
-    if words.is_empty() { return None; }
-    let tail = transcript.strip_prefix(words)?;
-    (tail.is_empty() || tail.starts_with(separator)).then(|| tail.trim_start_matches(separator))
 }
 
 #[async_trait]
 impl SpokenInstructionHandler for WeakSpeechHandler {
     async fn on_partial_preview(&self, utterance: u32, epoch: u64, text: &str) {
-        let target = self.target.upgrade();
-        if let Some(orch) = target.as_ref().filter(|_| !text.trim().is_empty()) {
-            let mut st = orch.state.lock().await;
-            if epoch == st.generation_epoch {
-                st.handoff.invalidate();
-            }
-        }
-        let Some(preview) = &self.preview else {
-            return;
-        };
-        let mut slot = preview.lock().await;
-        // A previous utterance awaiting its final can still receive partials.
-        // Never let one cancel speculative routing for newer speech.
-        if slot.as_ref().is_some_and(|job| job.utterance() > utterance) {
-            return;
-        }
-        // Dropping the job cancels it. The older revision is obsolete even if this one is skipped.
+        let Some(slot) = &self.preview else { return };
+        let mut slot = slot.lock().await;
+        if slot.as_ref().is_some_and(|job| job.utterance > utterance) { return; }
         *slot = None;
-        // Finals arrive trimmed, and only an exact match can be reused.
-        let text = text.trim();
-        let Some(orch) = target else { return };
-        // A custom classifier only ever sees final transcripts.
-        if text.is_empty() || orch.spoken_intent.is_some() {
-            return;
-        }
-        let (key, superseded) = {
+        let Some(orch) = self.target.upgrade() else { return };
+        // A tentative transcript must never authorize independent execution.
+        if text.trim().is_empty() || !orch.config.native_interaction { return; }
+        let _start = orch.run_start.lock().await;
+        let running = {
             let st = orch.state.lock().await;
-            if st.closed || !st.session_ready || epoch < st.speech_epoch_floor || epoch != st.generation_epoch {
-                return;
-            }
-            (
-                st.preview_key(utterance, epoch, text),
-                st.undecided_speech.clone(),
-            )
+            if !st.accepts_speech(utterance, epoch) { return; }
+            st.active_run.is_some()
         };
-        if self.committed.lock().await.contains_key(&utterance) {
-            return;
+        if running {
+            let stopped = orch.preempt_immediately(
+                PreemptReason::SpokenInstruction(epoch), false, None,
+            ).await;
+            if stopped.epoch.is_none() { return; }
+            orch.retire_active_task(true).await;
         }
-        self.preview_input.store(orch.handle.input_epoch(), std::sync::atomic::Ordering::Relaxed);
-        *slot = Some(PreviewJob::start(key, orch.cua.clone(), superseded));
-    }
-
-    async fn on_natural_pause(&self, utterance: u32, epoch: u64) -> bool {
-        let Some(preview) = &self.preview else { return true };
-        let Some((key, action)) = preview.lock().await.as_ref().and_then(PreviewJob::early) else { return false };
-        if key.utterance != utterance || key.epoch != epoch || key.text.len() > MAX_PENDING_SPEECH_BYTES {
-            return true;
-        }
-        let Some(orch) = self.target.upgrade() else { return true };
-        let Ok(retained) = self.routing.try_lock() else { return true };
-        if *retained || self.undecided.capacity() != MAX_UNDECIDED_SPEECH { return true; }
-        let Ok(start) = orch.run_start.try_lock() else { return true };
-        let Ok(st) = orch.state.try_lock() else { return true };
-        let input = self.preview_input.load(std::sync::atomic::Ordering::Relaxed);
-        if st.closed || !st.session_ready || st.generation_epoch != epoch
-            || st.speech_epoch_floor > epoch || st.speech_order.0 >= utterance
-            || st.preview_key(utterance, epoch, &key.text) != key
-            || text_context::live_epoch(&orch.handle) != Some(input)
-        { return true; }
-        let Ok(mut committed) = self.committed.try_lock() else { return true };
-        committed.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(90));
-        if committed.len() >= MAX_UNDECIDED_SPEECH || committed.contains_key(&utterance) { return true; }
-        if action == EarlyAction::Pause {
-            if st.active_run.is_none() { return true; }
-            let fence = DecisionFence { epoch, stop_safe_transitions: st.stop_safe_transitions };
-            drop(st);
-            drop(start);
-            if orch.stop_work(fence, TrackedTaskLifecycle::Suspended).await {
-                committed.insert(utterance, (Instant::now(), key.text));
-            }
-            return true;
-        }
-        // No general planner or arbitrary command text here. A protected session waits for
-        // ordinary final routing and review. Never scroll into a running or suspended task.
-        if orch.guardian.is_some() || st.active_run.is_some() || st.hold.is_some()
-            || !st.queue.is_empty() || key.goal.is_some() { return true; }
-        let Some(frame) = orch.handle.latest_frame() else { return true };
-        if frame.received_at.elapsed() > Duration::from_millis(500) { return true; }
-        let mut turn = orch.handle.new_og_turn_streamer(frame.capture_ntp_ms);
-        let attempt = turn.dispatch_attempt();
-        let sent = tokio::time::timeout(Duration::from_millis(40),
-            turn.speech_scroll(action == EarlyAction::ScrollDown, input)).await;
-        if !attempt.started() && !matches!(sent, Ok(Ok(1))) { return true; }
-        // A timed-out write can already have reached the peer. Never replay that prefix.
-        committed.insert(utterance, (Instant::now(), key.text));
-        drop(st);
-        drop(start);
-        tokio::spawn(async move {
-            let receipt = turn.finish_with_timeout(Duration::from_secs(2)).await;
-            if !matches!(receipt, Ok(ref r) if r.ran_action && !r.uncertain_action && !r.was_interrupted) {
-                orch.report_refusal(("speech_scroll_uncertain", "Could not confirm the scroll. It will not be repeated.")).await;
-            }
-        });
-        true
+        let cancel = {
+            let mut st = orch.state.lock().await;
+            if !st.accepts_speech(utterance, epoch) { return; }
+            st.handoff.invalidate();
+            st.speech_scope.child_token()
+        };
+        let (send, ready) = tokio::sync::oneshot::channel();
+        *slot = Some(PreviewJob { utterance, ready, cancel: cancel.clone() });
+        let text = text.trim().to_owned();
+        let session = orch.clone();
+        tokio::spawn(async move { session.preview_revision(text, cancel, send).await });
     }
 
     async fn on_preview_discard(&self, utterance: Option<u32>) {
-        // A global preview invalidation can leave older finals waiting on the helper.
-        if let Some(id) = utterance { self.committed.lock().await.remove(&id); }
-        if let Some(preview) = &self.preview {
-            let mut slot = preview.lock().await;
-            if utterance.is_none() || slot.as_ref().map(PreviewJob::utterance) == utterance {
+        if let Some(slot) = &self.preview {
+            let mut slot = slot.lock().await;
+            if utterance.is_none() || slot.as_ref().map(|job| job.utterance) == utterance {
                 *slot = None;
             }
         }
     }
-
     async fn on_unheard(&self, epoch: Option<u64>, message: &'static str) {
         let Some(orch) = self.target.upgrade() else { return };
         // Queue only fixed feedback; Stop and replacement must win over stale speech.
@@ -964,56 +535,83 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         &self,
         utterance: u32,
         epoch: u64,
-        ended: tokio::time::Instant,
+        _ended: tokio::time::Instant,
         text: String,
     ) {
+        let proposal = if let Some(slot) = &self.preview {
+            let mut slot = slot.lock().await;
+            if slot.as_ref().is_some_and(|job| job.utterance == utterance) {
+                slot.take().and_then(|mut job| {
+                    if job.cancel.is_cancelled() { None } else { job.ready.try_recv().ok() }
+                })
+            } else { None }
+        } else { None };
+        let Some(orch) = self.target.upgrade() else { return };
+        if text.trim().is_empty() { return; }
         let arrived = Instant::now();
-        let prefix = self.committed.lock().await.remove(&utterance);
-        let text = if let Some((_, prefix)) = prefix {
-            self.take_preview(utterance, "").await;
-            match clause_remainder(&prefix, &text) {
-                Some("") => return,
-                Some(rest) => rest.to_owned(),
-                None => {
-                    if let Some(orch) = self.target.upgrade() {
-                        tokio::spawn(async move {
-                            orch.report_refusal(("speech_revision", "Recognition changed after an early action. Please repeat the correction.")).await;
-                        });
-                    }
-                    return;
-                }
-            }
-        } else { text };
-        let preview = self.take_preview(utterance, &text).await;
-        let Some(orch) = self.target.upgrade() else {
-            return;
-        };
-        let superseded = {
+        let _start = orch.run_start.lock().await;
+        {
             let mut st = orch.state.lock().await;
-            // A final can race the discard sent to the recognizer.
-            if st.closed || epoch < st.speech_epoch_floor {
-                return;
+            if !st.accepts_speech(utterance, epoch) { return; }
+            st.last_final = utterance;
+        }
+        let stopped = orch.preempt_immediately(PreemptReason::SpokenInstruction(epoch), false, None).await;
+        if let Some(epoch) = stopped.epoch {
+            if orch.start_task(text, None, None, StartSource::Spoken { utterance, epoch }, arrived, proposal).await.is_err() {
+                warn!(session_id = %orch.session_id, "could not deliver spoken task");
             }
-            st.handoff.invalidate();
-            st.undecided_speech.clone()
-        };
-        let heard = HeardInstruction {
-            utterance,
-            epoch,
-            ended,
-            text,
-            arrived,
-            superseded,
-            preview,
-        };
-        if self.undecided.try_send(heard).is_err() {
-            warn!(session_id = %orch.session_id, utterance, "too much undecided speech; utterance dropped");
-            tokio::spawn(async move { orch.report_refusal(SPEECH_NOT_ROUTED).await });
         }
     }
 }
 
 impl SessionOrchestrator {
+    // Run the same visual conversation on revisions, but never deliver provisional
+    // commands or commit a provider thread that contains a discarded transcript.
+    async fn preview_revision(self: Arc<Self>, text: String, cancel: CancellationToken, send: tokio::sync::oneshot::Sender<Proposal>) {
+        let Ok(Some(sample)) = self.sampler.sample_with_encoder(&self.handle, None, &cancel, &self.encoder).await else { return };
+        let epoch = self.handle.input_epoch();
+        let frame = CuaFrameInput {
+            width: sample.frame.width,
+            height: sample.frame.height,
+            capture_ntp_ms: sample.frame.capture_ntp_ms,
+            jpeg_bytes: sample.jpeg_bytes,
+        };
+        let (turn, messages) = {
+            let st = self.state.lock().await;
+            if cancel.is_cancelled() || st.closed { return; }
+            let history = if let Some(history) = &st.cua_history {
+                let mut history = history.clone();
+                history.start_next_task_preserving_context(text, st.last_status());
+                history
+            } else {
+                self.new_history(text)
+            };
+            (history.next_turn_index(), history.build_once(&frame, None, false).2)
+        };
+        let handle = self.handle.clone();
+        let mut client = self.cua.for_turn().with_observation_floor(epoch, None,
+            move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)));
+        if let CuaClient::Codex(native, _) = &mut client { *native = native.unpooled(); }
+        let thinking = DeepSeekCuaClient::reasoning_effort_enables_thinking(&self.reasoning_effort);
+        let model = client.model().into_owned();
+        let mut sink = crate::cua_client::FnDeltaSink(|_: &str| Ok(()));
+        if let Ok(outcome @ CuaStreamOutcome::Completed { .. }) = client.stream_turn_with_thinking(
+            turn, &frame, messages.clone(), thinking, cancel.clone(), &mut sink,
+        ).await {
+            if !cancel.is_cancelled() {
+                let _ = send.send(Proposal { messages, input_epoch: epoch, model, outcome });
+            }
+        }
+    }
+
+    fn new_history(&self, goal: String) -> CuaConversationHistory {
+        let mut history = CuaConversationHistory::new(goal, self.config.sliding_window_images);
+        history.execution_feedback = self.config.execution_feedback;
+        history.set_session_context(self.session_context.clone());
+        history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
+        history.set_coord_space(self.config.resolved_coord_space());
+        history
+    }
     pub fn new(
         session_id: String,
         offer: BootstrapSessionOffer,
@@ -1022,7 +620,7 @@ impl SessionOrchestrator {
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
     ) -> Result<Arc<Self>> {
-        Self::new_with_classifier(
+        Self::new_with_adapters(
             session_id,
             offer,
             handle,
@@ -1031,22 +629,16 @@ impl SessionOrchestrator {
             sampler,
             None,
             None,
-            None,
-            None,
-            None,
         )
     }
 
-    fn new_with_classifier(
+    fn new_with_adapters(
         session_id: String,
         offer: BootstrapSessionOffer,
         handle: SessionHandle,
         config: Arc<AgentServerConfig>,
         cua: CuaClient,
         sampler: AdaptiveFrameSampler,
-        spoken_intent: Option<Arc<dyn SpokenIntentClassifier>>,
-        local_checks: Option<LocalChecks>,
-        outcome_verifier: Option<Arc<dyn OutcomeVerifier>>,
         guardian_confirm: Option<Arc<dyn ConfirmResolver>>,
         text_vision: Option<Arc<dyn text_vision::Source>>,
     ) -> Result<Arc<Self>> {
@@ -1098,9 +690,6 @@ impl SessionOrchestrator {
             guardian,
             guardian_confirm,
             tracer,
-            spoken_intent,
-            local_checks,
-            outcome_verifier,
             text_vision,
             speech: speech_helper.map(|helper| {
                 let handler = WeakSpeechHandler::spawn(target.clone());
@@ -1113,19 +702,15 @@ impl SessionOrchestrator {
                         .is_ok_and(|value| value == "1"),
                 ),
                 preconnect: None,
-                speech_order: SpeechOrder::default(),
-                undecided_speech: CancellationToken::new(),
+                last_final: 0,
+                speech_scope: CancellationToken::new(),
                 speech_epoch_floor: 0,
                 session_ready: false,
                 pending_bootstrap_prompt: initial_bootstrap,
                 generation_epoch: 0,
-                run_ended: None,
                 active_run: None,
                 current_task: None,
                 cua_history: None,
-                queue: VecDeque::new(),
-                hold: None,
-                stop_safe_transitions: 0,
                 closed: false,
                 next_telemetry_frame_id: 1,
                 turn_telemetries: Vec::new(),
@@ -1142,7 +727,7 @@ impl SessionOrchestrator {
     /// Execute instant preemption on explicit cancellation/interruption sources:
     /// 1. Cancel in-flight DeepSeek HTTP/2 SSE stream (`CancellationToken`).
     /// 2. Emit `op: "cancelled"` for any `begin`'d-but-unfinalized commands (`abort_in_flight()`).
-    /// 3. Drop speech that has not become an instruction yet (`undecided_speech`, `discard()`).
+    /// 3. Discard uncommitted speech on stop or session teardown.
     /// 4. Advance post-interruption frame fence (`mark_nack_fence()` -> `+51 ms`) whenever an active
     ///    execution or physical client `nack` / `audio_clear` is preempted.
     async fn preempt_immediately(
@@ -1152,33 +737,16 @@ impl SessionOrchestrator {
         next_lifecycle: Option<TrackedTaskLifecycle>,
     ) -> Preempted {
         let started = Instant::now();
-        // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz whenever
-        // the user moves their physical mouse/trackpad, so it must not drop a sentence. A spoken
-        // instruction must not drop the next one either.
-        let drops_speech = !matches!(
-            reason,
-            PreemptReason::SpokenInstruction(_) | PreemptReason::InputNack
-                | PreemptReason::AwaitingInput(_)
-        );
-        let automatic_hold = matches!(
-            reason, PreemptReason::CommandInterrupted(_) | PreemptReason::AwaitingInput(_)
-        );
+        let drops_speech = matches!(reason, PreemptReason::AudioClear | PreemptReason::SessionClosed);
+        let automatic_hold = matches!(reason, PreemptReason::AwaitingInput(_));
         let (was_running, should_fence, task_id, stopped, ended, epoch) = {
             let mut st = self.state.lock().await;
             let out_of_date = match reason {
-                PreemptReason::CommandInterrupted(epoch) | PreemptReason::AwaitingInput(epoch) => {
-                    epoch != st.generation_epoch
-                }
-                PreemptReason::SpokenInstruction(decided) => {
-                    !decided.still_applies(&st, next_lifecycle.is_some())
-                }
+                PreemptReason::AwaitingInput(epoch) => epoch != st.generation_epoch,
+                PreemptReason::SpokenInstruction(heard) => heard < st.speech_epoch_floor,
                 _ => false,
             };
-            // Work that is already held keeps its hold, which depends on the epoch.
-            let already_held = next_lifecycle == Some(TrackedTaskLifecycle::Suspended)
-                && st.active_run.is_none()
-                && st.hold.is_some();
-            if out_of_date || already_held {
+            if out_of_date || st.closed {
                 return Preempted {
                     was_running: false,
                     task_id: None,
@@ -1186,15 +754,24 @@ impl SessionOrchestrator {
                 };
             }
             st.handoff.invalidate();
-            // A command interruption holds work, but is not newer user intent. Discard
-            // unfinished audio as before, while letting finalized stops resolve.
-            if drops_speech && !automatic_hold {
-                std::mem::take(&mut st.undecided_speech).cancel();
-            }
-            if let Some(task) = &st.current_task {
-                task.input_policy.revoke_submission();
-            }
+            std::mem::take(&mut st.speech_scope).cancel();
             let had_active_run = if let Some(active) = st.active_run.take() {
+                if matches!(reason, PreemptReason::AudioClear) {
+                    if let CuaClient::Codex(native, _) = &self.cua {
+                        // Address this turn before retiring its dispatch token.
+                        match native.steer_stop(&active.cancel) {
+                            Ok(Some(ack)) => {
+                                tokio::spawn(async move {
+                                    if !matches!(tokio::time::timeout(Duration::from_secs(3), ack).await, Ok(Ok(()))) {
+                                        warn!("provider stop not confirmed");
+                                    }
+                                });
+                            }
+                            Err(_) => warn!("provider stop not delivered"),
+                            Ok(None) => {}
+                        }
+                    }
+                }
                 active.cancel.cancel();
                 true
             } else {
@@ -1202,9 +779,6 @@ impl SessionOrchestrator {
             };
             if had_active_run || !matches!(reason, PreemptReason::InputNack) {
                 st.generation_epoch += 1;
-                if automatic_hold || matches!(reason, PreemptReason::InputNack) {
-                    st.stop_safe_transitions += 1;
-                }
             }
             if drops_speech {
                 st.speech_epoch_floor = st.generation_epoch;
@@ -1234,12 +808,6 @@ impl SessionOrchestrator {
                 st.closed = true;
                 st.preconnect = None;
             }
-            if st.closed || next_lifecycle == Some(TrackedTaskLifecycle::Cancelled) {
-                st.queue.clear();
-                st.hold = None;
-            } else if next_lifecycle.is_some() {
-                st.hold_work(transitioned, self.frontmost_observer());
-            }
             (
                 had_active_run,
                 force_nack_fence || had_active_run,
@@ -1249,11 +817,7 @@ impl SessionOrchestrator {
                 st.generation_epoch,
             )
         };
-        let end_reason = match reason {
-            PreemptReason::SpokenInstruction(_) => "spoken_stop",
-            _ => reason.as_str(),
-        };
-        self.log_task_end(ended, "cua_task_cancelled", end_reason);
+        self.log_task_end(ended, "cua_task_cancelled", reason.as_str());
 
         if drops_speech {
             if let Some(speech) = self.speech.as_ref() {
@@ -1312,10 +876,6 @@ impl SessionOrchestrator {
         }
     }
 
-    fn frontmost_observer(&self) -> Option<Frontmost> {
-        self.local_checks.as_ref().map(|checks| checks.frontmost)
-    }
-
     /// Logs how a task ended. Completed tasks are logged by `complete_task_if_current`.
     fn log_task_end(&self, ended: Option<EndedTask>, stage: &'static str, reason: &'static str) {
         let Some((task_id, turn)) = ended else {
@@ -1332,34 +892,61 @@ impl SessionOrchestrator {
         );
     }
 
-    /// Ends a task that was stopped for a new instruction that then did not start. The queue has
-    /// nothing left to wait for, so it is held.
-    async fn end_stopped_task(&self, stage: &'static str, reason: &'static str) {
-        let ended = {
-            let mut st = self.state.lock().await;
-            let running = st.active_run.is_some();
-            if !running {
-                st.hold_work(None, self.frontmost_observer());
-            }
-            st.current_task
-                .as_mut()
-                .filter(|_| !running)
-                .and_then(TrackedTask::claim_end)
+    // External interrupts must invalidate dispatch even during startup. Only serialize
+    // publication afterwards; speech and prompt callbacks already hold run_start.
+    async fn interrupt_task(&self, reason: PreemptReason) {
+        let next = if reason == PreemptReason::InputNack {
+            TrackedTaskLifecycle::Paused
+        } else {
+            TrackedTaskLifecycle::Cancelled
         };
-        self.log_task_end(ended, stage, reason);
+        let stopped = self
+            .preempt_immediately(reason, reason != PreemptReason::SessionClosed, Some(next))
+            .await;
+        let _start = self.run_start.lock().await;
+        if stopped.epoch != Some(self.state.lock().await.generation_epoch) {
+            return; // A newer start retired the previous record before its own upsert.
+        }
+        self.retire_active_task(false).await;
+        if reason == PreemptReason::AudioClear
+            || (reason == PreemptReason::InputNack && stopped.was_running)
+        {
+            let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
+        }
     }
 
-    async fn start_or_replace_cua_task(
-        self: &Arc<Self>,
-        goal: String,
-        submission_id: Option<String>,
-        origin_event_id: Option<String>,
-        source: StartSource,
-        arrived: Instant,
-    ) -> Result<()> {
-        let _start = self.run_start.lock().await;
-        self.start_task(goal, submission_id, origin_event_id, source, arrived)
-            .await
+    // Caller holds run_start. This also covers an active task restored from a
+    // snapshot, for which there is no local run. Never demote it to an idle queue.
+    async fn retire_active_task(&self, replacing: bool) {
+        let Some(id) = self.handle.active_task_id().await else {
+            return;
+        };
+        let (origin, ended, superseded) = {
+            let mut st = self.state.lock().await;
+            match st.current_task.as_mut().filter(|task| task.task_id == id) {
+                Some(task) => {
+                    let ended = task.claim_end();
+                    let superseded = replacing && ended.is_some();
+                    if ended.is_some() {
+                        task.lifecycle = if superseded {
+                            TrackedTaskLifecycle::Superseded
+                        } else {
+                            TrackedTaskLifecycle::Cancelled
+                        };
+                    }
+                    (task.origin_event_id.clone(), ended, superseded)
+                }
+                None => (None, None, replacing),
+            }
+        };
+        if superseded {
+            self.log_task_end(ended, "cua_task_replaced", "new_instruction");
+        } else {
+            self.log_task_end(ended, "cua_task_cancelled", "empty_instruction");
+        }
+        if self.handle.cancel_task(id, origin, superseded).await.is_err() {
+            warn!(session_id = %self.session_id, task_id = id, "could not deliver task cancellation");
+        }
     }
 
     /// The caller must hold `run_start`.
@@ -1370,14 +957,19 @@ impl SessionOrchestrator {
         origin_event_id: Option<String>,
         source: StartSource,
         arrived: Instant,
+        proposal: Option<Proposal>,
     ) -> Result<()> {
         let trimmed_goal = goal.trim().to_owned();
-        if trimmed_goal.is_empty() {
-            self.end_stopped_task("cua_task_cancelled", "empty_instruction")
-                .await;
+        // Retire before publishing: the generic task store otherwise queues the
+        // previous active ID. Stop may have claimed cancellation while we waited.
+        if !source.may_start(&*self.state.lock().await) {
             return Ok(());
         }
-        // Something newer may have happened while waiting for `run_start`.
+        self.retire_active_task(!trimmed_goal.is_empty()).await;
+        if trimmed_goal.is_empty() {
+            let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
+            return Ok(());
+        }
         if !source.may_start(&*self.state.lock().await) {
             return Ok(());
         }
@@ -1398,16 +990,16 @@ impl SessionOrchestrator {
             task_id,
             title.clone(),
             trimmed_goal.clone(),
-            TaskSource::Typed,
+            if source.utterance().is_some() { TaskSource::SpokenSummary } else { TaskSource::Typed },
             submission_id,
         );
         if let Err(err) = self
             .handle
-            .upsert_task(record.clone(), origin_event_id.clone())
+            .upsert_task(record, origin_event_id.clone())
             .await
         {
-            self.end_stopped_task("cua_task_replaced", "new_instruction")
-                .await;
+            // Store mutation precedes the wire send, even when that send fails.
+            let _ = self.handle.cancel_task(task_id, origin_event_id, false).await;
             self.log_task_end(Some((task_id, None)), "cua_task_failed", "start_failed");
             return Err(err);
         }
@@ -1417,113 +1009,53 @@ impl SessionOrchestrator {
             .await;
 
         let cancel = CancellationToken::new();
-        let mut refusal = None;
         let started = 'commit: {
             let mut st = self.state.lock().await;
             if !source.may_start(&st) {
                 break 'commit None;
             }
-            // Publishing the task can yield long enough for focus to change.
-            if matches!(source, StartSource::Queued { held: true, .. }) {
-                if let Err(reason) = st.check_hold(self.frontmost_observer()) {
-                    refusal = Some(reason);
-                    break 'commit None;
-                }
-            }
-            if let Some(id) = source.utterance() {
-                st.speech_order.0 = st.speech_order.0.max(id);
-            }
-            // A new objective always ends a hold. Other queued items stay.
-            st.hold = None;
-            if matches!(source, StartSource::Queued { .. }) {
-                st.queue.pop_front();
-                st.stop_safe_transitions += 1;
-            }
             if let Some(prev) = st.active_run.take() {
                 prev.cancel.cancel();
             }
-            let prev_outcome = match st.current_task.as_ref().map(|t| t.lifecycle) {
-                Some(TrackedTaskLifecycle::Completed) => "completed",
-                // The user dropped a suspended goal by starting another one.
-                Some(TrackedTaskLifecycle::Cancelled | TrackedTaskLifecycle::Suspended) => {
-                    "cancelled"
-                }
-                Some(TrackedTaskLifecycle::Failed) => "stopped with error",
-                Some(TrackedTaskLifecycle::Paused) => "paused",
-                Some(TrackedTaskLifecycle::Executing) => "replaced by new instruction",
-                None => "none",
-            };
+            let prev_outcome = st.last_status();
             st.handoff.invalidate();
             if let Some(existing_history) = st.cua_history.as_mut() {
                 existing_history
                     .start_next_task_preserving_context(trimmed_goal.clone(), prev_outcome);
             } else {
-                let mut history = CuaConversationHistory::new(
-                    trimmed_goal.clone(),
-                    self.config.sliding_window_images,
-                );
-                history.set_session_context(self.session_context.clone());
-                history.set_enabled_symbolic_hotkeys(self.enabled_symbolic_hotkeys.clone());
-                history.set_coord_space(self.config.resolved_coord_space());
-                st.cua_history = Some(history);
+                st.cua_history = Some(self.new_history(trimmed_goal.clone()));
             }
-            st.turn_peer_errors.clear();
+            st.carry_peer_errors();
             st.generation_epoch += 1;
             let epoch = st.generation_epoch;
-            let replaced = st.current_task.as_mut().and_then(TrackedTask::claim_end);
             st.current_task = Some(TrackedTask {
                 task_id,
                 title,
                 input_policy: sky_bridge_protocol::guardian::TaskInputPolicy::for_goal(
                     &trimmed_goal,
                 ),
-                focus: self.local_checks.as_ref().and_then(|_| AppTarget::parse(&trimmed_goal)),
-                local_task: self.local_checks.as_ref().map(|checks| {
-                    classify_task(
-                        trimmed_goal.clone(),
-                        checks.frontmost,
-                        checks.classifier.clone(),
-                    )
-                }),
                 goal: trimmed_goal,
-                record,
-                resumed: false,
-                method: None,
-                turns_started: 0,
-                origin_event_id,
+                origin_event_id: origin_event_id.clone(),
                 last_turn_ntp_ms: None,
                 action_fence_ntp_ms: None,
-                commands_ran: false,
-                commands_not_run: false,
                 lifecycle: TrackedTaskLifecycle::Executing,
                 extracted_note_lines: Vec::new(),
                 last_turn: None,
                 end_claimed: false,
-                idle_start: match source {
-                    StartSource::Spoken { utterance, idle_epoch: Some(idle), .. } => {
-                        Some(IdleStart { utterance, before_run: idle..epoch })
-                    }
-                    _ => None,
-                },
             });
             st.active_run = Some(ActiveCuaRun {
                 cancel: cancel.clone(),
             });
-            Some((epoch, replaced))
+            Some(epoch)
         };
-        let Some((epoch, replaced)) = started else {
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-            let _ = self.handle.finish_task(task_id, None).await;
-            self.log_task_end(Some((task_id, None)), "cua_task_cancelled", "superseded");
-            if let Some(reason) = refusal {
-                self.report_refusal(reason).await;
+        let Some(epoch) = started else {
+            if self.handle.cancel_task(task_id, origin_event_id, false).await.is_err() {
+                warn!(session_id = %self.session_id, task_id, "could not deliver startup cancellation");
             }
+            let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
+            self.log_task_end(Some((task_id, None)), "cua_task_cancelled", "startup_interrupted");
             return Ok(());
         };
-        self.log_task_end(replaced, "cua_task_replaced", "new_instruction");
         info!(
             stage = "cua_task_started",
             unix_ms = unix_now_ms(),
@@ -1533,14 +1065,14 @@ impl SessionOrchestrator {
             "instruction handed to the task runner"
         );
 
-        self.spawn_run(epoch, cancel);
+        self.spawn_run(epoch, cancel, proposal);
         Ok(())
     }
 
-    fn spawn_run(self: &Arc<Self>, epoch: u64, cancel: CancellationToken) {
+    fn spawn_run(self: &Arc<Self>, epoch: u64, cancel: CancellationToken, proposal: Option<Proposal>) {
         let orch = Arc::clone(self);
         tokio::spawn(async move {
-            let result = orch.run_cua_loop(epoch, cancel).await;
+            let result = orch.run_cua_loop(epoch, cancel, proposal).await;
             {
                 let mut st = orch.state.lock().await;
                 if st.generation_epoch == epoch {
@@ -1562,22 +1094,9 @@ impl SessionOrchestrator {
                         "Screen changed before the request. Try again when it settles.").await;
                     return;
                 }
-                // A blocked trailing key can surface during streaming, flush or finish.
-                if err.is::<sky_bridge_protocol::named_app::ManualReturn>() && code != "model_turn_uncertain" {
-                    // Recheck the epoch and publish under the same lock as Stop and replacement.
-                    let _start = orch.run_start.lock().await;
-                    orch.fail_task_if_current(epoch, "manual_return",
-                        "Check the address and focus. Press Return yourself only if correct.").await;
-                    return;
-                }
-                // Provider and parser errors may include private content. Only send fixed text.
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
                     "no_screen_frame" => "Screen frame unavailable.",
-                    "focus_guardian" => "Guardian cannot authorize app activation.",
-                    "focus_failed" => "Could not verify app focus.",
-                    "draft_intent_failed" => "Could not verify draft intent.",
-                    "draft_incomplete" => "Could not verify the unsent draft.",
                     "model_turn_failed" => match err.downcast_ref::<InferenceTimeout>() {
                         Some(timeout) => timeout.message(),
                         None => "Model request failed.",
@@ -1596,34 +1115,10 @@ impl SessionOrchestrator {
                 warn!(session_id = %orch.session_id, epoch, reason = code, "CUA execution loop ended with error");
                 // Preserve the native failure code; only the explanation changes.
                 let wire_code = if code == "model_turn_uncertain" { "model_turn_failed" } else { code };
+                let _start = orch.run_start.lock().await;
                 orch.fail_task_if_current(epoch, wire_code, message).await;
-            } else if orch.start_next_queued(epoch).await.is_err() {
-                warn!(session_id = %orch.session_id, "could not start the next queued item");
             }
         });
-    }
-
-    /// Starts the oldest queued item, but only right after the task of `epoch` completed.
-    async fn start_next_queued(self: &Arc<Self>, epoch: u64) -> Result<()> {
-        let _start = self.run_start.lock().await;
-        let next = {
-            let st = self.state.lock().await;
-            let completed = st
-                .current_task
-                .as_ref()
-                .is_some_and(|task| task.lifecycle == TrackedTaskLifecycle::Completed);
-            st.queue.front().filter(|_| completed).cloned()
-        };
-        let Some(QueuedInstruction { text, utterance }) = next else {
-            return Ok(());
-        };
-        let source = StartSource::Queued {
-            utterance,
-            epoch,
-            held: false,
-        };
-        self.start_task(text, None, None, source, Instant::now())
-            .await
     }
 
     /// Later screens for the reply to `shown`. Cancellation, physical input or a closed session
@@ -1685,67 +1180,19 @@ impl SessionOrchestrator {
         self: &Arc<Self>,
         epoch: u64,
         cancel: CancellationToken,
+        mut proposal: Option<Proposal>,
     ) -> std::result::Result<(), RunFailure> {
-        // Resolve before sampling, outside both the state lock and the retry loop.
-        // A replacement run has its own epoch; steering shares the original future.
-        let (local_task, focus, steered, goal) = {
+        let is_verification = false;
+        let goal = {
             let st = self.state.lock().await;
-            if st.generation_epoch != epoch {
-                return Ok(());
-            }
-            let Some(task) = st.current_task.as_ref() else {
-                return Ok(());
-            };
-            (
-                task.local_task.clone(),
-                task.focus,
-                task.method.is_some() || task.resumed,
-                task.goal.clone(),
-            )
+            if st.generation_epoch != epoch { return Ok(()); }
+            st.cua_history.as_ref().expect("active conversation").user_context()
         };
-        if let Some(target) = focus {
-            if self.config.guardian.is_some() {
-                return Err(("focus_guardian", anyhow::anyhow!("unsupported local review")));
-            }
-            // A method correction or a resume starts a new run, not a new authorization.
-            let desktop = self.local_checks.as_ref()
-                .and_then(|checks| checks.activation.as_deref())
-                .filter(|_| !steered)
-                .ok_or_else(|| ("focus_failed", anyhow::anyhow!("activation unavailable")))?;
-            let verified = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                verified = activation::verify(desktop, target, &self.handle, &cancel) => verified,
-            };
-            if !verified {
-                return Err(("focus_failed", anyhow::anyhow!("unverified application")));
-            }
-            return self.complete_task_if_current(epoch, "app_frontmost").await;
-        }
-        let local = match local_task {
-            Some(task) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                result = task => {
-                    Some(result.map_err(|err| ("draft_intent_failed", anyhow::Error::new(err)))?)
-                }
-            },
-            None => None,
-        };
-        let max_turns = self.config.max_cua_turns.max(8);
-        let mut consecutive_empty_turns = 0usize;
-        let mut consecutive_parse_error_turns = 0usize;
-        let mut consecutive_interrupted_turns = 0usize;
-        let mut is_verification = false;
-        let mut asked_to_confirm_finish = false;
-
         // A refused frame and a transient provider failure have separate budgets.
         let mut retry = TurnRetries::default();
         // A retry needs a frame newer than this one.
         let mut retry_after_ntp_ms: Option<i64> = None;
-        // A paused client may need to restart capture. Give only the first observation
-        // after resume or steering the startup window, not every subsequent turn.
-        let mut restarting = steered;
+        let mut restarting = false;
         let mut previous_cleanup = None;
         // Reads the desktop from here until this run ends, and never between tasks.
         let mut text_turns = self
@@ -1770,7 +1217,7 @@ impl SessionOrchestrator {
                 let turn_index = st
                     .cua_history
                     .as_ref()
-                    .expect("cua_history initialized in start_or_replace_cua_task")
+                    .expect("cua_history initialized in start_task")
                     .next_turn_index();
                 let Some(task) = st.current_task.as_mut() else {
                     return Ok(());
@@ -1778,18 +1225,10 @@ impl SessionOrchestrator {
                 if task.lifecycle != TrackedTaskLifecycle::Executing {
                     return Ok(());
                 }
-                if retry.first_attempt() {
-                    if task.turns_started >= max_turns {
-                        break;
-                    }
-                    task.turns_started += 1;
-                }
                 task.last_turn = Some(turn_index);
-                let remaining_turns = max_turns.saturating_sub(task.turns_started);
                 (
                     task.task_id,
                     task.last_turn_ntp_ms,
-                    // A finish needs a post-action frame even without an attached verifier.
                     task.action_fence_ntp_ms,
                     turn_index,
                     task.input_policy.clone(),
@@ -1798,7 +1237,7 @@ impl SessionOrchestrator {
                         let OrchestratorState { cua_history, handoff, .. } = &mut *st;
                         cua_history.as_ref().and_then(|history| {
                             handoff.prepare(
-                                &self.cua, history, &cancel, retry.first_attempt(), remaining_turns,
+                                &self.cua, history, &cancel, retry.first_attempt(),
                             )
                         })
                     },
@@ -1873,7 +1312,6 @@ impl SessionOrchestrator {
                         return Ok(());
                     }
                     if capture < self.handle.min_fresh_ntp_ms()
-                        || (local.is_some() && !policy.accept_observation(&self.handle, capture))
                     {
                         if sampling_started.elapsed() >= Duration::from_secs(5) {
                             break Err(anyhow::anyhow!("video frame retired during sampling"));
@@ -1950,7 +1388,6 @@ impl SessionOrchestrator {
 
             // A retry and ordered dictation always keep the screenshot.
             let text_only = retry.first_attempt()
-                && policy.dictation_hint().is_none()
                 && matches!((&text_turns, &text_context), (Some(turns), Some(context))
                     if turns.may_skip_screenshot(context));
             let capture = sampled.frame.capture_ntp_ms;
@@ -1977,32 +1414,14 @@ impl SessionOrchestrator {
                         });
                     }
                 }
-                let task = st.current_task.as_ref().expect("checked executing task");
-                // Method corrections inform planning, never expand dispatch permission.
-                let subgoal = match &task.method {
-                    Some(method) => format!(
-                        "{}\nMethod only (keep all constraints): {method}",
-                        task.goal
-                    ),
-                    None => task.goal.clone(),
-                };
-
-                let enable_thinking = DeepSeekCuaClient::select_adaptive_thinking(
-                    &self.reasoning_effort,
-                    &subgoal,
-                    is_verification,
-                );
+                let enable_thinking = DeepSeekCuaClient::reasoning_effort_enables_thinking(&self.reasoning_effort);
+                st.carry_peer_errors();
                 let history = st
                     .cua_history
                     .as_ref()
-                    .expect("cua_history initialized in start_or_replace_cua_task");
-                // Any method hint also warns that interrupted actions may have taken effect.
-                let method = policy
-                    .dictation_hint()
-                    .or(task.method.as_deref())
-                    .or(task.resumed.then_some(RESUMED_METHOD));
-                // Measured narrowly around just assembling this turn's messages, not
-                // the state-lock wait: the "request build" telemetry stage.
+                    .expect("cua_history initialized in start_task");
+                let subgoal = history.user_context();
+                let method = None;
                 let build_started = Instant::now();
                 let (p, u, m) = if text_only {
                     history.build_text_only(&cua_frame, method)
@@ -2012,12 +1431,9 @@ impl SessionOrchestrator {
                     history.build_http_messages(&cua_frame, method, retry.failed_requests, self.tracer.is_some())
                 };
                 let request_build_elapsed = build_started.elapsed();
-                if retry.first_attempt() {
-                    st.turn_peer_errors.clear();
-                }
 
-                // Only the original user goal and accepted method carry authorization.
-                // Never bind history, planner guidance or retry feedback.
+
+                // Bind only user input, never observations, command output or receipts.
                 let reviewer = self
                     .guardian
                     .as_ref()
@@ -2075,9 +1491,6 @@ impl SessionOrchestrator {
                 "starting visual CUA turn"
             );
 
-            if let Some(request) = &local {
-                streamer = streamer.with_local_request(request, prev_turn_ntp_ms);
-            }
             if cancel.is_cancelled() {
                 return Ok(());
             }
@@ -2110,30 +1523,33 @@ impl SessionOrchestrator {
             // Never pool a thread carrying single-use text observations.
             if text_context.is_some() {
                 if let CuaClient::Codex(native, _) = &mut client {
-                    *native = native.unpooled();
+                    *native = native.isolated_thread();
                 }
             }
-            // Text-only turns never gain a picture. Guarded drafts and ordered dictation accept
-            // each picture as evidence for one step, so theirs stays fixed for the whole reply.
-            if !text_only && local.is_none() && policy.dictation_hint().is_none() {
+            if !text_only {
                 client = client.with_observations(self.observations(
                     sampled.frame.clone(),
                     observation_epoch,
                     cancel.clone(),
                 ));
             }
-            let stream_outcome = fire_concurrently(
-                self.handle.send_inspect_started(capture),
-                client.stream_turn_with_thinking(
-                    turn_index,
-                    &cua_frame,
-                    messages,
-                    turn_enable_thinking,
-                    cancel.clone(),
-                    &mut delta_sink,
-                ),
-            )
-            .await;
+            let prepared = proposal.take().filter(|p| {
+                p.input_epoch == observation_epoch && p.model == client.model()
+                    && p.messages == messages && !cancel.is_cancelled()
+                    && text_context::live_epoch(&self.handle) == Some(observation_epoch)
+                    && capture >= self.handle.min_fresh_ntp_ms()
+            });
+            let stream_outcome = fire_concurrently(self.handle.send_inspect_started(capture), async {
+                if let Some(prepared) = prepared {
+                    if let CuaStreamOutcome::Completed { raw_content, .. } = &prepared.outcome {
+                        delta_sink.on_delta(raw_content).await?;
+                    }
+                    Ok(prepared.outcome)
+                } else {
+                    client.stream_turn_with_thinking(turn_index, &cua_frame, messages,
+                        turn_enable_thinking, cancel.clone(), &mut delta_sink).await
+                }
+            }).await;
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
                 Err(err) => {
@@ -2312,26 +1728,18 @@ impl SessionOrchestrator {
                 return Err(("command_send_failed", err));
             }
             // Use sanitized commands, not the original stream with tool wrappers.
-            let (standalone_note, answer) = {
-                let mut ops = delta_sink.filter.model_prefix.lines()
-                    .filter_map(|line| line.split_whitespace().next())
-                    .filter(|op| !op.starts_with(['#', '`']) && !op.starts_with("//"));
-                let first = ops.next();
-                let alone = ops.next().is_none();
-                let answer = alone && first == Some("answer");
-                (answer || (alone && matches!(first.map(str::to_ascii_lowercase).as_deref(),
-                    Some("note" | "computer.note"))), answer)
-            };
+            let disposition = delta_sink.filter.model_prefix.lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .filter(|op| !op.starts_with(['#', '`']) && !op.starts_with("//"))
+                .next_back();
+            let answer = disposition == Some("answer");
+            let ask = disposition == Some("ask");
             // Do not record skipped actions or extract notes from the rejected suffix.
             if delta_sink.filter.rejected {
                 raw_content = std::mem::take(&mut delta_sink.filter.model_prefix);
             }
             let delivery = delta_sink.delivery.take();
             let mut og_parse_errors = delta_sink.take_parse_errors();
-            if delta_sink.filter.rejected || !og_parse_errors.is_empty() {
-                policy.revoke_submission();
-            }
-            let feedback = streamer.dispatch_attempt();
             let summary = match streamer.finish().await {
                 Ok(summary) => summary,
                 Err(err) => {
@@ -2340,12 +1748,8 @@ impl SessionOrchestrator {
                     return Err(("command_send_failed", err));
                 }
             };
-            let needs_picture = text_turns.is_some() && feedback.needs_visual_feedback();
-            let render_margin_ms = if needs_picture {
-                MAX_RENDER_MARGIN_MS
-            } else {
-                post_action_render_margin_ms(&raw_content)
-            };
+            let needs_picture = text_turns.is_some() && summary.ran_action;
+            let render_margin_ms = if needs_picture { MAX_RENDER_MARGIN_MS } else { 0 };
             if let Some(turns) = text_turns.as_mut() {
                 let clean = summary.ran_action
                     && !summary.skipped_or_failed_action
@@ -2380,19 +1784,10 @@ impl SessionOrchestrator {
                 self.clean_up_failed_turn(cleanup).await;
                 return Err(("outcome_not_verified", anyhow::anyhow!("ambiguous action receipt")));
             }
-            if policy.dictation_pending() && summary.emitted_commands != 0 && !summary.ran_action {
-                self.clean_up_failed_turn(cleanup).await;
-                return Err(("draft_incomplete", anyhow::anyhow!("unconfirmed dictation step")));
-            }
-            if telemetry.reply_cut_off
-                && !summary.model_signaled_finish
-                && og_parse_errors.is_empty()
-            {
-                // Nothing was discarded, but the reply is still incomplete. Without this, an empty
-                // turn would also count toward completion.
+            if telemetry.reply_cut_off && og_parse_errors.is_empty() {
                 og_parse_errors.push(REPLY_CUT_OFF_NOTICE.to_owned());
             }
-            let (mut turn_peer_errors, commands_ran, only_unrun_commands, resumed) = {
+            let mut turn_peer_errors = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -2416,17 +1811,7 @@ impl SessionOrchestrator {
                     );
                     task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(fence));
                 }
-                task.commands_ran |= summary.ran_action && !standalone_note;
-                task.commands_not_run |= summary.skipped_or_failed_action;
-                let commands_ran = task.commands_ran;
-                let only_unrun_commands = !commands_ran && task.commands_not_run;
-                let resumed = task.resumed;
-                (
-                    std::mem::take(&mut st.turn_peer_errors),
-                    commands_ran,
-                    only_unrun_commands,
-                    resumed,
-                )
+                std::mem::take(&mut st.turn_peer_errors)
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
             if let Some(accept) = delivery {
@@ -2482,10 +1867,7 @@ impl SessionOrchestrator {
                         peer_errors: turn_peer_errors.clone(),
                     });
                 }
-                consecutive_interrupted_turns += 1;
                 let _ = self.handle.mark_nack_fence();
-                // Keep the receipt even when this interruption triggers a hold. Cleanup
-                // may await the peer; never hold the state lock across that wait.
                 {
                     let mut st = self.state.lock().await;
                     if st.generation_epoch == epoch {
@@ -2495,32 +1877,16 @@ impl SessionOrchestrator {
                                 user_prompt,
                                 data_url,
                                 raw_content,
-                                crate::cua_client::INTERRUPTED_OUTCOME,
+                                format!("{}; {}{}", crate::cua_client::INTERRUPTED_OUTCOME,
+                                    format_turn_outcome(&summary),
+                                    if turn_peer_errors.is_empty() { String::new() } else {
+                                        format!(" [Client PeerError: {}]", turn_peer_errors.join(" | "))
+                                    }),
                             );
                         }
                     }
                 }
                 let _ = cleanup.await;
-                if consecutive_interrupted_turns >= 2 {
-                    let stopped = self
-                        .preempt_immediately(
-                            PreemptReason::CommandInterrupted(epoch),
-                            true,
-                            Some(TrackedTaskLifecycle::Paused),
-                        )
-                        .await;
-                    if !stopped.was_running {
-                        return Ok(());
-                    }
-                    self.show_task_stopped(task_id).await;
-                    return Ok(());
-                }
-                warn!(
-                    session_id = %self.session_id,
-                    task_id,
-                    turn = turn_index,
-                    "command batch interrupted by transient physical input; settling 120 ms and retrying on fresh frame"
-                );
                 let post_nack_ntp_ms = self
                     .handle
                     .latest_frame_unfiltered()
@@ -2541,253 +1907,19 @@ impl SessionOrchestrator {
                 }
                 continue;
             }
-            consecutive_interrupted_turns = 0;
-
-            // Give the planner one opportunity to recover from a premature finish.
-            // Repeating the claim does not establish that the goal was already satisfied.
-            if summary.model_signaled_finish
-                && summary.emitted_commands == 0
-                && og_parse_errors.is_empty()
-                && !commands_ran
-                && !asked_to_confirm_finish
-            {
-                asked_to_confirm_finish = true;
-                consecutive_empty_turns = 0;
-                if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body)
-                {
-                    tracer.record_cua_turn(CuaTurnTraceRecord {
-                        unix_ms: turn_started_unix_ms,
-                        task_id,
-                        turn_index,
-                        subgoal: current_subgoal.clone(),
-                        is_verification,
-                        endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: trace_frame(),
-                        current_data_url: data_url.clone(),
-                        request_body: req_body,
-                        status: "completed".to_owned(),
-                        raw_response_content: raw_content.clone(),
-                        telemetry: Some(telemetry.clone()),
-                        client_execution_outcome: UNACTED_FINISH_NOTICE.to_owned(),
-                        peer_errors: turn_peer_errors,
-                    });
-                }
-                let mut st = self.state.lock().await;
-                if st.generation_epoch != epoch {
-                    return Ok(());
-                }
-                if let Some(task) = st.current_task.as_mut() {
-                    // The screen may not change, so do not wait for a newer frame.
-                    task.last_turn_ntp_ms = None;
-                }
-                if let Some(history) = st.cua_history.as_mut() {
-                    history.record_completed_turn(
-                        &cua_frame,
-                        user_prompt,
-                        data_url,
-                        raw_content,
-                        UNACTED_FINISH_NOTICE.to_owned(),
-                    );
-                }
-                continue;
-            }
-
-            // The model reports the goal done. That is its own claim, not independent verification,
-            // so it cannot stand in for actions the client explicitly did not run.
-            if summary.model_signaled_finish
-                && summary.emitted_commands == 0
-                && og_parse_errors.is_empty()
-            {
-                if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body)
-                {
-                    tracer.record_cua_turn(CuaTurnTraceRecord {
-                        unix_ms: turn_started_unix_ms,
-                        task_id,
-                        turn_index,
-                        subgoal: current_subgoal.clone(),
-                        is_verification,
-                        endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: trace_frame(),
-                        current_data_url: data_url.clone(),
-                        request_body: req_body,
-                        status: "completed".to_owned(),
-                        raw_response_content: raw_content.clone(),
-                        telemetry: Some(telemetry.clone()),
-                        client_execution_outcome: if only_unrun_commands {
-                            "finish rejected: an action was skipped or failed and no successful action was confirmed"
-                        } else if !commands_ran && self.outcome_verifier.is_none() {
-                            NOT_VERIFIED_REASON
-                        } else {
-                            "model reported finish (before any independent check)"
-                        }
-                        .to_owned(),
-                        peer_errors: turn_peer_errors,
-                    });
-                }
-                if only_unrun_commands || (!commands_ran && self.outcome_verifier.is_none()) {
-                    // A command without a result may still hold a key or button.
-                    self.clean_up_failed_turn(cleanup).await;
-                    // A replacement must not start midway and have its status label cleared.
-                    let _start = self.run_start.lock().await;
-                    let (code, reason) = if only_unrun_commands {
-                        ("actions_not_run", ACTIONS_NOT_RUN_REASON)
-                    } else {
-                        ("outcome_not_verified", NOT_VERIFIED_REASON)
-                    };
-                    self.fail_task_if_current(epoch, code, reason).await;
-                    return Ok(());
-                }
-                return self
-                    .complete_verified_task(
-                        epoch,
-                        &cancel,
-                        &cua_frame,
-                        true,
-                        "model_finished",
-                        cleanup,
-                    )
-                    .await;
-            }
-
-            if summary.emitted_commands == 0 {
-                if !og_parse_errors.is_empty() {
-                    let outcome_desc = format!(
-                        "0 commands executed [OgParseError: {}{PARSE_GUIDANCE}]",
-                        og_parse_errors.join(" | ")
-                    );
-                    if let (Some(tracer), Some(req_body)) =
-                        (self.tracer.as_ref(), trace_req_body)
-                    {
-                        tracer.record_cua_turn(CuaTurnTraceRecord {
-                            unix_ms: turn_started_unix_ms,
-                            task_id,
-                            turn_index,
-                            subgoal: current_subgoal.clone(),
-                            is_verification,
-                            endpoint_url: self.cua.endpoint_url().to_owned(),
-                            frame: trace_frame(),
-                            current_data_url: data_url.clone(),
-                            request_body: req_body,
-                            status: "completed".to_owned(),
-                            raw_response_content: raw_content.clone(),
-                            telemetry: Some(telemetry.clone()),
-                            client_execution_outcome: outcome_desc.clone(),
-                            peer_errors: turn_peer_errors,
-                        });
-                    }
-                    {
-                        let mut st = self.state.lock().await;
-                        if st.generation_epoch != epoch {
-                            return Ok(());
-                        }
-                        if let Some(task) = st.current_task.as_mut() {
-                            task.last_turn_ntp_ms = None;
-                        }
-                        if let Some(history) = st.cua_history.as_mut() {
-                            history.record_completed_turn(
-                                &cua_frame,
-                                user_prompt,
-                                data_url,
-                                raw_content,
-                                outcome_desc,
-                            );
-                        }
-                    }
-                    consecutive_empty_turns = 0;
-                    consecutive_parse_error_turns += 1;
-                    if consecutive_parse_error_turns >= 3 {
-                        let reason = if telemetry.reply_cut_off {
-                            "Model reply cut off."
-                        } else {
-                            "Invalid model command."
-                        };
-                        self.fail_task_if_current(epoch, "invalid_replies", reason)
-                            .await;
-                        return Ok(());
-                    }
-                    continue;
-                }
-                if let (Some(tracer), Some(req_body)) =
-                    (self.tracer.as_ref(), trace_req_body)
-                {
-                    tracer.record_cua_turn(CuaTurnTraceRecord {
-                        unix_ms: turn_started_unix_ms,
-                        task_id,
-                        turn_index,
-                        subgoal: current_subgoal.clone(),
-                        is_verification,
-                        endpoint_url: self.cua.endpoint_url().to_owned(),
-                        frame: trace_frame(),
-                        current_data_url: data_url.clone(),
-                        request_body: req_body,
-                        status: "completed".to_owned(),
-                        raw_response_content: raw_content.clone(),
-                        telemetry: Some(telemetry.clone()),
-                        client_execution_outcome: "empty_commands".to_owned(),
-                        peer_errors: turn_peer_errors,
-                    });
-                }
-                consecutive_empty_turns += 1;
-                // Silence after navigation is not evidence of an edit.
-                if policy.dictation_pending() {
-                    // Keep the post-action frame fence on a premature finish.
-                    if consecutive_empty_turns >= 2 {
-                        return Err(("draft_incomplete", anyhow::anyhow!("missing dictation step")));
-                    }
-                    continue;
-                }
-                if !commands_ran {
-                    if consecutive_empty_turns >= 3 {
-                        // A command without a result may still hold a key or button.
-                        self.clean_up_failed_turn(cleanup).await;
-                        self.fail_task_if_current(epoch, "no_command_ran", NOTHING_RAN_REASON)
-                            .await;
-                        return Ok(());
-                    }
-                    let mut st = self.state.lock().await;
-                    if st.generation_epoch != epoch {
-                        return Ok(());
-                    }
-                    if let Some(history) = st.cua_history.as_mut() {
-                        history.record_completed_turn(
-                            &cua_frame,
-                            user_prompt,
-                            data_url,
-                            raw_content,
-                            EMPTY_REPLY_NOTICE.to_owned(),
-                        );
-                    }
-                    continue;
-                }
-                if consecutive_empty_turns >= 2 {
-                    // Silence is not a claim of success, but it must not bypass the verifier.
-                    return self
-                        .complete_verified_task(
-                            epoch,
-                            &cancel,
-                            &cua_frame,
-                            false,
-                            "no_more_commands",
-                            cleanup,
-                        )
-                        .await;
-                }
-                continue;
-            }
-            consecutive_empty_turns = 0;
-            consecutive_parse_error_turns = 0;
-
-            // A delivered standalone reply yields the floor. It is not evidence of
-            // desktop success. Mixed action turns still require normal verification.
-            let await_input = summary.ran_action
-                && !summary.had_stale_context
-                && !telemetry.reply_cut_off
-                && !summary.skipped_or_failed_action
-                && turn_peer_errors.is_empty()
-                && standalone_note;
-            let mut outcome_desc = format_turn_outcome(&summary);
+            let clean = turn_peer_errors.is_empty() && !summary.skipped_or_failed_action
+                && !summary.had_stale_context && !telemetry.reply_cut_off;
+            let delivered = clean && summary.emitted_commands != 0
+                && summary.results.len() == summary.emitted_commands
+                && summary.results.iter().all(|item| item.confirms_execution());
+            let finished = clean && summary.model_signaled_finish;
+            let mut outcome_desc = if summary.emitted_commands == 0 && !finished {
+                EMPTY_REPLY_NOTICE.to_owned()
+            } else if summary.emitted_commands == 0 {
+                "model finished".to_owned()
+            } else {
+                format_turn_outcome(&summary)
+            };
             if !turn_peer_errors.is_empty() {
                 outcome_desc.push_str(&format!(
                     " [Client PeerError: {}]",
@@ -2848,12 +1980,12 @@ impl SessionOrchestrator {
                 );
                 if let Some(task) = st.current_task.as_mut() {
                     for nl in turn_note_lines {
-                        if !task.extracted_note_lines.contains(&nl) {
+                        if task.extracted_note_lines.len() < 256 && !task.extracted_note_lines.contains(&nl) {
                             task.extracted_note_lines.push(nl);
                         }
                     }
                     task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
-                    if summary.emitted_commands != 0 || self.outcome_verifier.is_some() {
+                    if summary.emitted_commands != 0 {
                         task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(post_exec_ntp_ms));
                     }
                 } else {
@@ -2869,27 +2001,21 @@ impl SessionOrchestrator {
                     );
                 }
             }
-            if await_input {
-                let _ = cleanup.await;
+            if finished || (delivered && (answer || ask)) {
+                self.clean_up_failed_turn(cleanup).await;
                 let _start = self.run_start.lock().await;
-                // An answer can close a conversation, never certify prior desktop work.
-                if answer && !resumed && turn_index == 1 && !commands_ran && !only_unrun_commands
-                    && !policy.dictation_pending() && !summary.model_signaled_finish
-                    && summary.results.len() == summary.emitted_commands
-                {
-                    return self.complete_task_if_current(epoch, "answered").await;
+                if finished || answer {
+                    return self.complete_task_if_current(epoch, if answer { "answered" } else { "model_finished" }).await;
                 }
                 let stopped = self.preempt_immediately(
                     PreemptReason::AwaitingInput(epoch), true, Some(TrackedTaskLifecycle::Suspended),
                 ).await;
                 if let Some(id) = stopped.task_id {
-                    // Close the active client record before showing the wait status. The
-                    // original record stays resumable; do not save a success note.
                     self.handle.wait_for_input(id).await.map_err(|e| ("task_update_failed", e))?;
                     let current = {
                         let st = self.state.lock().await;
                         !st.closed && stopped.epoch == Some(st.generation_epoch)
-                            && st.suspended_task().is_some_and(|t| t.task_id == id)
+                            && st.current_task.as_ref().is_some_and(|t| t.task_id == id)
                     };
                     if current {
                         let _ = self.handle.update_cursor_label(
@@ -2899,115 +2025,8 @@ impl SessionOrchestrator {
                 }
                 return Ok(());
             }
-            is_verification = true;
         }
-
-        self.fail_task_if_current(
-            epoch,
-            "turn_limit",
-            "Turn limit reached.",
-        )
-        .await;
-        Ok(())
     }
-
-    /// Completes the task, but only after an attached verifier confirms the result. Without one,
-    /// require a reported success on a fresh frame. No command is ever resent from here.
-    async fn complete_verified_task(
-        &self,
-        epoch: u64,
-        cancel: &CancellationToken,
-        frame: &CuaFrameInput,
-        reported_success: bool,
-        reason: &'static str,
-        cleanup: impl std::future::Future<Output = Result<()>> + Send + 'static,
-    ) -> std::result::Result<(), RunFailure> {
-        if !reported_success && self.outcome_verifier.is_none() {
-            if cancel.is_cancelled() {
-                return Ok(());
-            }
-            // A command without a result may still hold a key or button.
-            self.clean_up_failed_turn(cleanup).await;
-            // A replacement must not start midway and have its status label cleared.
-            let _start = self.run_start.lock().await;
-            self.fail_task_if_current(epoch, "incomplete_response", INCOMPLETE_RESPONSE_REASON)
-                .await;
-            return Ok(());
-        };
-        let (goal, fence_ntp_ms, ran_action, skipped_or_failed_action) = {
-            let st = self.state.lock().await;
-            if st.generation_epoch != epoch {
-                return Ok(());
-            }
-            let Some(task) = st.current_task.as_ref() else {
-                return Ok(());
-            };
-            (
-                task.goal.clone(),
-                task.action_fence_ntp_ms,
-                task.commands_ran,
-                task.commands_not_run,
-            )
-        };
-        // The sampler can fall back to an older frame, and physical input can retire this one at
-        // any time, including while the verifier runs.
-        let is_fresh = || {
-            // Without a fence, no command was sent and any frame passes.
-            !frame.jpeg_bytes.is_empty()
-                && Some(frame.capture_ntp_ms) > fence_ntp_ms
-                && frame.capture_ntp_ms >= self.handle.min_fresh_ntp_ms()
-        };
-        let outcome = if !is_fresh() {
-            "stale_frame"
-        } else if let Some(verifier) = self.outcome_verifier.as_deref() {
-            let check = verifier.verify_with_evidence(
-                VerificationInput {
-                    request: &goal,
-                    reported_success,
-                },
-                VerificationEvidence {
-                    jpeg_bytes: &frame.jpeg_bytes,
-                    capture_ntp_ms: frame.capture_ntp_ms,
-                    ran_action,
-                    skipped_or_failed_action,
-                },
-            );
-            use futures_util::FutureExt;
-            let check = std::panic::AssertUnwindSafe(check).catch_unwind();
-            let checked = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Ok(()),
-                checked = tokio::time::timeout(VERIFICATION_TIMEOUT, check) => checked,
-            };
-            match checked {
-                Ok(Ok(VerificationOutcome::Verified)) if is_fresh() => "verified",
-                Ok(Ok(VerificationOutcome::Verified)) => "stale_frame",
-                Ok(Ok(VerificationOutcome::Unverified)) => "unverified",
-                Ok(Ok(VerificationOutcome::Skipped)) => "skipped",
-                Ok(Err(_)) => "verifier_failed",
-                Err(_) => "timed_out",
-            }
-        } else {
-            // Freshness is necessary, not independent proof that the goal was met.
-            "reported"
-        };
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        if matches!(outcome, "verified" | "reported") {
-            // Checks the epoch again in the same step that marks the task completed.
-            return self.complete_task_if_current(epoch, reason).await;
-        }
-        warn!(session_id = %self.session_id, epoch, outcome, "task result was not verified");
-        // A command without a result may still hold a key or button.
-        self.clean_up_failed_turn(cleanup).await;
-        // A replacement must not start midway and have its status label cleared.
-        let _start = self.run_start.lock().await;
-        self.fail_task_if_current(epoch, "outcome_not_verified", NOT_VERIFIED_REASON)
-            .await;
-        Ok(())
-    }
-
     async fn complete_task_if_current(
         &self,
         epoch: u64,
@@ -3019,13 +2038,9 @@ impl SessionOrchestrator {
                 return Ok(());
             }
             st.active_run = None;
-            st.run_ended = Some(tokio::time::Instant::now());
             let Some(task) = st.current_task.as_mut() else {
                 return Ok(());
             };
-            if task.input_policy.dictation_pending() {
-                return Err(("draft_incomplete", anyhow::anyhow!("missing dictation receipt")));
-            }
             task.lifecycle = TrackedTaskLifecycle::Completed;
             Some((
                 task.claim_end(),
@@ -3034,19 +2049,17 @@ impl SessionOrchestrator {
                 task.goal.clone(),
                 task.origin_event_id.clone(),
                 task.extracted_note_lines.clone(),
-                task.focus.is_none(),
             ))
         };
 
-        if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes, save_note)) =
+        if let Some((ended, task_id, task_title, goal, origin_event_id, extracted_notes)) =
             completed_info
         {
-            // Local navigation grants no authority to write a note to an offer-supplied path.
-            if save_note && reason != "answered" {
+            if reason != "answered" {
                 // Saved before the app hears the task is done, so the note is complete by then.
                 let note_body = if !extracted_notes.is_empty() {
                     format!(
-                        "- **Task**: {goal}\n- **Status**: Completed\n\n## On-Screen Notes\n{}",
+                        "- **Task**: {goal}\n- **Status**: Model reported completion\n\n## On-Screen Notes\n{}",
                         extracted_notes
                             .iter()
                             .map(|l| format!("- {l}"))
@@ -3054,7 +2067,7 @@ impl SessionOrchestrator {
                             .join("\n")
                     )
                 } else {
-                    format!("- **Task**: {goal}\n- **Status**: Completed")
+                    format!("- **Task**: {goal}\n- **Status**: Model reported completion")
                 };
                 self.persist_markdown_note(
                     &format!("note-task-{task_id}"),
@@ -3127,15 +2140,11 @@ impl SessionOrchestrator {
                 return;
             }
             st.active_run = None;
-            st.run_ended = Some(tokio::time::Instant::now());
             let Some(task) = st.current_task.as_mut() else {
                 return;
             };
             task.lifecycle = TrackedTaskLifecycle::Failed;
-            let failed = (task.task_id, task.origin_event_id.clone(), task.claim_end());
-            // The next item may depend on this one, so the user decides what happens to it.
-            st.hold_work(None, self.frontmost_observer());
-            failed
+            (task.task_id, task.origin_event_id.clone(), task.claim_end())
         };
         self.log_task_end(ended, "cua_task_failed", code);
 
@@ -3143,7 +2152,6 @@ impl SessionOrchestrator {
             .handle
             .update_cursor_label(HUD_STATUS_LABEL_ID,
                 match code {
-                    "manual_return" => Some("Check address & focus · Return if correct"),
                     "screen_changed" => Some(reason),
                     sky_bridge_protocol::LIMIT_CODE => Some(sky_bridge_protocol::LIMIT_MESSAGE),
                     _ => None,
@@ -3165,6 +2173,7 @@ impl SessionOrchestrator {
             let mut st = self.state.lock().await;
             let id = st.next_telemetry_frame_id;
             st.next_telemetry_frame_id += 1;
+            if st.turn_telemetries.len() == 256 { st.turn_telemetries.remove(0); }
             st.turn_telemetries.push(telemetry.clone());
             id
         };
@@ -3202,273 +2211,6 @@ impl SessionOrchestrator {
         }
     }
 
-    // Look ahead by one final during active work. Only a clear-all decision supersedes
-    // every older intent: a pause must not discard a pending Stop Everything.
-    async fn route_finals(
-        self: &Arc<Self>,
-        first: HeardInstruction,
-        inbox: &mut tokio::sync::mpsc::Receiver<HeardInstruction>,
-        pending: &mut Option<PendingSpeech>,
-    ) {
-        let route = |heard: HeardInstruction, prior: Option<PendingSpeech>| async move {
-            let decision = self.decide(&heard, prior.as_ref()).await;
-            (heard, prior, decision)
-        };
-        let mut head_id = first.utterance;
-        let mut head = Box::pin(route(first, pending.take().filter(|_| self.spoken_intent.is_none())));
-        let mut speculative = false;
-        loop {
-            let active = self.state.lock().await.active_run.is_some();
-            let next = tokio::select! {
-                biased;
-                result = &mut head => return self.apply_routed(result, speculative, pending).await,
-                next = inbox.recv(), if active => next,
-            };
-            let Some(next) = next else {
-                return self.apply_routed(head.await, speculative, pending).await;
-            };
-            // A late recognition must see the result of the newer instruction first.
-            if next.utterance <= head_id {
-                self.apply_routed(head.await, speculative, pending).await;
-                let prior = pending.take().filter(|_| self.spoken_intent.is_none());
-                return self.apply_final(route(next, prior).await, pending).await;
-            }
-            let next_id = next.utterance;
-            let mut lookahead = Box::pin(route(next, None));
-            tokio::select! {
-                biased;
-                result = &mut lookahead => {
-                    if let Some((SpokenIntent::StopEverything, fence, _)) = &result.2 {
-                        // The stop may expire waiting for the state lock. Only an accepted
-                        // clear supersedes the head and any words it could still join.
-                        if self.accept_clear(&result.0, *fence).await {
-                            pending.take();
-                            return;
-                        }
-                        continue;
-                    }
-                    self.apply_routed(head.await, speculative, pending).await;
-                    return self.apply_routed(result, true, pending).await;
-                }
-                result = &mut head => {
-                    self.apply_routed(result, speculative, pending).await;
-                    // Move the in-flight decision, preserving its request and timeout.
-                    head = lookahead;
-                    head_id = next_id;
-                    speculative = true;
-                }
-            }
-        }
-    }
-
-    async fn apply_routed(
-        self: &Arc<Self>,
-        result: (HeardInstruction, Option<PendingSpeech>, Option<SpeechDecision>),
-        speculative: bool,
-        pending: &mut Option<PendingSpeech>,
-    ) {
-        if !speculative {
-            return self.apply_final(result, pending).await;
-        }
-        let (heard, _, decision) = result;
-        // An intervening Wait requires the actual pending words. Other changes to the
-        // routing context invalidate speculation too. Never retry a failed classification.
-        let previous = pending.take().filter(|_| self.spoken_intent.is_none());
-        let Some((intent, fence, key)) = decision else { return };
-        if heard.arrived.elapsed() > MAX_DECISION_WAIT {
-            if !heard.superseded.is_cancelled() {
-                self.report_refusal(SPEECH_NOT_ROUTED).await;
-            }
-            return;
-        }
-        let valid = {
-            let st = self.state.lock().await;
-            if st.closed || heard.superseded.is_cancelled() { return; }
-            let stops = matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything);
-            (stops && fence.still_applies(&st, true)) || (previous.is_none()
-                && st.preview_key(heard.utterance, heard.epoch, &heard.text) == key)
-        };
-        let decision = if valid {
-            Some((intent, fence, key))
-        } else {
-            self.decide(&heard, previous.as_ref()).await
-        };
-        self.apply_final((heard, previous, decision), pending).await;
-    }
-
-    async fn apply_final(
-        self: &Arc<Self>,
-        (heard, previous, decision): (HeardInstruction, Option<PendingSpeech>, Option<SpeechDecision>),
-        pending: &mut Option<PendingSpeech>,
-    ) {
-        let Some(decision) = decision else { return };
-        let utterance = heard.utterance;
-        if self.handle_spoken_instruction(heard, previous, decision, pending).await.is_err() {
-            warn!(session_id = %self.session_id, utterance, "error processing spoken instruction");
-        }
-    }
-
-    async fn accept_clear(&self, heard: &HeardInstruction, decided: DecisionFence) -> bool {
-        let accepted = {
-            let mut st = self.state.lock().await;
-            !heard.superseded.is_cancelled()
-                && decided.still_applies(&st, true)
-                && heard.arrived.elapsed() < MAX_DECISION_WAIT
-                && st.speech_order.accept(heard.utterance, SpokenIntent::StopEverything)
-        };
-        if accepted && self.stop_work(decided, TrackedTaskLifecycle::Cancelled).await {
-            return true;
-        }
-        if !heard.superseded.is_cancelled() {
-            self.report_refusal(SPEECH_NOT_ROUTED).await;
-        }
-        false
-    }
-
-    async fn handle_spoken_instruction(
-        self: &Arc<Self>,
-        heard: HeardInstruction,
-        previous: Option<PendingSpeech>,
-        (mut intent, decided, key): SpeechDecision,
-        pending: &mut Option<PendingSpeech>,
-    ) -> Result<()> {
-        if intent == SpokenIntent::StopEverything {
-            self.accept_clear(&heard, decided).await;
-            return Ok(());
-        }
-        let HeardInstruction {
-            utterance,
-            epoch,
-            ended,
-            mut text,
-            arrived,
-            superseded,
-            ..
-        } = heard;
-        let (accepted, idle) = {
-            let mut st = self.state.lock().await;
-            // Later speech began after this ended, so it cannot have been about an older run.
-            // Only an advancing epoch can end this, and that also voids the decision.
-            let idle = st.active_run.is_none()
-                && st.hold.is_none()
-                && st.queue.is_empty()
-                && !st.run_ended.is_some_and(|at| at > ended);
-            if intent == SpokenIntent::Join {
-                // The decision took time, so the pending words may be out of date by now.
-                let first = previous.filter(|first| {
-                    !superseded.is_cancelled()
-                        && decided.still_applies(&st, false)
-                        && first.may_join(&st, utterance, epoch)
-                });
-                if let Some(first) = first {
-                    text = format!("{} {text}", first.key.text);
-                    intent = SpokenIntent::Instruction;
-                }
-            }
-            // A queued final can begin classification after the interruption and get a
-            // new decision fence. Its original audio epoch still cannot resume work.
-            let stops = matches!(intent, SpokenIntent::Stop | SpokenIntent::Pause | SpokenIntent::StopEverything);
-            let fresh_wait = intent != SpokenIntent::Wait
-                || (!superseded.is_cancelled()
-                    && arrived.elapsed() <= MAX_DECISION_WAIT
-                    && decided.still_applies(&st, false)
-                    && st.preview_key(utterance, epoch, &text) == key);
-            // A decision can wait for the state lock after the classifier returns.
-            let accepted = arrived.elapsed() < MAX_DECISION_WAIT && fresh_wait
-                && intent != SpokenIntent::Join
-                && (epoch >= st.speech_epoch_floor || stops)
-                && st.speech_order.accept(utterance, intent);
-            (accepted, idle)
-        };
-        if !accepted {
-            if intent != SpokenIntent::Ignore {
-                self.report_refusal(SPEECH_NOT_ROUTED).await;
-            }
-            warn!(utterance, "ignored overtaken speech instruction");
-            return Ok(());
-        }
-        match intent {
-            SpokenIntent::Stop | SpokenIntent::Pause => {
-                self.stop_work(decided, TrackedTaskLifecycle::Suspended)
-                    .await;
-                return Ok(());
-            }
-            SpokenIntent::StopEverything => unreachable!("clear handled before ordinary routing"),
-            SpokenIntent::Continue => return self.continue_held_work(decided).await,
-            // An unjoined `Join` was refused above.
-            SpokenIntent::Ignore | SpokenIntent::Join => return Ok(()),
-            SpokenIntent::Wait => {
-                if text.len() > MAX_PENDING_SPEECH_BYTES {
-                    self.report_refusal(SPEECH_NOT_ROUTED).await;
-                } else {
-                    *pending = Some(PendingSpeech { key, arrived, superseded });
-                }
-                return Ok(());
-            }
-            SpokenIntent::Queue => {
-                if self.queue_instruction(decided, utterance, &text).await {
-                    return Ok(());
-                }
-            }
-            SpokenIntent::Steer => {
-                self.steer_active_run(epoch, decided, utterance, &text).await;
-                return Ok(());
-            }
-            SpokenIntent::Instruction => {}
-        }
-        let stopped = self
-            .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, None)
-            .await;
-        let Some(epoch) = stopped.epoch else {
-            self.report_refusal(SPEECH_NOT_ROUTED).await;
-            return Ok(());
-        };
-        let idle_epoch = idle.then_some(decided.epoch);
-        let source = StartSource::Spoken { utterance, epoch, idle_epoch };
-        self.start_or_replace_cua_task(text, None, None, source, arrived)
-            .await
-    }
-
-    /// Returns false when there is nothing to wait for, so the caller starts it right away.
-    async fn queue_instruction(&self, decided: DecisionFence, utterance: u32, text: &str) -> bool {
-        let queued = {
-            // Do not reorder the front while a queued start is publishing it.
-            let _start = self.run_start.lock().await;
-            let mut st = self.state.lock().await;
-            if utterance <= st.speech_order.0 || !decided.still_applies(&st, false) {
-                drop(st);
-                drop(_start);
-                self.report_refusal(SPEECH_NOT_ROUTED).await;
-                return true;
-            }
-            if st.active_run.is_none() && st.hold.is_none() && st.queue.is_empty() {
-                return false;
-            }
-            if st.queue.len() < MAX_QUEUED_INSTRUCTIONS {
-                let index = st.queue.partition_point(|item| item.utterance < utterance);
-                st.queue.insert(index, QueuedInstruction {
-                    text: text.to_owned(),
-                    utterance,
-                });
-                Some(st.queue.len())
-            } else {
-                None
-            }
-        };
-        match queued {
-            Some(queued) => info!(
-                stage = "instruction_queued",
-                unix_ms = unix_now_ms(),
-                session_id = %self.session_id,
-                utterance,
-                queued,
-                "instruction waits for the current work"
-            ),
-            None => self.report_refusal(QUEUE_FULL).await,
-        }
-        true
-    }
-
     async fn report_refusal(&self, (code, message): Refusal) {
         warn!(session_id = %self.session_id, reason = code, "spoken request refused");
         if self
@@ -3480,380 +2222,6 @@ impl SessionOrchestrator {
             warn!(session_id = %self.session_id, "could not deliver the refusal");
         }
     }
-
-    /// Resumes the suspended goal, or starts the queue if only that is held. On any doubt
-    /// everything stays held.
-    async fn continue_held_work(self: &Arc<Self>, decided: DecisionFence) -> Result<()> {
-        let _start = self.run_start.lock().await;
-        let observer = self.frontmost_observer();
-        let checked = {
-            let st = self.state.lock().await;
-            if !decided.still_applies(&st, false) || st.hold.is_none() {
-                drop(st);
-                drop(_start);
-                self.report_refusal(CONTINUE_NOT_READY).await;
-                return Ok(());
-            }
-            st.check_hold(observer).map(|()| {
-                (
-                    st.generation_epoch,
-                    st.suspended_task().map(|task| task.record.clone()),
-                    st.queue.front().cloned(),
-                )
-            })
-        };
-        let (held_epoch, record, next) = match checked {
-            Ok(held) => held,
-            Err(refusal) => {
-                self.report_refusal(refusal).await;
-                return Ok(());
-            }
-        };
-        let Some(record) = record else {
-            let Some(QueuedInstruction { text, utterance }) = next else {
-                return Ok(());
-            };
-            self.handle.mark_nack_fence();
-            let source = StartSource::Queued {
-                utterance,
-                epoch: held_epoch,
-                held: true,
-            };
-            return self
-                .start_task(text, None, None, source, Instant::now())
-                .await;
-        };
-
-        let task_id = record.id;
-        let title = record.title.clone();
-        let shown = self.handle.upsert_task(record, None).await;
-        let _ = self
-            .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, Some(&title))
-            .await;
-        let cancel = CancellationToken::new();
-        let resumed = {
-            let mut st = self.state.lock().await;
-            let allowed = match shown {
-                Ok(_) => st.check_hold(observer),
-                Err(_) => Err(CONTINUE_NOT_READY),
-            };
-            allowed.map(|()| {
-                st.hold = None;
-                st.generation_epoch += 1;
-                st.turn_peer_errors.clear();
-                st.active_run = Some(ActiveCuaRun {
-                    cancel: cancel.clone(),
-                });
-                let fence_ntp = self.handle.mark_nack_fence();
-                self.fence_stopped_commands(&mut st);
-                if let Some(task) = st.current_task.as_mut() {
-                    task.input_policy.revoke_submission();
-                    task.lifecycle = TrackedTaskLifecycle::Executing;
-                    task.resumed = true;
-                    task.end_claimed = false;
-                    // Speech from before the start is older than this explicit resume.
-                    task.idle_start = None;
-                }
-                (st.generation_epoch, fence_ntp)
-            })
-        };
-        match resumed {
-            Ok((epoch, fence_ntp)) => {
-                info!(
-                    stage = "cua_task_resumed",
-                    unix_ms = unix_now_ms(),
-                    session_id = %self.session_id,
-                    task_id,
-                    fence_ntp,
-                    "continuing the held task from a fresh screen"
-                );
-                self.spawn_run(epoch, cancel);
-            }
-            Err(refusal) => {
-                let _ = self
-                    .handle
-                    .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                    .await;
-                let _ = self.handle.finish_task(task_id, None).await;
-                self.report_refusal(refusal).await;
-            }
-        }
-        Ok(())
-    }
-
-    /// A stopped turn never recorded its own fence, though its commands may have run.
-    fn fence_stopped_commands(&self, st: &mut OrchestratorState) {
-        let stopped_ntp_ms = compute_post_exec_causal_ntp_ms(
-            0,
-            self.handle
-                .latest_frame_unfiltered()
-                .map_or(0, |f| f.capture_ntp_ms),
-            st.mac_ntp_offset_ms,
-            unix_now_ms() as i64,
-            MAX_RENDER_MARGIN_MS,
-        );
-        if let Some(task) = st.current_task.as_mut() {
-            task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(stopped_ntp_ms));
-        }
-    }
-
-    /// Asks for a decision without holding any lock, so typed input and cancellation go ahead.
-    /// `None` means the utterance must be dropped. The user is told, unless newer input
-    /// overtook it. Running and held work stays as it is. The key is the state that was decided on.
-    async fn decide(
-        self: &Arc<Self>,
-        heard: &HeardInstruction,
-        previous: Option<&PendingSpeech>,
-    ) -> Option<(SpokenIntent, DecisionFence, PreviewKey)> {
-        use futures_util::FutureExt;
-        let (decided, key, pending) = {
-            // Either decision may be parked while the other needs state. Never leave
-            // a parked waiter at the front of the mutex queue.
-            let st = loop {
-                if let Ok(st) = self.state.try_lock() {
-                    break st;
-                }
-                if heard.superseded.is_cancelled() {
-                    return None;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            };
-            // From here on, the fence taken in this same lock also catches newer input.
-            if heard.superseded.is_cancelled() {
-                return None;
-            }
-            let decided = DecisionFence {
-                epoch: st.generation_epoch,
-                stop_safe_transitions: st.stop_safe_transitions,
-            };
-            let key = st.preview_key(heard.utterance, heard.epoch, &heard.text);
-            let pending = previous
-                .filter(|first| first.may_join(&st, heard.utterance, heard.epoch))
-                .map(|first| first.key.text.as_str());
-            (decided, key, pending)
-        };
-        if let Some(preview) = &heard.preview {
-            if pending.is_some() {
-                // It was asked without the pending words, so it cannot decide about them.
-                preview.cancel();
-            } else {
-                // The same question about the same state, so wait for its answer instead of asking
-                // twice. The fence above covers this wait like that of a new request.
-                // Reserve the original decision timeout for a failed preview, including Stop.
-                let cutoff = heard.arrived + (MAX_DECISION_WAIT - DECISION_TIMEOUT);
-                let intent = tokio::select! {
-                    biased;
-                    _ = heard.superseded.cancelled() => return None,
-                    intent = preview.decision(&key) => intent,
-                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(cutoff)) => {
-                        preview.cancel();
-                        None
-                    }
-                };
-                if let Some(intent) =
-                    intent.filter(|_| heard.arrived.elapsed() <= MAX_DECISION_WAIT)
-                {
-                    debug!(stage = "speech_route_reused", utterance = heard.utterance);
-                    return Some((intent, decided, key));
-                }
-            }
-        }
-        let goal = key.goal.clone();
-        let input = SpokenIntentInput {
-            transcript: &heard.text,
-            active_goal: goal.as_deref(),
-            held: key.held,
-            queued: key.queued,
-        };
-        let decision = async move {
-            match &self.spoken_intent {
-                Some(classifier) => Ok(classifier.classify(input).await),
-                None => {
-                    route_with_pending(&self.cua, input, heard.superseded.clone(), pending).await
-                }
-            }
-        };
-        let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
-        // Native setup counts against the same hard freshness deadline. Let a
-        // completed label use the remaining time rather than dropping it at 4s.
-        let request_budget = if matches!(self.cua, CuaClient::Codex(..)) {
-            MAX_DECISION_WAIT
-        } else {
-            DECISION_TIMEOUT
-        };
-        let deadline = heard.arrived + MAX_DECISION_WAIT;
-        let failure = if Instant::now() >= deadline {
-            "waited_too_long"
-        } else {
-            tokio::select! {
-                biased;
-                _ = heard.superseded.cancelled() => return None,
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => "waited_too_long",
-                decision = tokio::time::timeout(request_budget, decision) => match decision {
-                    Ok(Ok(Ok(_))) if Instant::now() >= deadline => "waited_too_long",
-                    Ok(Ok(Ok(intent))) => return Some((intent, decided, key)),
-                    Ok(Ok(Err(failure))) => failure,
-                    Ok(Err(_)) => "panicked",
-                    Err(_) => "timed_out",
-                },
-            }
-        };
-        warn!(session_id = %self.session_id, utterance = heard.utterance, failure, "no spoken decision; utterance dropped");
-        let refusal = if failure == sky_bridge_protocol::LIMIT_CODE {
-            (sky_bridge_protocol::LIMIT_CODE, sky_bridge_protocol::LIMIT_MESSAGE)
-        } else if matches!(self.cua, CuaClient::Codex(..)) && matches!(failure, "timed_out" | "waited_too_long") {
-            ("speech_not_routed", "Codex took too long. Check for earlier actions or type your request.")
-        } else {
-            SPEECH_NOT_ROUTED
-        };
-        // Routing can park one decision while applying another. A parked decision
-        // must not own or queue for the lock used to start or stop a task.
-        let orch = self.clone();
-        let superseded = heard.superseded.clone();
-        tokio::spawn(async move {
-            let _start = orch.run_start.lock().await;
-            let limit = refusal.0 == sky_bridge_protocol::LIMIT_CODE;
-            let show_label = {
-                let st = orch.state.lock().await;
-                let current = decided.still_applies(&st, false);
-                if superseded.is_cancelled() || st.closed || (limit && !current) {
-                    return;
-                }
-                // A queued start can advance the epoch without superseding this
-                // request. Report its failure without overwriting the new task.
-                current && (st.active_run.is_none() || limit)
-            };
-            orch.report_refusal(refusal).await;
-            if show_label {
-                let _ = orch.handle.update_cursor_label(HUD_STATUS_LABEL_ID, Some(refusal.1)).await;
-            }
-        });
-        None
-    }
-
-    /// Changes the method of the run that heard the correction, or of a task started from idle
-    /// whose instruction the correction followed. Any other stale or idle correction is consumed
-    /// without starting anything.
-    async fn steer_active_run(
-        self: &Arc<Self>,
-        heard: u64,
-        decided: DecisionFence,
-        utterance: u32,
-        method: &str,
-    ) {
-        let _start = self.run_start.lock().await;
-        let cancel = CancellationToken::new();
-        let (epoch, task_id) = {
-            let mut st = self.state.lock().await;
-            // Spoken before the run began. The decision must still have been made about this run,
-            // and with a queue the correction could mean another task.
-            let early = decided.still_applies(&st, false)
-                && st.queue.is_empty()
-                && st
-                    .current_task
-                    .as_ref()
-                    .and_then(|task| task.idle_start.as_ref())
-                    .is_some_and(|start| {
-                        start.before_run.end == st.generation_epoch && start.preceded(utterance, heard)
-                    });
-            let can_steer = (st.generation_epoch == heard || early) && st.active_run.is_some();
-            let Some(task) = st.current_task.as_mut().filter(|task| {
-                can_steer && task.lifecycle == TrackedTaskLifecycle::Executing && !task.end_claimed
-            }) else {
-                drop(st);
-                drop(_start);
-                self.report_refusal(SPEECH_NOT_ROUTED).await;
-                return;
-            };
-            task.input_policy.revoke_submission();
-            // Keep just the latest correction. Never truncate a user constraint.
-            if method.len() > 256 || method.contains(char::is_control) {
-                drop(st);
-                drop(_start);
-                if early {
-                    // The task began without a correction that was already being spoken.
-                    self.stop_work(decided, TrackedTaskLifecycle::Suspended).await;
-                }
-                self.report_refusal(SPEECH_NOT_ROUTED).await;
-                return;
-            }
-            task.method = Some(method.to_owned());
-            let task_id = task.task_id;
-            let active = st.active_run.as_mut().expect("checked active run");
-            active.cancel.cancel();
-            active.cancel = cancel.clone();
-            st.handoff.invalidate();
-            st.speech_order.0 = st.speech_order.0.max(utterance);
-            st.generation_epoch += 1;
-            st.turn_peer_errors.clear();
-            (st.generation_epoch, task_id)
-        };
-
-        // Invalidate buffered wire updates and unfinished typing before sampling.
-        // A cancelled stream cannot undo a command already accepted by the client.
-        let aborted = self.handle.abort_in_flight().await;
-        let stopped = self.handle.send_stop().await;
-        if aborted.is_err() || stopped.is_err() {
-            self.fail_task_if_current(
-                epoch,
-                "steering_stop_failed",
-                "Could not stop previous actions.",
-            )
-            .await;
-            return;
-        }
-        let fence_ntp = self.handle.mark_nack_fence();
-        let mut st = self.state.lock().await;
-        if st.generation_epoch != epoch || cancel.is_cancelled() {
-            return;
-        }
-        self.fence_stopped_commands(&mut st);
-        info!(
-            stage = "cua_task_steered",
-            unix_ms = unix_now_ms(),
-            session_id = %self.session_id,
-            task_id, utterance, fence_ntp,
-            "continuing task with a corrected method"
-        );
-        self.spawn_run(epoch, cancel);
-    }
-
-    /// `Suspended` holds the goal and the queue. `Cancelled` clears both.
-    async fn stop_work(&self, decided: DecisionFence, next: TrackedTaskLifecycle) -> bool {
-        let stopped = self
-            .preempt_immediately(PreemptReason::SpokenInstruction(decided), false, Some(next))
-            .await;
-        if let Some(task_id) = stopped.task_id {
-            self.show_task_stopped(task_id).await;
-        }
-        stopped.epoch.is_some()
-    }
-
-    /// Shows a stopped task as ended in the app. A new instruction can start while the old task
-    /// is being stopped, so only the task that was stopped may be touched, and only if it has not
-    /// resumed since.
-    async fn show_task_stopped(&self, task_id: u64) {
-        let _start = self.run_start.lock().await;
-        let running = {
-            let st = self.state.lock().await;
-            st.current_task
-                .as_ref()
-                .filter(|_| st.active_run.is_some())
-                .map(|task| task.task_id)
-        };
-        if running == Some(task_id) {
-            return;
-        }
-        if running.is_none() {
-            let _ = self
-                .handle
-                .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                .await;
-        }
-        let _ = self.handle.finish_task(task_id, None).await;
-    }
-
     async fn handle_client_event_arc(self: &Arc<Self>, event: ClientEvent) -> Result<()> {
         match event {
             ClientEvent::SessionReady => {
@@ -3884,13 +2252,11 @@ impl SessionOrchestrator {
                         None,
                         StartSource::Initial { epoch },
                         arrived,
+                        None,
                     )
                     .await?;
-                } else if let Some(orphan_id) = self.handle.active_task_id().await {
-                    let has_local_task = self.state.lock().await.current_task.is_some();
-                    if !has_local_task {
-                        let _ = self.handle.finish_task(orphan_id, None).await;
-                    }
+                } else if self.state.lock().await.current_task.is_none() {
+                    self.retire_active_task(false).await;
                 }
             }
             ClientEvent::TextPrompt {
@@ -3900,28 +2266,15 @@ impl SessionOrchestrator {
                 ..
             } => {
                 let arrived = Instant::now();
-                self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None)
-                    .await;
-                self.start_or_replace_cua_task(
-                    text,
-                    submission_id,
-                    Some(event_id),
-                    StartSource::Typed,
-                    arrived,
-                )
-                .await?;
+                let _start = self.run_start.lock().await;
+                let stopped = self.preempt_immediately(PreemptReason::NewTypedPrompt, false, None).await;
+                if let Some(epoch) = stopped.epoch {
+                    self.start_task(text, submission_id, Some(event_id), StartSource::Typed { epoch }, arrived, None).await?;
+                }
             }
             ClientEvent::AudioPcm16kMono { samples } => {
                 if let Some(speech) = self.speech.as_ref() {
-                    let epoch = {
-                        let mut st = self.state.lock().await;
-                        if st.session_ready && !st.closed && st.preconnect.is_none() && self.spoken_intent.is_none() {
-                            if let CuaClient::Codex(native, _) = &self.cua {
-                                st.preconnect = Some(PreconnectJob(native.prepare_speech()));
-                            }
-                        }
-                        st.generation_epoch
-                    };
+                    let epoch = self.state.lock().await.generation_epoch;
                     speech.push_audio_pcm16k_mono(samples, epoch);
                 }
             }
@@ -3940,9 +2293,6 @@ impl SessionOrchestrator {
                     {
                         let mut st = self.state.lock().await;
                         st.handoff.invalidate();
-                        if let Some(task) = &st.current_task {
-                            task.input_policy.revoke_submission();
-                        }
                     }
                     let _ = self.handle.mark_nack_fence();
                     let _ = self.handle.abort_in_flight().await;
@@ -3952,32 +2302,10 @@ impl SessionOrchestrator {
                 let fence_ntp = {
                     let mut st = self.state.lock().await;
                     st.handoff.invalidate();
-                    match &st.current_task {
-                        Some(task) => task.input_policy.physical_input(&self.handle),
-                        None => self.handle.mark_nack_fence(),
-                    }
+                    self.handle.mark_nack_fence()
                 };
-                // Real macOS `Skydive.app` emits `computer.input.nack` continuously at ~30 Hz on
-                // any physical HID event — including the `Return` key release or Submit click
-                // ~3 ms AFTER `input.text.append`, and minor trackpad movement while waiting for
-                // the first H.264 frame or DeepSeek-V4.1 TTFT.
-                // Only preempt the active CUA turn when an unfinalized 3-phase `op: "begin"`
-                // (`LiveTyping`) command is currently streaming on the wire; otherwise advance the
-                // `+51 ms` `ClientPictureFence` and let the active turn sample/retry on fresh frames!
                 if self.handle.has_in_flight_begins().await {
-                    let stopped = self
-                        .preempt_immediately(
-                            PreemptReason::InputNack,
-                            true,
-                            Some(TrackedTaskLifecycle::Paused),
-                        )
-                        .await;
-                    if stopped.was_running {
-                        let _ = self
-                            .handle
-                            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
-                            .await;
-                    }
+                    self.interrupt_task(PreemptReason::InputNack).await;
                 } else {
                     trace!(
                         session_id = %self.session_id,
@@ -3987,12 +2315,8 @@ impl SessionOrchestrator {
                 }
             }
             ClientEvent::AudioClear => {
-                self.preempt_immediately(
-                    PreemptReason::AudioClear,
-                    true,
-                    Some(TrackedTaskLifecycle::Paused),
-                )
-                .await;
+                // Frontend Stop: retire bridge writes before optional provider steering.
+                self.interrupt_task(PreemptReason::AudioClear).await;
             }
             ClientEvent::ToolResult { call_id, .. } => {
                 debug!(session_id = %self.session_id, %call_id, "received client tool.result.submit");
@@ -4108,9 +2432,8 @@ impl SkyBridgeSessionHandler for ArcSessionHandler {
     }
 
     async fn on_closed(&self, reason: String) -> Result<()> {
-        self.0
-            .preempt_immediately(PreemptReason::SessionClosed, false, None)
-            .await;
+        if let CuaClient::Codex(native, _) = &self.0.cua { native.shutdown(); }
+        self.0.interrupt_task(PreemptReason::SessionClosed).await;
         if let Some(speech) = self.0.speech.as_ref() {
             speech.shutdown();
         }
@@ -4141,15 +2464,7 @@ enum OgLineSanitizeMode {
     DropUntilNewline,
 }
 
-const NOTHING_RAN_REASON: &str = "no command ran for this goal";
-const ACTIONS_NOT_RUN_REASON: &str =
-    "The app reported an action failure or skip. No successful action was confirmed.";
 const NOT_VERIFIED_REASON: &str = "The result could not be verified.";
-const INCOMPLETE_RESPONSE_REASON: &str =
-    "The model stopped responding before confirming the task was complete.";
-/// A stalled verifier must not keep a finished task open.
-const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
-/// The largest margin `post_action_render_margin_ms` returns, for when the commands are unknown.
 const MAX_RENDER_MARGIN_MS: i64 = 160;
 
 /// Agent-side streaming sanitizer that strips LLM formatting artifacts (inline backticks, markdown
@@ -4452,10 +2767,9 @@ impl ResilientOgDeltaFilter {
                     if raw_line.ends_with('\r') {
                         raw_line.pop();
                     }
-                    // Keep the model's disposition in model_prefix. The client draws both
-                    // kinds of reply using the existing note command.
-                    if raw_line.split_whitespace().next() == Some("answer") {
-                        let args = raw_line.trim_start()["answer".len()..].trim_start();
+                    // Keep explicit lifecycle commands in history; draw via the note primitive.
+                    if let Some(op @ ("answer" | "ask")) = raw_line.split_whitespace().next() {
+                        let args = raw_line.trim_start()[op.len()..].trim_start();
                         raw_line = format!("note {args}");
                     }
                     if self.coord_space == ResolvedCoordSpace::Norm1000 {
@@ -4505,7 +2819,7 @@ impl ResilientOgDeltaFilter {
                             self.model_prefix.truncate(start);
                             // Do not feed rejected prose back as part of the next instruction.
                             self.parse_errors.push(
-                                "Invalid command and following lines discarded. Check the screen and continue from the first unperformed step. Never replay uncertain actions.".to_owned()
+                        "Invalid command and following lines discarded.".to_owned()
                             );
                             self.held_modifier_open = false;
                             if std::mem::take(&mut self.press_open) {
@@ -4781,41 +3095,6 @@ fn update_mac_ntp_offset(prev: Option<i64>, sample_offset: i64) -> i64 {
     }
 }
 
-/// Action-aware post-execution render margin (milliseconds) added to the Mac NTP causal fence.
-fn post_action_render_margin_ms(raw_og_commands: &str) -> i64 {
-    let mut has_text_or_return = false;
-    let mut has_mutating = false;
-    for raw_line in raw_og_commands.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("text ")
-            || lower == "press return"
-            || lower == "press enter"
-            || lower.starts_with("hotkey ")
-        {
-            has_text_or_return = true;
-            has_mutating = true;
-        } else if lower.starts_with("click ")
-            || lower == "double_click"
-            || lower.starts_with("press ")
-            || lower.starts_with("scroll ")
-            || lower.starts_with("drag ")
-        {
-            has_mutating = true;
-        }
-    }
-    if has_text_or_return {
-        MAX_RENDER_MARGIN_MS
-    } else if has_mutating {
-        80
-    } else {
-        0
-    }
-}
-
 /// Compute the causal Mac NTP frame watermark for Turn `k+1`.
 fn compute_post_exec_causal_ntp_ms(
     turn_frame_ntp_ms: i64,
@@ -4869,40 +3148,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn committed_clause_is_not_replayed_with_the_continuation() {
-        let rest = clause_remainder("Scroll down", "Scroll down, then show me the date.");
-        assert_eq!(rest, Some("then show me the date."));
-    }
-
     fn handler_with_preview() -> WeakSpeechHandler {
-        let key = PreviewKey {
-            utterance: 7, epoch: 3, generation: 3, transitions: 0,
-            text: "draft".to_owned(), goal: None, held: false, queued: 0,
-        };
-        let cua = CuaClient::OpenAiCompat(
-            DeepSeekCuaClient::with_params(
-                "http://127.0.0.1:1/".into(), Default::default(), "fixture".into(),
-            ).unwrap(),
-        );
-        // No session or provider is needed: a blank revision can only invalidate work.
-        let job = PreviewJob::start(key, cua, CancellationToken::new());
         WeakSpeechHandler {
-            committed: Default::default(),
-            preview_input: Default::default(),
-            routing: Default::default(),
             target: Weak::new(),
-            undecided: tokio::sync::mpsc::channel(1).0,
-            preview: Some(Mutex::new(Some(job))),
+            preview: Some(Mutex::new(Some(PreviewJob { utterance: 7, ready: tokio::sync::oneshot::channel().1, cancel: CancellationToken::new() }))),
         }
     }
-
     #[tokio::test]
     async fn ignored_final_discards_only_its_own_preview() {
         let handler = handler_with_preview();
         let slot = handler.preview.as_ref().unwrap();
         crate::local_speech::deliver_empty_final(&handler, 6).await;
-        assert_eq!(slot.lock().await.as_ref().map(PreviewJob::utterance), Some(7));
+        assert_eq!(slot.lock().await.as_ref().map(|job| job.utterance), Some(7));
         crate::local_speech::deliver_empty_final(&handler, 7).await;
         assert!(slot.lock().await.is_none());
     }
@@ -4912,19 +3169,9 @@ mod tests {
         let handler = handler_with_preview();
         let slot = handler.preview.as_ref().unwrap();
         handler.on_partial_preview(6, 3, "").await;
-        assert_eq!(slot.lock().await.as_ref().map(PreviewJob::utterance), Some(7));
+        assert_eq!(slot.lock().await.as_ref().map(|job| job.utterance), Some(7));
         handler.on_partial_preview(7, 3, "").await;
         assert!(slot.lock().await.is_none());
-    }
-
-    #[test]
-    fn out_of_order_speech_cannot_redirect_new_work_but_can_stop_it() {
-        let mut order = SpeechOrder::default();
-        assert!(order.accept(5, SpokenIntent::Ignore));
-        assert!(order.accept(3, SpokenIntent::Instruction));
-        assert!(!order.accept(1, SpokenIntent::Instruction));
-        assert!(order.accept(2, SpokenIntent::Stop));
-        assert!(order.accept(4, SpokenIntent::Instruction));
     }
 
     #[test]
@@ -4959,8 +3206,7 @@ mod tests {
         let off3 = update_mac_ntp_offset(Some(off2), true_offset - 110);
         assert_eq!(off3, true_offset - 50);
 
-        let margin =
-            post_action_render_margin_ms("move400,310\nclick left\ntext 2048\npress Return");
+        let margin = MAX_RENDER_MARGIN_MS;
         assert_eq!(margin, 160);
         let fence = compute_post_exec_causal_ntp_ms(
             true_offset + 9_500,
@@ -5020,6 +3266,9 @@ mod tests {
         };
         use crate::providers::{CoordinateSpace, ProviderId};
         AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -5042,45 +3291,6 @@ mod tests {
             trace_dir: None,
             trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
         }
-    }
-
-    /// #19 seam: unconfigured sessions default to the no-op, reporting `Skipped`
-    /// (proving "off by default"), and `with_outcome_verifier` can replace
-    /// it (proving the role is independently swappable).
-    #[tokio::test]
-    async fn outcome_verifier_defaults_to_noop_and_is_independently_swappable() {
-        use sky_bridge_protocol::outcome_verifier::{VerificationInput, VerificationOutcome};
-
-        let default_backend = CascadeOrchestratorBackend::new(minimal_cascade_config()).unwrap();
-        let default_input = VerificationInput {
-            request: "irrelevant to the default seam",
-            reported_success: false,
-        };
-        assert_eq!(
-            default_backend.outcome_verifier().verify(default_input).await,
-            VerificationOutcome::Skipped,
-            "unconfigured sessions must report skipped verification, not a verdict"
-        );
-
-        struct AlwaysUnverified;
-        #[async_trait]
-        impl OutcomeVerifier for AlwaysUnverified {
-            async fn verify(&self, _input: VerificationInput<'_>) -> VerificationOutcome {
-                VerificationOutcome::Unverified
-            }
-        }
-        let swapped_backend = CascadeOrchestratorBackend::new(minimal_cascade_config())
-            .unwrap()
-            .with_outcome_verifier(Arc::new(AlwaysUnverified));
-        let swapped_input = VerificationInput {
-            request: "irrelevant to the swapped seam",
-            reported_success: true,
-        };
-        assert_eq!(
-            swapped_backend.outcome_verifier().verify(swapped_input).await,
-            VerificationOutcome::Unverified,
-            "the role must be independently replaceable, exactly like DraftClassifier/SpokenIntentClassifier"
-        );
     }
 
     #[test]

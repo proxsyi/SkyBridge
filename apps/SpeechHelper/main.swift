@@ -144,18 +144,16 @@ func frames() -> AsyncStream<Frame> {
 }
 
 enum SpeechFailure: LocalizedError {
-  case tooLong
   case noBuffer
 
   var errorDescription: String? {
     switch self {
-    case .tooLong: "speech is longer than the allowed limit"
     case .noBuffer: "could not prepare speech audio"
     }
   }
 }
 
-/// Shows previews while speech arrives. The final text comes from a second pass over all the audio.
+/// Shows previews while speech arrives. Long utterances use the streaming analyzer’s final segments.
 @available(macOS 26.0, *)
 final class Utterance {
   /// 3000 frames of speech and 15 from before it, each 20 ms of 16 kHz mono Int16.
@@ -165,9 +163,10 @@ final class Utterance {
   private let locale: Locale
   // Held in memory only, and freed with this utterance.
   private var audio = Data()
+  private var streamingOnly = false
   private let analyzer: SpeechAnalyzer
   private let input: AsyncStream<AnalyzerInput>.Continuation
-  private let previews: Task<Void, Error>
+  private let previews: Task<String, Error>
 
   static let format = AVAudioFormat(
     commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
@@ -202,22 +201,34 @@ final class Utterance {
           Output.shared.preview(id, preview)
         }
       }
+      return whole
     }
     try await analyzer.prepareToAnalyze(in: Self.format)
     try await analyzer.start(inputSequence: stream)
   }
 
-  /// Fails on speech over the limit, because cutting it short would change what was said.
+  /// Bound the second-pass buffer without truncating the live recognition stream.
   func append(_ frame: Data) throws {
     let samples = frame.prefix(frame.count / 2 * 2)
     guard !samples.isEmpty else { return }
-    guard audio.count + samples.count <= Self.maxAudioBytes else { throw SpeechFailure.tooLong }
-    audio.append(samples)
+    if !streamingOnly {
+      if samples.count <= Self.maxAudioBytes - audio.count {
+        audio.append(samples)
+      } else {
+        streamingOnly = true
+        audio = Data()
+      }
+    }
     input.yield(try Self.analyzerInput(samples))
   }
 
-  /// Stops the first pass and returns only what the second pass hears.
   func finish() async throws -> String {
+    if streamingOnly {
+      Output.shared.close()
+      input.finish()
+      try await analyzer.finalizeAndFinishThroughEndOfInput()
+      return try await previews.value
+    }
     await discard()
     return audio.isEmpty ? "" : try await Self.secondPass(audio, locale)
   }

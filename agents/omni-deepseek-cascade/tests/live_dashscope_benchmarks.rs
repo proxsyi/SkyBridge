@@ -785,6 +785,9 @@ async fn offline_webrtc_stateful_calculator_137x42_burst_zero_stale_context() {
     });
 
     let cfg = AgentServerConfig {
+        native_interaction: true,
+        execution_feedback: true,
+        tell_model_to_stop: true,
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         tls_cert: None,

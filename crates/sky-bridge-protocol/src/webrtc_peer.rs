@@ -55,7 +55,6 @@ pub(crate) const ICE_KEEPALIVE: Duration = Duration::from_secs(2);
 
 pub(crate) struct PendingBatchWaiter {
     pub(crate) expected_ids: Vec<String>,
-    strict_text: bool,
     pub(crate) collected_results: Vec<CommandResultItem>,
     pub(crate) tx: oneshot::Sender<CommandBatchOutcome>,
     pub(crate) times: Option<Arc<TurnCommandTimes>>,
@@ -84,7 +83,9 @@ impl PendingBatchWaiter {
 pub(crate) struct TurnScope<'a> {
     pub(crate) attempt: &'a crate::og_compiler::DispatchAttempt,
     pub(crate) epoch: u64,
-    pub(crate) reviewed_input_epoch: Option<u64>,
+    pub(crate) input_epoch: u64,
+    pub(crate) policy: &'a crate::guardian::TaskInputPolicy,
+    pub(crate) generation: u64,
     pub(crate) task_id: Option<u64>,
     pub(crate) continuation: bool,
 }
@@ -308,7 +309,7 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
-        self.send_for_turn(updates, wait_for_results, times, None, None, None)
+        self.send_for_turn(updates, wait_for_results, times, None)
             .await
     }
 
@@ -376,8 +377,6 @@ impl SessionInner {
         wait_for_results: bool,
         times: Option<Arc<TurnCommandTimes>>,
         turn: Option<TurnScope<'_>>,
-        submission: Option<(&crate::named_app::LocalInput, &crate::named_app::Target)>,
-        scroll: Option<&crate::named_app::ScrollFence>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
@@ -460,41 +459,24 @@ impl SessionInner {
         } else {
             (None, None)
         };
-        // Recheck after waiting for the send queue. A correction may have
-        // revoked submission while the preceding packet was on the wire.
-        if submission.is_some_and(|(input, target)| {
-            input.revoked() || (input.dictation.is_some() && !target.dictation_focus())
-        }) {
-            return Err(crate::named_app::InputBlocked.into());
-        }
-        let strict_text = submission.is_some_and(|(input, _)| input.dictation.is_some())
-            || submission.is_some()
-                && matches!(
-                    updates.as_slice(),
-                    [CommandUpdate::Ready {
-                        command: CommandPayload::Text { .. },
-                        ..
-                    }]
-                );
-        // No await between this last focus/input check and sequence allocation.
         // Order retirement and admission under the same short lock. Never hold
         // it across I/O; previously admitted writes still own their cleanup.
         let batch_seq = {
             let _admission = if let Some(gate) = self.dispatch_gate.get().filter(|_| !cleanup) {
                 // Unlike an ordinary preemption, retirement is terminal for this profile.
-                let retired = gate.0.lock().map_err(|_| crate::named_app::InputBlocked)?;
+                let retired = gate.0.lock().map_err(|_| crate::guardian::InputBlocked)?;
                 if *retired {
-                    return Err(crate::named_app::InputBlocked.into());
+                    return Err(crate::guardian::InputBlocked.into());
                 }
                 Some(retired)
             } else {
                 None
             };
-            if scroll.is_some_and(|fence| !fence.current(self))
-                || turn.as_ref().and_then(|scope| scope.reviewed_input_epoch)
-                    .is_some_and(|epoch| epoch != self.input_epoch())
-            {
-                return Err(crate::named_app::InputBlocked.into());
+            if !cleanup && turn.as_ref().is_some_and(|scope| {
+                scope.input_epoch != self.input_epoch()
+                    || scope.policy.generation() != scope.generation
+            }) {
+                return Err(crate::guardian::InputBlocked.into());
             }
             self.next_batch_seq.fetch_add(1, Ordering::SeqCst)
         };
@@ -504,7 +486,6 @@ impl SessionInner {
                 batch_seq,
                 PendingBatchWaiter {
                     expected_ids,
-                    strict_text,
                     collected_results: Vec::new(),
                     tx,
                     times: times.clone(),
@@ -1509,12 +1490,10 @@ async fn handle_datachannel_message(
                 let mut pending = inner.pending_batches.lock().await;
                 let matched_seq = if batch_seq != 0 && pending.contains_key(&batch_seq) {
                     Some(batch_seq)
-                } else {
+                } else if batch_seq == 0 {
                     pending
                         .iter()
-                        // Only legacy peers omit the sequence. A conflicting
-                        // sequence may invalidate strict text, never confirm it.
-                        .filter(|(_, waiter)| batch_seq == 0 || waiter.strict_text)
+                        // Only legacy peers omit the sequence.
                         .find(|(_, waiter)| {
                             results.iter().any(|r| {
                                 waiter
@@ -1524,21 +1503,13 @@ async fn handle_datachannel_message(
                             })
                         })
                         .map(|(&seq, _)| seq)
+                } else {
+                    None
                 };
 
                 if let Some(seq) = matched_seq {
                     if batch_seq == 0 {
                         effective_batch_seq = seq;
-                    }
-                    // Never merge duplicates or fall back to ID-only matching
-                    // for a receipt that could authorize a subsequent send.
-                    if pending.get(&seq).is_some_and(|waiter| {
-                        waiter.strict_text
-                            && (batch_seq != seq
-                                || !matches!(results.as_slice(), [item]
-                                    if waiter.expected_ids.first() == Some(&item.command_id)))
-                    }) {
-                        pending.remove(&seq);
                     }
                     // Drop conflicting evidence before a skip can disarm cleanup.
                     // The closed receiver marks outstanding actions uncertain.
@@ -1577,7 +1548,7 @@ async fn handle_datachannel_message(
                         // A numbered move + click may arrive one result at a time.
                         // Keep only clean partial acknowledgments open, under the
                         // original deadline. Never reissue the batch.
-                        let split = !waiter.strict_text && !results.is_empty()
+                        let split = !results.is_empty()
                             && results.iter().all(|r| {
                                 waiter.expected_ids.contains(&r.command_id) && r.code.is_none()
                             });
@@ -2391,7 +2362,7 @@ mod session_end_tests {
             "current".into(),
             &mut feedback,
         );
-        assert!(policy.local_input.revoked());
+        assert_eq!(policy.generation(), 1);
         assert_eq!(feedback, ["current"]);
         turn.abort().await.unwrap();
 
@@ -2400,12 +2371,12 @@ mod session_end_tests {
         feedback.clear();
         let current = Some((next, &replacement));
         handle.record_peer_error(current, Some(id), "delayed".into(), &mut feedback);
-        assert!(!replacement.local_input.revoked());
+        assert_eq!(replacement.generation(), 0);
         assert!(feedback.is_empty());
 
         let unknown = format!("{id}0");
         handle.record_peer_error(current, Some(&unknown), "unknown".into(), &mut feedback);
-        assert!(replacement.local_input.revoked());
+        assert_eq!(replacement.generation(), 1);
         assert_eq!(feedback, ["unknown"]);
         handle.inner.close_connection().await;
     }
@@ -2424,11 +2395,10 @@ mod session_end_tests {
                 policy.clone(),
                 None,
             )
-            .with_local_target(goal, || None)
         };
         let mut initial = turn(10);
         initial.push_delta(first).await.unwrap();
-        // No receipt. A method correction revokes submission but keeps the task.
+        // A new turn uses the current generation even without a receipt.
         policy.revoke_submission();
         let mut next = turn(20);
         next.push_delta(retry).await.unwrap();
@@ -2439,49 +2409,49 @@ mod session_end_tests {
             .map(|event| event["updates"].as_array().unwrap().len())
             .collect();
         assert_eq!(sizes, expected);
-        assert!(result.is_err());
+        assert!(result.is_ok());
         initial.abort().await.unwrap();
         next.abort().await.unwrap();
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn counted_tab_chords_share_attempts() {
+    async fn counted_tab_chords_follow_model_count() {
         counted_turns(
             "Close two tabs",
             "press cmd+w\n",
             "press cmd+w\n",
             "press cmd+w\n",
-            &[3, 3],
+            &[3, 3, 3],
         )
         .await;
     }
 
     #[tokio::test]
-    async fn counted_line_movement_stops_after_two_arrows() {
+    async fn counted_line_movement_permits_extra_arrows() {
         counted_turns(
             "Move down two lines",
             "press down\n",
             "press down\n",
             "press down\npress return\n",
-            &[1, 1],
+            &[1, 1, 1, 1],
         )
         .await;
     }
 
     #[tokio::test]
-    async fn counted_clicks_charge_both_halves_of_double_click() {
+    async fn counted_clicks_preserve_double_click_and_suffix() {
         counted_turns(
             "Click three times",
             "double_click left\n",
             "click left\n",
             "click left\n",
-            &[2, 1],
+            &[2, 1, 1],
         )
         .await;
     }
 
-    async fn scroll_turn(observer: crate::named_app::Frontmost) -> (
+    async fn scroll_turn() -> (
         SessionHandle,
         crate::guardian::TaskInputPolicy,
         crate::OgTurnStreamer,
@@ -2494,38 +2464,30 @@ mod session_end_tests {
         let goal = "scroll down slowly";
         let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
         assert!(policy.accept_observation(&handle, 10));
-        let turn = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None)
-            .with_local_target(goal, observer);
+        let turn = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None);
         (handle, policy, turn, writes)
     }
 
     #[tokio::test]
-    async fn scroll_speed_focus_loss_stops_ticks_and_suffix() {
-        static LOST: AtomicBool = AtomicBool::new(false);
-        let (handle, _, mut turn, mut writes) = scroll_turn(|| {
-            if LOST.load(Ordering::Acquire) {
-                None
-            } else {
-                hermes_foreground()
-            }
-        })
-        .await;
+    async fn scroll_speed_keeps_model_suffix_without_focus_observer() {
+        let (handle, _, mut turn, mut writes) = scroll_turn().await;
         let result = {
             let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,8\nclick left\n"));
             assert!(futures_util::poll!(&mut push).is_pending());
             assert!(writes.try_recv().unwrap().contains("computer.scroll"));
-            LOST.store(true, Ordering::Release);
             push.await
         };
-        assert!(writes.try_recv().is_err(), "wrote after focus loss");
-        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
-        assert!(turn.push_delta("click left\n").await.is_err());
+        assert_eq!(result.unwrap(), 4);
+        assert!(writes.try_recv().unwrap().contains("computer.scroll"));
+        assert!(writes.try_recv().unwrap().contains("computer.scroll"));
+        assert!(writes.try_recv().unwrap().contains("computer.click"));
+        assert_eq!(turn.push_delta("click left\n").await.unwrap(), 1);
         handle.inner.close_connection().await;
     }
 
     #[tokio::test]
     async fn scroll_speed_physical_input_blocks_queued_tick() {
-        let (handle, policy, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let (handle, policy, mut turn, mut writes) = scroll_turn().await;
         let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,8\nclick left\n"));
         assert!(futures_util::poll!(&mut push).is_pending());
         assert!(writes.try_recv().unwrap().contains("computer.scroll"));
@@ -2539,18 +2501,14 @@ mod session_end_tests {
         let result = push.await;
         assert_eq!(handle.inner.next_batch_seq.load(Ordering::Acquire), next);
         assert!(writes.try_recv().is_err());
-        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
+        assert!(result.unwrap_err().is::<crate::guardian::InputBlocked>());
         handle.inner.close_connection().await;
     }
 
     #[tokio::test]
     async fn scroll_speed_max_speed_single_tick_still_checks_fence_before_dispatch() {
-        // Speed 10 -> 11-10=1 tick, no pacing wait at all. The only thing that can
-        // still catch a focus/physical-input race for this single tick is the
-        // scroll-fence recheck inside `dispatch_paced_scroll` immediately before
-        // the tick is sent -- confirm it still fires even though there is no
-        // multi-tick loop or inter-tick sleep to hang the race on.
-        let (handle, policy, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        // A single tick must also check for stale input after waiting in the FIFO.
+        let (handle, policy, mut turn, mut writes) = scroll_turn().await;
         let mut push = std::pin::pin!(turn.push_delta("scroll 0,600,10\nclick left\n"));
         let fifo = handle.inner.dc_send_lock.lock().await;
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut push).await.is_err());
@@ -2560,13 +2518,13 @@ mod session_end_tests {
         let result = push.await;
         assert_eq!(handle.inner.next_batch_seq.load(Ordering::Acquire), next);
         assert!(writes.try_recv().is_err(), "the single speed-10 tick dispatched anyway");
-        assert!(result.unwrap_err().is::<crate::named_app::InputBlocked>());
+        assert!(result.unwrap_err().is::<crate::guardian::InputBlocked>());
         handle.inner.close_connection().await;
     }
 
     #[tokio::test]
     async fn scroll_speed_dispatches_separate_paced_ticks_preserving_total_displacement() {
-        let (handle, _, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let (handle, _, mut turn, mut writes) = scroll_turn().await;
         let inner = &handle.inner;
         // speed 8 -> 11-8=3 ticks of 200 each, 400/8=50ms apart.
         let sent = turn.push_delta("scroll600,0,8\n").await.unwrap();
@@ -2594,14 +2552,14 @@ mod session_end_tests {
     /// must stop any remaining queued ticks immediately -- no tick fires after cancellation.
     #[tokio::test]
     async fn scroll_speed_cancellation_stops_remaining_ticks_immediately() {
-        let (handle, _, mut turn, mut writes) = scroll_turn(hermes_foreground).await;
+        let (handle, _, mut turn, mut writes) = scroll_turn().await;
         let inner = &handle.inner;
         // speed 5 -> 11-5=6 ticks of 100 each, 400/5=80ms apart: enough ticks and headroom to
         // reliably cancel after the first tick lands but well before the sixth would.
         let task = tokio::spawn(async move {
             let sent = turn.push_delta("scroll600,0,5\n").await.unwrap();
-            let error = turn.finish_with_timeout(Duration::ZERO).await.unwrap_err();
-            assert!(error.is::<crate::named_app::InputBlocked>());
+            let summary = turn.finish_with_timeout(Duration::ZERO).await.unwrap();
+            assert!(summary.was_interrupted && summary.uncertain_action);
             sent
         });
 
@@ -2633,7 +2591,7 @@ mod session_end_tests {
     }
 
     #[tokio::test]
-    async fn single_tab_close_cannot_repeat_across_streams() {
+    async fn single_tab_close_can_repeat_across_streams() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
@@ -2650,13 +2608,13 @@ mod session_end_tests {
             .map(|wire| serde_json::from_str::<serde_json::Value>(&wire).unwrap())
             .filter(|event| event["type"] == "computer.commands")
             .collect();
-        assert_eq!(batches.len(), 1);
+        assert_eq!(batches.len(), 2);
         let updates = batches[0]["updates"].as_array().unwrap();
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[0]["command"]["key"], "command");
         assert_eq!(updates[1]["command"]["character"], "w");
         assert_eq!(updates[2]["command"]["type"], "computer.release");
-        assert!(repeat.is_err());
+        assert_eq!(repeat.unwrap(), 3);
         first.abort().await.unwrap();
         inner.close_connection().await;
     }
@@ -2693,7 +2651,7 @@ mod session_end_tests {
     }
 
     #[tokio::test]
-    async fn single_tab_close_rejects_normalized_key_alias() {
+    async fn single_tab_close_accepts_normalized_key_alias() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
@@ -2702,13 +2660,13 @@ mod session_end_tests {
         };
         let policy = crate::guardian::TaskInputPolicy::for_goal("close this tab");
         let mut turn = crate::OgTurnStreamer::for_task(handle, 10, policy, None);
-        assert!(turn.push_delta("key cmd+w\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(turn.push_delta("key cmd+w\n").await.unwrap(), 3);
+        assert!(writes.try_recv().unwrap().contains("computer.release"));
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn single_tab_close_never_streams_typing() {
+    async fn single_tab_close_allows_streaming_typing() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
@@ -2717,71 +2675,40 @@ mod session_end_tests {
         };
         let policy = crate::guardian::TaskInputPolicy::for_goal("close the current tab");
         let mut turn = crate::OgTurnStreamer::for_task(handle, 10, policy, None);
-        assert_eq!(turn.push_delta("text ab").await.unwrap(), 0);
-        assert!(turn.push_delta("c\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(turn.push_delta("text ab").await.unwrap(), 2);
+        assert_eq!(turn.push_delta("c\n").await.unwrap(), 2);
+        let packets: Vec<serde_json::Value> = std::iter::from_fn(|| writes.try_recv().ok())
+            .map(|wire| serde_json::from_str(&wire).unwrap()).collect();
+        assert_eq!(packets.len(), 4);
+        assert_eq!(packets[3]["updates"][0]["command"]["text"], "abc");
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn named_app_ambiguous_multiword_destination_fails_closed() {
-        // "Hermes Beta" must never fall back to the shorter known "Hermes"
-        // match just because that word appears first.
-        let mut inner = open_test_session().await;
-        let (tx, mut writes) = mpsc::unbounded_channel();
-        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
-        let handle = SessionHandle {
-            inner: inner.clone(),
-        };
-        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
-            .with_local_target("In the Hermes Beta app, type hello", || {
-                Some(("Hermes".into(), "com.nousresearch.hermes".into()))
-            });
-        assert!(turn.push_delta("text hello\n").await.is_err());
-        assert!(writes.try_recv().is_err());
-        inner.close_connection().await;
+    async fn multiword_destination_does_not_gate_typing() {
+        assert_model_dispatch("In the Hermes Beta app, type hello", None, "text hello\n").await;
     }
 
     #[tokio::test]
-    async fn focus_route_unknown_destination_cannot_cycle_apps() {
-        assert_local_block("Focus the Hermes Beta app", None, "press cmd+tab\n").await;
+    async fn focus_route_unknown_destination_can_cycle_apps() {
+        assert_model_dispatch("Focus the Hermes Beta app", None, "press cmd+tab\n").await;
     }
 
     #[tokio::test]
-    async fn named_app_trailing_courtesy_word_keeps_focus_only() {
-        // A trailing "please" must not change the parsed request: it stays a
-        // focus-only switch and still allows no typing or clicking.
-        let mut inner = open_test_session().await;
-        let (tx, mut writes) = mpsc::unbounded_channel();
-        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
-        let handle = SessionHandle {
-            inner: inner.clone(),
-        };
-        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
-            .with_local_target("Focus the Hermes app, please.", || {
-                Some(("Hermes".into(), "com.nousresearch.hermes".into()))
-            });
-        assert!(turn.push_delta("text hi\n").await.is_err());
-        assert!(writes.try_recv().is_err());
-        inner.close_connection().await;
+    async fn courtesy_word_does_not_gate_typing() {
+        assert_model_dispatch("Focus the Hermes app, please.", None, "text hi\n").await;
     }
 
     #[tokio::test]
-    async fn bare_return_without_explicit_send_is_blocked_after_drafting_text() {
-        let mut inner = open_test_session().await;
-        let (tx, mut writes) = mpsc::unbounded_channel();
-        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
-        let handle = SessionHandle {
-            inner: inner.clone(),
-        };
-        let mut turn = crate::OgTurnStreamer::for_task(handle, 10, Default::default(), None)
-            .with_local_target("type hello into the message box", || None);
+    async fn bare_return_without_explicit_send_dispatches_after_drafting_text() {
+        let (inner, mut writes, turn) = local_task("type hello into the message box").await;
+        let mut turn = turn(10);
         assert_eq!(turn.push_delta("text hello\n").await.unwrap(), 1);
         let drafted: serde_json::Value =
             serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
         assert_eq!(drafted["updates"][0]["command"]["text"], "hello");
-        assert!(turn.push_delta("press return\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(turn.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
@@ -2799,16 +2726,8 @@ mod session_end_tests {
             inner: inner.clone(),
         };
         let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
-        let request = crate::named_app::classify_task(
-            goal.to_owned(),
-            || None,
-            Arc::new(crate::named_app::DraftRules),
-        )
-        .await
-        .unwrap();
         (inner, writes, move |capture| {
             crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
-                .with_local_request(&request, Some(10))
         })
     }
 
@@ -2839,30 +2758,9 @@ mod session_end_tests {
     const DICTATION: &str =
         "In Hermes, move down two lines then type \"Ready,  José!\" but do not send.";
 
-    fn hermes_foreground() -> Option<(String, String)> {
-        Some(("Hermes".into(), "com.nousresearch.hermes".into()))
-    }
-
     #[tokio::test]
-    async fn multistep_dictation_requires_exact_edit_after_navigation() {
-        let mut inner = open_test_session().await;
-        let (tx, mut writes) = mpsc::unbounded_channel();
-        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
-        let handle = SessionHandle {
-            inner: inner.clone(),
-        };
-        let policy = crate::guardian::TaskInputPolicy::for_goal(DICTATION);
-        let request = crate::named_app::classify_task(
-            DICTATION.into(),
-            hermes_foreground,
-            Arc::new(crate::named_app::DraftRules),
-        )
-        .await
-        .unwrap();
-        let turn = |capture| {
-            crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
-                .with_local_request(&request, Some(capture - 1))
-        };
+    async fn multistep_dictation_preserves_model_finish_and_edit() {
+        let (inner, mut writes, turn) = local_task(DICTATION).await;
         for capture in [10, 20] {
             let mut step = turn(capture);
             assert_eq!(step.push_delta("press down\n").await.unwrap(), 1);
@@ -2879,7 +2777,7 @@ mod session_end_tests {
         }
         let mut early = turn(30);
         early.push_delta("finish\n").await.unwrap();
-        assert!(!early.finish().await.unwrap().model_signaled_finish);
+        assert!(early.finish().await.unwrap().model_signaled_finish);
         let mut edit = turn(40);
         assert_eq!(edit.push_delta("text Ready,  José!\n").await.unwrap(), 1);
         let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
@@ -2899,11 +2797,12 @@ mod session_end_tests {
     }
 
     #[tokio::test]
-    async fn multistep_dictation_no_wrong_app_fallback() {
+    async fn multistep_dictation_needs_no_app_observer() {
         let (inner, mut writes, turn) = local_task(DICTATION).await;
-        assert!(turn(20).push_delta("press down\n").await.is_err());
-        assert!(turn(20).push_delta("text Ready,  José!\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(turn(20).push_delta("press down\n").await.unwrap(), 1);
+        assert_eq!(turn(20).push_delta("text Ready,  José!\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
+        assert!(writes.try_recv().unwrap().contains("Ready,  José!"));
         inner.close_connection().await;
     }
 
@@ -2918,28 +2817,26 @@ mod session_end_tests {
         let policy = crate::guardian::TaskInputPolicy::for_goal(DICTATION);
         let turn = || {
             crate::OgTurnStreamer::for_task(handle.clone(), 20, policy.clone(), None)
-                .with_local_target(DICTATION, hermes_foreground)
         };
         assert_eq!(turn().push_delta("press down\n").await.unwrap(), 1);
         assert!(writes.try_recv().is_ok());
+        let mut stale = turn();
         policy.revoke_submission();
-        assert!(turn().push_delta("press down\n").await.is_err());
+        assert!(stale.push_delta("press down\n").await.is_err());
         assert!(writes.try_recv().is_err());
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn navigation_return_hands_control_back_without_a_key_event() {
+    async fn navigation_return_dispatches_a_key_event() {
         let (inner, mut writes, turn) = local_task("Open the project website").await;
         let mut edit = turn(10);
         edit.push_delta("text https://example.org/\n").await.unwrap();
         let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
         text_result(&inner, &packet, packet["updates"][0]["command_id"].as_str().unwrap()).await;
         assert!(edit.finish().await.unwrap().ran_action);
-        let err = turn(20).push_delta("press return\n").await.unwrap_err();
-        assert!(err.is::<crate::named_app::InputBlocked>());
-        assert!(err.is::<crate::named_app::ManualReturn>());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(turn(20).push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
@@ -2965,7 +2862,7 @@ mod session_end_tests {
     }
 
     #[tokio::test]
-    async fn draft_dispatch_stale_picture_cannot_spend_receipt() {
+    async fn draft_dispatch_return_needs_no_new_picture() {
         let (inner, mut writes, turn) = local_task("send the message hello").await;
         let mut first = turn(10);
         assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
@@ -2974,24 +2871,24 @@ mod session_end_tests {
         text_result(&inner, &packet, id).await;
         assert!(first.finish().await.unwrap().ran_action);
         let mut stale = turn(10);
-        assert!(stale.push_delta("press return\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(stale.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_same_turn_cannot_submit() {
+    async fn draft_dispatch_same_turn_can_submit() {
         let (inner, mut writes, turn) = local_task("send the message hello").await;
         let mut first = turn(10);
         assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
         assert!(writes.try_recv().is_ok());
-        assert!(first.push_delta("press return\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert_eq!(first.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_unrelated_success_cannot_submit() {
+    async fn draft_dispatch_unrelated_success_remains_uncertain() {
         let (inner, mut writes, turn) = local_task("send the message hello").await;
         let mut first = turn(10);
         assert_eq!(first.push_delta("text hello\n").await.unwrap(), 1);
@@ -3002,58 +2899,41 @@ mod session_end_tests {
             .await
             .unwrap();
         assert!(!summary.ran_action);
-        assert!(summary.results.is_empty());
-        assert!(turn(20).push_delta("press return\n").await.is_err());
-        assert!(writes.try_recv().is_err());
+        assert!(summary.uncertain_action);
+        assert_eq!(summary.results[0].command_id, "unrelated");
+        assert_eq!(turn(20).push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_prohibited_click_without_send_keyword() {
-        assert_local_block("Do not click the paper airplane", None, "click left\n").await;
+    async fn draft_dispatch_does_not_parse_click_prohibition() {
+        assert_model_dispatch("Do not click the paper airplane", None, "click left\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_prohibited_shortcut_without_send_keyword() {
-        assert_local_block("Don’t press Command-D", None, "press cmd+d\n").await;
+    async fn draft_dispatch_does_not_parse_shortcut_prohibition() {
+        assert_model_dispatch("Don’t press Command-D", None, "press cmd+d\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_negated_enter_blocks_click() {
-        assert_local_block("Do not press Enter", None, "click left\n").await;
+    async fn draft_dispatch_negated_enter_does_not_gate_click() {
+        assert_model_dispatch("Do not press Enter", None, "click left\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_quoted_return_blocks_shortcut() {
-        assert_local_block("\"press return\"", None, "press cmd+d\n").await;
+    async fn draft_dispatch_quoted_return_does_not_gate_shortcut() {
+        assert_model_dispatch("\"press return\"", None, "press cmd+d\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_chat_icon_defaults_to_draft() {
-        assert_local_block("Click the Chat icon", None, "click left\n").await;
-    }
-
-    struct IconIntent(std::sync::atomic::AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl crate::named_app::DraftClassifier for IconIntent {
-        async fn classify(
-            &self,
-            input: crate::named_app::DraftInput<'_>,
-        ) -> Result<crate::named_app::DraftIntent, crate::named_app::InputBlocked> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match input.goal {
-                "Click the Chat icon" => Ok(crate::named_app::DraftIntent::NonDraft),
-                _ => Err(crate::named_app::InputBlocked),
-            }
-        }
+    async fn draft_dispatch_chat_icon_is_not_classified() {
+        assert_model_dispatch("Click the Chat icon", None, "click left\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_swaps_interpretation_not_send_permission() {
+    async fn icon_click_and_return_dispatch_without_classification() {
         let goal = "Click the Chat icon";
-        let classifier = Arc::new(IconIntent(Default::default()));
-        let task = crate::named_app::classify_task(goal.to_owned(), || None, classifier.clone());
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
@@ -3061,26 +2941,13 @@ mod session_end_tests {
             inner: inner.clone(),
         };
         let policy = crate::guardian::TaskInputPolicy::for_goal(goal);
-        let mut first = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None)
-            .with_local_request(&task.clone().await.unwrap(), None);
+        let mut first = crate::OgTurnStreamer::for_task(handle.clone(), 10, policy.clone(), None);
         assert_eq!(first.push_delta("click left\n").await.unwrap(), 1);
         assert!(writes.try_recv().is_ok());
-        let mut next = crate::OgTurnStreamer::for_task(handle, 20, policy, None)
-            .with_local_request(&task.await.unwrap(), Some(10));
-        let err = next.push_delta("press return\n").await.unwrap_err();
-        assert!(err.is::<crate::named_app::InputBlocked>());
-        assert!(writes.try_recv().is_err());
-        assert_eq!(classifier.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let mut next = crate::OgTurnStreamer::for_task(handle, 20, policy, None);
+        assert_eq!(next.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
-    }
-
-    #[tokio::test]
-    async fn draft_dispatch_classifier_failure_stays_closed_on_resume() {
-        let classifier = Arc::new(IconIntent(Default::default()));
-        let task = crate::named_app::classify_task("send it".into(), || None, classifier.clone());
-        assert!(task.clone().await.is_err());
-        assert!(task.await.is_err());
-        assert_eq!(classifier.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -3283,14 +3150,16 @@ mod session_end_tests {
         inner.close_connection().await;
     }
 
-    async fn assert_local_block(goal: &str, draft: Option<&str>, line: &str) {
+    async fn assert_model_dispatch(goal: &str, draft: Option<&str>, line: &str) {
         let (inner, mut writes, turn) = local_task(goal).await;
         if let Some(text) = draft {
             assert_eq!(turn(10).push_delta(text).await.unwrap(), 1);
             assert!(writes.try_recv().is_ok());
         }
-        let err = turn(20).push_delta(line).await.unwrap_err();
-        assert!(err.is::<crate::named_app::InputBlocked>());
+        let count = turn(20).push_delta(line).await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert!(count > 0);
+        assert_eq!(packet["updates"].as_array().unwrap().len(), count);
         assert!(writes.try_recv().is_err());
         inner.close_connection().await;
     }
@@ -3331,8 +3200,7 @@ mod session_end_tests {
         publish_input_frame(&inner, 151);
         let capture = handle.latest_frame().unwrap().capture_ntp_ms;
         assert!(policy.accept_observation(&handle, capture));
-        let mut turn = crate::OgTurnStreamer::for_task(handle, capture, policy, None)
-            .with_local_target("send it", || None);
+        let mut turn = crate::OgTurnStreamer::for_task(handle, capture, policy, None);
         assert_eq!(turn.push_delta("press return\n").await.unwrap(), 1);
         let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
         assert_eq!(packet["updates"][0]["command"]["key"], "return");
@@ -3340,7 +3208,7 @@ mod session_end_tests {
     }
 
     #[tokio::test]
-    async fn draft_dispatch_physical_input_after_observation_survives_retry() {
+    async fn draft_dispatch_fresh_turn_after_physical_input_can_dispatch() {
         let mut inner = open_test_session().await;
         let (tx, mut writes) = mpsc::unbounded_channel();
         Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
@@ -3353,32 +3221,30 @@ mod session_end_tests {
         policy.clone().physical_input(&handle);
         publish_input_frame(&inner, 151);
         assert!(policy.accept_observation(&handle, 151));
-        let mut turn = crate::OgTurnStreamer::for_task(handle, 151, policy, None)
-            .with_local_target("send it", || None);
-        let err = turn.push_delta("press return\n").await.unwrap_err();
-        assert!(err.is::<crate::named_app::InputBlocked>());
-        assert!(writes.try_recv().is_err());
+        let mut turn = crate::OgTurnStreamer::for_task(handle, 151, policy, None);
+        assert_eq!(turn.push_delta("press return\n").await.unwrap(), 1);
+        assert!(writes.try_recv().unwrap().contains("computer.press"));
         inner.close_connection().await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_symbolic_prohibition_blocks_click() {
-        assert_local_block("Do not press ⏎", None, "click left\n").await;
+    async fn draft_dispatch_symbolic_prohibition_does_not_gate_click() {
+        assert_model_dispatch("Do not press ⏎", None, "click left\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_negation_blocks_shortcut() {
-        assert_local_block("Do not send the message", None, "key cmd+enter\n").await;
+    async fn draft_dispatch_negation_does_not_gate_shortcut() {
+        assert_model_dispatch("Do not send the message", None, "key cmd+enter\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_dictated_send_cannot_authorize_click() {
-        assert_local_block("Type 'send it'", Some("text send it\n"), "click left\n").await;
+    async fn draft_dispatch_dictated_send_does_not_gate_click() {
+        assert_model_dispatch("Type 'send it'", Some("text send it\n"), "click left\n").await;
     }
 
     #[tokio::test]
-    async fn draft_dispatch_focus_cannot_confirm_blindly() {
-        assert_local_block("Focus the Hermes app", None, "press return\n").await;
+    async fn draft_dispatch_focus_does_not_gate_return() {
+        assert_model_dispatch("Focus the Hermes app", None, "press return\n").await;
     }
 
     struct TestGuardian(crate::guardian::Decision);
@@ -4030,7 +3896,6 @@ mod session_end_tests {
             1,
             PendingBatchWaiter {
                 expected_ids: vec!["first".into()],
-                strict_text: false,
                 collected_results: Vec::new(),
                 tx,
                 times: None,

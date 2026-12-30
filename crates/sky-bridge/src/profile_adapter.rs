@@ -468,35 +468,30 @@ pub(crate) struct Profile<'a> {
 }
 
 #[cfg(target_os = "macos")]
-#[path = "activation.rs"]
-mod activation;
+async fn authorized(peer: sky_bridge_protocol::proxy::SplitPeer) -> bool {
+    let localhost = match peer.addr.ip() {
+        std::net::IpAddr::V4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
+        std::net::IpAddr::V6(ip) => ip == std::net::Ipv6Addr::LOCALHOST,
+    };
+    if !localhost || peer.addr.port() == 0 {
+        return false;
+    }
+    let check = tokio::task::spawn_blocking(move || {
+        unsafe extern "C" {
+            fn sky_local_client(pid: u32, port: u16, ipv6: bool) -> bool;
+        }
+        // SAFETY: scalar socket metadata only, no pointers or borrowed memory.
+        unsafe { sky_local_client(peer.pid, peer.addr.port(), peer.addr.is_ipv6()) }
+    });
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), check).await,
+        Ok(Ok(true))
+    )
+}
 
 #[cfg(target_os = "macos")]
 #[path = "screen_text.rs"]
 mod screen_text;
-
-#[cfg(target_os = "macos")]
-fn frontmost() -> Option<(String, String)> {
-    unsafe extern "C" {
-        fn sky_frontmost(name: *mut u8, bundle: *mut u8, capacity: usize) -> bool;
-    }
-    let mut name = [0u8; 1024];
-    let mut bundle = [0u8; 1024];
-    // SAFETY: both buffers are writable for capacity bytes. The native side
-    // only ever writes a NUL-terminated string (or nothing on failure) and
-    // retains neither pointer past the call.
-    if !unsafe { sky_frontmost(name.as_mut_ptr(), bundle.as_mut_ptr(), name.len()) } {
-        return None;
-    }
-    let decode = |buf: &[u8]| {
-        std::ffi::CStr::from_bytes_until_nul(buf)
-            .ok()?
-            .to_str()
-            .ok()
-            .map(str::to_owned)
-    };
-    Some((decode(&name)?, decode(&bundle)?))
-}
 
 impl<'a> Profile<'a> {
     pub(crate) fn parse(url: &'a str) -> Option<Self> {
@@ -657,6 +652,9 @@ impl<'a> Profile<'a> {
             dashscope_http_url: chat_url,
             cua_model: self.model.to_owned(),
             guardian,
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
             fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
@@ -680,41 +678,43 @@ impl<'a> Profile<'a> {
         let bundled = std::env::var_os("SKY_BRIDGE_BUNDLED_SPEECH").as_deref()
             == Some(std::ffi::OsStr::new("1"));
         let speech_url = self.speech_target(setting.as_deref(), bundled);
-        let config = self.agent_config(speech_url, self.guardian_target()?)?;
+        let mut config = self.agent_config(speech_url, self.guardian_target()?)?;
+        #[cfg(target_os = "macos")]
+        let local = match _peer {
+            Some(peer) if packaged() => authorized(peer).await,
+            _ => false,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let local = false;
+        if packaged() {
+            // Only an explicit opt-out can widen the tool surface. A remote
+            // peer cannot borrow this Mac's provider tools or desktop grants.
+            let enabled = |name| std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new("0"));
+            config.native_interaction = !local || enabled("SKY_BRIDGE_NATIVE_INTERACTION");
+            config.execution_feedback = enabled("SKY_BRIDGE_EXECUTION_FEEDBACK");
+            config.tell_model_to_stop = enabled("SKY_BRIDGE_TELL_MODEL_TO_STOP");
+        }
+        #[cfg(target_os = "macos")]
+        let text_allowed = local && !config.native_interaction && config.guardian.is_none();
         config.validate()?;
         // Match the standalone agent before WebRTC constructs its TLS context.
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = sky_bridge_agent_server::build_gateway_config(&config);
         let agent = CascadeOrchestratorBackend::new(config)?.with_codex_settings(codex);
-        // Only the packaged daemon shares the native client's desktop. This
-        // boundary is independent of voice availability and Guardian opt-in.
         #[cfg(target_os = "macos")]
-        let agent = if packaged() {
-            let agent = agent.with_frontmost(frontmost);
-            if let Some(peer) = _peer {
-                if activation::authorized(peer).await {
-                    let agent = agent
-                        .with_app_activation(Arc::new(activation::Desktop(generation.clone())));
-                    // The verified client shows this same desktop, so its text may be read here.
-                    let agent = match screen_text::requested(self.base, &generation) {
-                        Some(source) => agent.with_text_vision(source),
-                        None => agent,
-                    };
-                    // Only the verified local client may ask the person here.
-                    if crate::guardian_prompt::requested() {
-                        agent.with_guardian_confirm_resolver(Arc::new(
-                            crate::guardian_prompt::HumanConfirmation(generation.clone()),
-                        ))
-                    } else {
-                        agent
-                    }
-                } else {
-                    agent
-                }
-            } else {
-                agent
+        let agent = if text_allowed {
+            match screen_text::requested(self.base, &generation) {
+                Some(source) => agent.with_text_vision(source),
+                None => agent,
             }
+        } else {
+            agent
+        };
+        let agent = if local && crate::guardian_prompt::requested() {
+            agent.with_guardian_confirm_resolver(Arc::new(
+                crate::guardian_prompt::HumanConfirmation(generation.clone()),
+            ))
         } else {
             agent
         };
@@ -722,9 +722,6 @@ impl<'a> Profile<'a> {
         Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
     }
 }
-
-#[cfg(test)]
-mod activation_tests;
 
 #[cfg(test)]
 mod key_tests {
@@ -813,6 +810,7 @@ mod speech_tests {
         let config = profile.agent_config(profile.speech_target(None, true), None).unwrap();
         assert_eq!(config.voice_protocol, VoiceProtocol::LocalSpeech);
         assert!(config.guardian.is_none());
+        assert!(config.native_interaction && config.execution_feedback && config.tell_model_to_stop);
         assert!(config.trace_dir.is_none());
     }
 

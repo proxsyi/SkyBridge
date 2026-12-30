@@ -66,15 +66,3 @@ static pid_t frontPID(void) {
 }
 
 pid_t sky_front_pid(void) { return frontPID(); }
-
-bool sky_frontmost(char *name, char *bundle, size_t capacity) {
-    @autoreleasepool {
-        pid_t pid = frontPID();
-        if (pid <= 0) return false;
-        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        return app.processIdentifier == pid && app.localizedName.length && app.bundleIdentifier.length &&
-            [app.localizedName getCString:name maxLength:capacity encoding:NSUTF8StringEncoding] &&
-            [app.bundleIdentifier getCString:bundle maxLength:capacity encoding:NSUTF8StringEncoding] &&
-            pid == frontPID();
-    }
-}

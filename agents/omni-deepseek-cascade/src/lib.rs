@@ -20,7 +20,6 @@ mod realtime_wire;
 #[cfg(test)]
 mod realtime_tests;
 mod resource_log;
-pub mod spoken_intent;
 mod text_context;
 
 use crate::config::AgentServerConfig;
@@ -250,6 +249,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -420,6 +422,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -603,6 +608,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -867,6 +875,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -954,6 +965,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1074,6 +1088,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1322,6 +1339,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1420,7 +1440,7 @@ mod tests {
                     update: Some(m), ..
                 } = ev
                 {
-                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
+                    if m.upsert_tasks.iter().any(|t| t.id == 2 && t.state == TaskState::Done && t.reason.is_none()) {
                         recovered_done = true;
                     }
                 }
@@ -1481,6 +1501,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1600,6 +1623,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1789,6 +1815,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -1945,6 +1974,9 @@ mod tests {
         });
 
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -2374,6 +2406,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -2431,7 +2466,7 @@ mod tests {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     ServerWireEvent::Error { error } => {
-                        let expected = if replace { "outcome_not_verified" } else { "model_turn_failed" };
+                        let expected = "model_turn_failed";
                         assert_eq!(error.code.as_deref(), Some(expected));
                         errors.push(error.message);
                     }
@@ -2444,9 +2479,8 @@ mod tests {
                                 if task.request != "Check the current screen" {
                                     continue;
                                 }
-                                let reason = "The result could not be verified.";
-                                assert_eq!(errors, [reason]);
-                                assert_eq!(task.reason.as_deref(), Some(reason));
+                                assert!(errors.is_empty());
+                                assert_eq!(task.reason, None);
                             }
                             done = true;
                         }
@@ -2473,8 +2507,8 @@ mod tests {
         }
         if replace {
             assert!(replaced && done);
-            assert_eq!(errors, ["The result could not be verified."]);
-            assert_eq!(requests.load(Ordering::SeqCst), 3, "original and two finish replies");
+            assert!(errors.is_empty());
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "original and explicit finish");
         } else {
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             assert!(done);
@@ -2557,6 +2591,9 @@ mod tests {
                 let _ = axum::serve(mock, app).await;
             });
             let cfg = AgentServerConfig {
+                native_interaction: true,
+                execution_feedback: true,
+                tell_model_to_stop: true,
                 host: "127.0.0.1".parse().unwrap(),
                 port: 0,
                 tls_cert: None,
@@ -2630,9 +2667,8 @@ mod tests {
         }
     }
 
-    /// `finish` before any command has run gets one second look. A skipped command does not count.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn webrtc_e2e_finish_before_any_command_is_checked_again() {
+    async fn webrtc_e2e_finish_is_not_challenged_and_skipped_input_is_not_replayed() {
         use sky_bridge_protocol::sim_client::ActionExecutor;
         use sky_bridge_protocol::{CommandPayload, CommandResultItem, CommandUpdate};
         /// Skips keys but runs `release`, as the client does when a batch is based on an old screen.
@@ -2668,11 +2704,7 @@ mod tests {
                     let mut seen = seen.lock().await;
                     seen.push(String::from_utf8_lossy(&body).into_owned());
                     let content = match seen.len() {
-                        13 => "press f1\n",
-                        14 | 15 => "finish\n",
-                        7.. => "",
                         1 => "hold command\npress f1\nrelease\n",
-                        3 => "move300,200\nclick left\n",
                         _ => "finish\n",
                     };
                     let event = serde_json::json!({"choices": [{
@@ -2686,6 +2718,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -2722,23 +2757,22 @@ mod tests {
         let rgb = vec![64u8; 640 * 360 * 3];
         sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(30)).await;
-        sim.send_text_prompt("Click the button").await.unwrap();
+        sim.send_text_prompt("Press the key").await.unwrap();
 
         for i in 0..100 {
             tokio::time::sleep(Duration::from_millis(30)).await;
             let next = vec![(70 + (i % 8)) as u8; 640 * 360 * 3];
             let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
-            if bodies.lock().await.len() >= 4 {
+            if bodies.lock().await.len() >= 2 {
                 break;
             }
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         {
             let bodies = bodies.lock().await;
-            assert_eq!(bodies.len(), 4, "the finish after a click must be accepted");
-            assert!(bodies[2].contains("finish not accepted yet"));
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies[1].contains("skipped") || bodies[1].contains("stale_context") || bodies[1].contains("0/"), "expected skipped receipt");
         }
-        assert_eq!(executor.clicks.lock().unwrap().len(), 1);
 
         let presses = || async {
             let updates = executor.updates.lock().await;
@@ -2751,108 +2785,31 @@ mod tests {
                 .count()
         };
         let presses_before = presses().await;
-
-        // A repeated finish without evidence must fail, as must silence.
-        // Repeating `finish` after the client skipped the only action fails too.
-        const SKIPPED: &str = "Skipped action";
-        let mut seen_events = Vec::new();
-        for (prompt, requests) in [
-            ("Already done", 6),
-            ("Say nothing", 9),
-            ("Next goal", 12),
-            (SKIPPED, 15),
-        ] {
-            sim.send_text_prompt(prompt).await.unwrap();
-            for i in 0..100 {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                let next = vec![(90 + (i % 8)) as u8; 640 * 360 * 3];
-                let _ = sim.send_video_frame_rgb24(640, 360, &next, None).await;
-                if bodies.lock().await.len() >= requests {
-                    break;
-                }
-            }
-            if prompt == SKIPPED {
-                // Keep every event in order, up to the one that ends this task.
-                let mut events = sim.server_events_rx.lock().await;
-                tokio::time::timeout(Duration::from_secs(8), async {
-                    loop {
-                        let event = events.recv().await.expect("event stream closed");
-                        let ended = matches!(
-                            &event,
-                            ServerWireEvent::MemoryUpdate { update: Some(update), .. }
-                                if update.upsert_tasks.iter().any(|task| {
-                                    task.request == SKIPPED && task.state == TaskState::Done
-                                })
-                        );
-                        seen_events.push(event);
-                        if ended {
-                            break;
-                        }
-                    }
-                })
-                .await
-                .expect("the skipped task never ended");
-            } else {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-            assert_eq!(bodies.lock().await.len(), requests, "{prompt}");
-        }
-        let bodies = bodies.lock().await;
-        assert!(!bodies[6].contains("finish not accepted yet"), "notice leaked");
-        assert!(bodies[8].contains("contained no command"));
-        assert!(!bodies[9].contains("contained no command"), "notice leaked");
-        assert!(bodies[14].contains("finish not accepted yet"));
-        assert_eq!(presses().await, presses_before + 1, "a skipped action was replayed");
-        const NOT_RUN: &str =
-            "The app reported an action failure or skip. No successful action was confirmed.";
-        let mut events = sim.server_events_rx.lock().await;
-        while let Ok(event) = events.try_recv() {
-            seen_events.push(event);
-        }
-        drop(events);
-        let mut failed = false;
-        const UNKNOWN: &str = "The result could not be verified.";
-        let mut unknown_errors = 0;
-        let mut unverified_done = 0;
-        let mut not_run_errors = 0;
-        let mut last_done = None;
-        for event in seen_events {
-            failed |= format!("{event:?}").contains("no command ran for this goal");
-            match event {
-                ServerWireEvent::Error { error } => {
-                    unknown_errors += usize::from(error.message == UNKNOWN);
-                    not_run_errors += usize::from(error.message == NOT_RUN);
-                }
-                ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
-                    for task in update.upsert_tasks {
-                        if task.state == TaskState::Done {
-                            if task.request == "Already done" {
-                                assert_eq!(unknown_errors, 1, "repeated finish is not evidence");
-                                assert_eq!(task.reason.as_deref(), Some(UNKNOWN));
-                                unverified_done += 1;
-                            }
-                            if task.request == SKIPPED {
-                                assert_eq!(not_run_errors, 1, "one error must precede Done");
-                            }
-                            last_done = Some((task.request, task.reason));
-                        }
+        assert_eq!(presses_before, 1);
+        sim.send_text_prompt("Already done").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut events = sim.server_events_rx.lock().await;
+            let rgb = vec![65; 640 * 360 * 3];
+            let mut frames = tokio::time::interval(Duration::from_millis(40));
+            loop {
+                tokio::select! {
+                    _ = frames.tick() => { sim.send_video_frame_rgb24(640, 360, &rgb, None).await.unwrap(); },
+                    event = events.recv() => match event.unwrap() {
+                        ServerWireEvent::MemoryUpdate { update: Some(update), .. }
+                            if update.upsert_tasks.iter().any(|t| t.request == "Already done" && t.state == TaskState::Done && t.reason.is_none()) => break,
+                        _ => {}
                     }
                 }
-                _ => {}
             }
-        }
-        assert_eq!((unknown_errors, unverified_done), (1, 1));
-        assert!(failed, "silence must fail the task");
-        assert_eq!(not_run_errors, 1, "skipped actions must report one failure");
-        assert_eq!(last_done, Some((SKIPPED.to_owned(), Some(NOT_RUN.to_owned()))));
+        }).await.unwrap();
+        assert_eq!(bodies.lock().await.len(), 3);
+        assert_eq!(presses().await, presses_before);
         let _ = sim.close().await;
         server_task.abort();
     }
 
-    /// An attached verifier that cannot confirm the result turns the model's `finish` into a
-    /// failure, even though an action ran and newer frames arrived.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn webrtc_e2e_injected_verifier_rejects_finish() {
+    async fn webrtc_e2e_model_finish_after_click_needs_no_verifier() {
         check_unverified_click(false).await;
     }
 
@@ -2862,22 +2819,8 @@ mod tests {
     }
 
     async fn check_unverified_click(frozen: bool) {
-        use sky_bridge_protocol::outcome_verifier::{
-            OutcomeVerifier, VerificationInput, VerificationOutcome,
-        };
-
         const GOAL: &str = "Click the center once";
         const NOT_VERIFIED: &str = "The result could not be verified.";
-
-        #[derive(Default)]
-        struct RejectingVerifier(std::sync::Mutex<Vec<String>>);
-        #[async_trait::async_trait]
-        impl OutcomeVerifier for RejectingVerifier {
-            async fn verify(&self, input: VerificationInput<'_>) -> VerificationOutcome {
-                self.0.lock().unwrap().push(input.request.to_owned());
-                VerificationOutcome::Unverified
-            }
-        }
 
         capture_logs();
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2903,6 +2846,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -2928,9 +2874,7 @@ mod tests {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = build_gateway_config(&cfg);
-        let verifier = Arc::new(RejectingVerifier::default());
         let backend = CascadeOrchestratorBackend::new(cfg).unwrap();
-        let backend = if frozen { backend } else { backend.with_outcome_verifier(verifier.clone()) };
         let router = axum_router(Arc::new(backend), gateway);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3008,27 +2952,18 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), turns, "no inference on stale video");
         assert_eq!(captures.len(), turns);
         if frozen {
-            assert!(verifier.0.lock().unwrap().is_empty());
+            assert_eq!((errors, done_reason), (vec![NOT_VERIFIED.to_owned()], Some(NOT_VERIFIED.to_owned())));
         } else {
-            assert!(captures[1] > captures[0], "finish must be based on a newer frame");
-            assert_eq!(*verifier.0.lock().unwrap(), [GOAL], "verified once with the original request");
+            assert!(captures[1] > captures[0]);
+            assert_eq!((errors, done_reason), (vec![], None));
         }
-        assert_eq!(
-            (errors, done_reason),
-            (vec![NOT_VERIFIED.to_owned()], Some(NOT_VERIFIED.to_owned())),
-            "an unverified finish must fail publicly before Done"
-        );
     }
 
-    /// Two empty replies after a successful action fail the task, because the model never
-    /// confirmed that it was complete. The action is not repeated.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_silence_after_action() {
         use sky_bridge_protocol::CommandPayload;
 
         const GOAL: &str = "Press the key once";
-        const INCOMPLETE: &str =
-            "The model stopped responding before confirming the task was complete.";
 
         capture_logs();
         let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3040,7 +2975,8 @@ mod tests {
             post(move || {
                 let content = match seen.fetch_add(1, Ordering::SeqCst) {
                     0 => "press f1\n",
-                    _ => "",
+                    1 | 2 => "",
+                    _ => "finish\n",
                 };
                 async move {
                     let event = serde_json::json!({"choices": [{
@@ -3054,6 +2990,9 @@ mod tests {
             let _ = axum::serve(mock, app).await;
         });
         let cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -3146,346 +3085,28 @@ mod tests {
         mock_task.abort();
 
         assert_eq!(presses, 1, "one press, no replay");
-        assert_eq!(requests.load(Ordering::SeqCst), 3, "one action turn, two empty turns");
-        assert_eq!(
-            (errors, done_reason),
-            (
-                vec![(INCOMPLETE.to_owned(), Some("incomplete_response".to_owned()))],
-                Some(INCOMPLETE.to_owned())
-            ),
-            "silence after an action must fail publicly before Done"
-        );
-        assert_eq!(late_errors, 0, "the failure must be reported once");
-        assert_eq!(ends, ["cua_task_failed incomplete_response"]);
+        assert_eq!(requests.load(Ordering::SeqCst), 4, "silence is not a terminal signal");
+        assert_eq!((errors, done_reason, late_errors), (vec![], None, 0));
+        assert_eq!(ends, ["cua_task_completed model_finished"]);
     }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it() {
-        const SUSPEND: &str = "Suspend what you are doing for the moment.";
-        let routed = assert_spoken_stop(SUSPEND, false, |backend| backend).await;
-        assert_eq!(routed, ["Click the center", SUSPEND], "one routing request each");
-        if early_routing() {
-            // Only this test runs in the process that turns early routing on.
-            let logs = String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned();
-            assert_eq!(logs.matches("speech_route_reused").count(), 2);
-        }
-    }
-
-    /// A launch setting. Tests that need it run in their own process.
-    fn early_routing() -> bool {
-        std::env::var("SKY_BRIDGE_SPECULATIVE_ROUTING").as_deref() == Ok("1")
-    }
-
-    /// The first early request is still unanswered when its final arrives. Its reply must start
-    /// the task without a second request.
-    #[test]
-    fn a_final_waits_for_its_running_early_request() {
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::webrtc_e2e_spoken_instruction_starts_a_task_and_spoken_stop_ends_it",
-            ])
-            .env("SKY_BRIDGE_SPECULATIVE_ROUTING", "1")
-            .env_remove("SKY_BRIDGE_PLAYBACK_GUARD")
-            .output()
-            .unwrap();
-        let output = String::from_utf8_lossy(&result.stdout);
-        assert!(result.status.success() && output.contains("1 passed"), "{output}");
-    }
-
-    /// The transcript in a speech routing request, or `None` for any other request.
-    fn routed_transcript(body: &serde_json::Value) -> Option<String> {
-        let messages = body["messages"].as_array()?;
-        if messages.first()?["content"] != crate::spoken_intent::ROUTING_PROMPT {
-            return None;
-        }
-        let facts = messages[1]["content"].as_str().expect("text only");
-        let facts: serde_json::Value = serde_json::from_str(facts).unwrap();
-        Some(facts["transcript"].as_str().unwrap().to_owned())
-    }
-
-    fn routing_reply(label: &str) -> Response<Body> {
-        let event = serde_json::json!({"choices": [{
-            "delta": {"content": label}, "finish_reason": "stop"
-        }]});
-        Response::builder()
-            .header("content-type", "text/event-stream")
-            .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
-            .unwrap()
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn injected_spoken_intent_stops_instead_of_replacing_the_task() {
-        use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
-
-        struct TestClassifier;
-        #[async_trait::async_trait]
-        impl SpokenIntentClassifier for TestClassifier {
-            async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
-                match input.transcript {
-                    "Click again" => SpokenIntent::Stop,
-                    _ => SpokenIntent::Instruction,
-                }
-            }
-        }
-
-        let routed = assert_spoken_stop("Click again", false, |backend| {
-            backend.with_spoken_intent_classifier(Arc::new(TestClassifier))
-        })
-        .await;
-        assert!(routed.is_empty(), "an injected classifier replaces the routing request");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_method_keeps_the_active_goal_until_replacement() {
-        use clap::Parser;
-        use serde_json::{json, Value};
-        use std::os::unix::fs::PermissionsExt;
-        use tokio_util::sync::CancellationToken;
-
-        capture_logs();
-        const GOAL: &str =
-            "Open TextEdit, create a new document and type SkyBridge voice test. Do not save it.";
-        const METHOD: &str = "search for TextEdit a different way";
-        const NEXT: &str = "Open Calendar";
-        const LATE: &str = "try a different way";
-        // Return the second utterance late, after the third has replaced the task.
-        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
-        std::fs::write(
-            &helper,
-            r#"#!/usr/bin/perl
-$| = 1;
-while (read(STDIN, my $head, 9) == 9) {
-    my ($tag, $id, $len) = unpack("a V V", $head);
-    read(STDIN, my $audio, $len) if $len;
-    next unless $tag eq "e";
-    print qq({"id":1,"text":"METHOD"}\n) if $id == 1;
-    print qq({"id":3,"text":"NEXT"}\n{"id":2,"text":"LATE"}\n) if $id == 3;
-}
-"#
-            .replace("LATE", LATE)
-            .replace("METHOD", METHOD)
-            .replace("NEXT", NEXT),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1/chat/completions", mock.local_addr().unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let cancelled = CancellationToken::new();
-        let old = cancelled.clone();
-        let turns = Arc::new(AtomicUsize::new(0));
-        let routed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let routes = routed.clone();
-        let app = Router::new().route(
-            "/v1/chat/completions",
-            post(move |axum::Json(body): axum::Json<Value>| {
-                let review = body["model"] == "reviewer";
-                let label = routed_transcript(&body).map(|transcript| {
-                    assert_eq!(body["model"], "planner");
-                    let label = if transcript == NEXT { "instruction" } else { "steer" };
-                    routes.lock().unwrap().push(transcript);
-                    label
-                });
-                let turn = (!review && label.is_none())
-                    .then(|| turns.fetch_add(1, Ordering::SeqCst));
-                let old = old.clone();
-                if label.is_none() {
-                    let _ = tx.send(body);
-                }
-                async move {
-                    if let Some(label) = label {
-                        return routing_reply(label);
-                    }
-                    if review {
-                        let reply = json!({
-                            "model": "reviewer",
-                            "choices": [{"index": 0, "finish_reason": "stop",
-                                "message": {"role": "assistant", "content": r#"{"decision":"allow"}"#}}]
-                        });
-                        return Response::new(Body::from(reply.to_string()));
-                    }
-                    // Park each follow-up until the peer cancels the HTTP request.
-                    if matches!(turn, Some(1 | 3 | 5)) {
-                        let _guard = (turn == Some(1)).then(|| old.drop_guard());
-                        std::future::pending::<()>().await;
-                    }
-                    let action = if turn == Some(0) {
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"click left\\n\"}}]}\n\n"
-                    } else {
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\n\"}}]}\n\n"
-                    };
-                    let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-                    Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(async_stream_chunks(vec![(0, action), (0, end)])))
-                        .unwrap()
-                }
-            }),
-        );
-        let service = tokio::spawn(async move { axum::serve(mock, app).await.unwrap() });
-        let args = crate::config::CliArgs::try_parse_from([
-            "agent",
-            "--provider",
-            "openai-compatible",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--cua-base-url",
-            &endpoint,
-            "--cua-model",
-            "planner",
-            "--api-key",
-            "fixture",
-            "--voice-model",
-            "local",
-            "--speech-helper",
-            helper.to_str().unwrap(),
-            "--no-model-trace",
-            "--env-file",
-            "/dev/null",
-            "--guardian-endpoint",
-            &endpoint,
-            "--guardian-model",
-            "reviewer",
-        ])
-        .unwrap();
-        let cfg = AgentServerConfig::from_cli(args).unwrap();
-        let (addr, _, server) = spawn_ephemeral_server(cfg).await.unwrap();
-        let executor = Arc::new(RecordingActionExecutor::default());
-        let sim = Arc::new(
-            SkyBridgeSimClient::connect(
-                SimConnectOptions {
-                    base_url: format!("http://{addr}"),
-                    ..Default::default()
-                },
-                executor.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-        let camera = sim.clone();
-        let video = tokio::spawn(async move {
-            loop {
-                let _ = camera
-                    .send_video_frame_rgb24(640, 360, &vec![80; 640 * 360 * 3], None)
-                    .await;
-                tokio::time::sleep(Duration::from_millis(33)).await;
-            }
-        });
-        let speech = speech_sample();
-        let prompt = |body: Value| {
-            body["messages"].as_array().unwrap().last().unwrap()["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        };
-        let authorization = |body: Value| {
-            assert_eq!(body["model"], "reviewer");
-            let evidence: Value =
-                serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
-            evidence["request"].as_str().unwrap().to_owned()
-        };
-        let result = tokio::time::timeout(Duration::from_secs(25), async {
-            sim.send_text_prompt(GOAL).await.unwrap();
-            assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
-            assert_eq!(authorization(rx.recv().await.unwrap()), GOAL);
-            assert!(prompt(rx.recv().await.unwrap()).contains(GOAL));
-            play_speech(&sim, &speech).await;
-            let corrected = prompt(rx.recv().await.unwrap());
-            let request = authorization(rx.recv().await.unwrap());
-            cancelled.cancelled().await;
-            let following = prompt(rx.recv().await.unwrap());
-            let clicks = executor.clicks.lock().unwrap().len();
-            play_speech(&sim, &speech).await;
-            play_speech(&sim, &speech).await;
-            let replacement = prompt(rx.recv().await.unwrap());
-            let next_request = authorization(rx.recv().await.unwrap());
-            while routed.lock().unwrap().len() < 3 {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            // Leave time for the late correction to be applied by mistake.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            (
-                corrected,
-                request,
-                following,
-                clicks,
-                replacement,
-                next_request,
-            )
-        })
-        .await;
-        let events = lifecycle_events(sim.session_id());
-        video.abort();
-        let _ = sim.close().await;
-        server.abort();
-        service.abort();
-        let _ = std::fs::remove_file(helper);
-        let (corrected, request, following, clicks, replacement, next_request) = result.unwrap();
-        assert!(corrected.contains(&format!("Task Goal: {GOAL}")));
-        assert!(corrected.contains(METHOD) && corrected.contains("Turn 1:"));
-        assert!(following.contains(GOAL) && following.contains(METHOD));
-        assert_eq!(
-            request,
-            format!("{GOAL}\nMethod only (keep all constraints): {METHOD}")
-        );
-        assert_eq!(clicks, 1, "the old click was not replayed");
-        assert_eq!(*routed.lock().unwrap(), [METHOD, NEXT, LATE]);
-        let steered = events.iter().filter(|e| e["stage"] == "cua_task_steered");
-        assert_eq!(steered.count(), 1, "the late correction changes nothing");
-        let mut resumed = events.iter().skip_while(|e| e["stage"] != "cua_task_steered");
-        let steering = resumed.next().unwrap();
-        assert_eq!(steering["task_id"], 1);
-        let fence = steering["fence_ntp"].as_i64().unwrap();
-        let fresh = resumed.find(|e| e["stage"] == "cua_turn_start").unwrap();
-        assert!(fence > 0 && fresh["capture_ntp_ms"].as_i64().unwrap() >= fence);
-        assert!(replacement.contains(&format!("Task Goal: {NEXT}")));
-        assert_eq!(next_request, NEXT);
-        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
-        assert!(task_ends(&events, 2).is_empty());
-        assert!(events
-            .iter()
-            .any(|e| e["stage"] == "local_speech_final" && e["utterance"] == 2));
-        assert_no_private_text(&events, &[GOAL, METHOD, NEXT]);
-    }
-
-    /// What a decision was told: the goal, whether work is held, and the queue length.
-    type DecisionFacts = (Option<String>, bool, usize);
-
-    // Transcripts without meaning. Only the test decision gives them one.
-    const SAY_QUEUE: &str = "zq1";
-    const SAY_PAUSE: &str = "zq2";
-    const SAY_CONTINUE: &str = "zq3";
-    const SAY_STOP_EVERYTHING: &str = "zq4";
-    const SAY_STEER: &str = "zq5";
-    /// An instruction whose decision waits for `StopRace::release`.
-    const SAY_HELD_START: &str = "zq_start";
 
     /// A session whose helper hears a fixed list of transcripts, one per `speak`.
-    struct SpokenQueue {
+    struct Conversation {
         sim: Arc<SkyBridgeSimClient>,
         executor: Arc<RecordingActionExecutor>,
         /// The goal of each model request, oldest first.
         goals: Arc<std::sync::Mutex<Vec<String>>>,
-        decisions: Arc<std::sync::Mutex<Vec<DecisionFacts>>>,
+        prompts: Arc<std::sync::Mutex<Vec<String>>>,
         video: JoinHandle<()>,
-        video_gate: Arc<tokio::sync::Mutex<()>>,
         server: JoinHandle<()>,
         helper: std::path::PathBuf,
     }
 
-    /// Holds a stop decision open while the client interrupts key presses.
     #[derive(Default)]
     struct StopRace {
-        latest_prompt: std::sync::Mutex<String>,
-        classifying: tokio::sync::Notify,
-        release: tokio::sync::Notify,
         presses: AtomicUsize,
     }
 
-    /// Interrupts every key press. The first one waits until the stop is being classified.
     struct InterruptPresses(Arc<RecordingActionExecutor>, Arc<StopRace>);
 
     use sky_bridge_protocol::sim_client::ActionExecutor;
@@ -3504,83 +3125,29 @@ while (read(STDIN, my $head, 9) == 9) {
         ) -> sky_bridge_protocol::CommandResultItem {
             let mut result = self.0.execute_ready(id, ntp, command).await;
             if matches!(command, sky_bridge_protocol::CommandPayload::Press { .. }) {
-                if self.1.presses.fetch_add(1, Ordering::SeqCst) == 0 {
-                    // Shorter than the 10 s the server waits for command results.
-                    tokio::time::timeout(Duration::from_secs(9), self.1.classifying.notified())
-                        .await
-                        .expect("the stop was never classified");
-                }
+                self.1.presses.fetch_add(1, Ordering::SeqCst);
                 result.status = "interrupted".to_owned();
             }
             result
         }
     }
 
-    impl SpokenQueue {
-        /// `reply` gets a goal and how often it was requested. `None` never answers.
+    impl Conversation {
         async fn start(
             say: &[&str],
-            frontmost: Option<sky_bridge_protocol::named_app::Frontmost>,
+            previews: bool,
             reply: fn(&str, usize) -> Option<&'static str>,
         ) -> Self {
-            Self::start_with_race(say, frontmost, reply, None).await
+            Self::start_with_race(say, previews, reply, None).await
         }
 
         async fn start_with_race(
             say: &[&str],
-            frontmost: Option<sky_bridge_protocol::named_app::Frontmost>,
+            previews: bool,
             reply: fn(&str, usize) -> Option<&'static str>,
             race: Option<Arc<StopRace>>,
         ) -> Self {
-            use crate::spoken_intent::{SpokenIntent, SpokenIntentClassifier, SpokenIntentInput};
             use std::os::unix::fs::PermissionsExt;
-
-            struct OpaqueDecision(
-                Arc<std::sync::Mutex<Vec<DecisionFacts>>>,
-                Option<Arc<StopRace>>,
-            );
-            #[async_trait::async_trait]
-            impl SpokenIntentClassifier for OpaqueDecision {
-                async fn classify(&self, input: SpokenIntentInput<'_>) -> SpokenIntent {
-                    self.0.lock().unwrap().push((
-                        input.active_goal.map(str::to_owned),
-                        input.held,
-                        input.queued,
-                    ));
-                    if let ("zq_first", Some(race)) = (input.transcript, &self.1) {
-                        race.classifying.notified().await;
-                        return SpokenIntent::Ignore;
-                    }
-                    if let (SAY_HELD_START, Some(race)) = (input.transcript, &self.1) {
-                        race.release.notified().await;
-                        return SpokenIntent::Instruction;
-                    }
-                    if input.transcript == "zq_late" {
-                        tokio::time::sleep(Duration::from_millis(3600)).await;
-                        return SpokenIntent::Instruction;
-                    }
-                    if input.transcript == "zq_slow" {
-                        if let Some(race) = &self.1 {
-                            race.classifying.notify_one();
-                        }
-                        return std::future::pending().await;
-                    }
-                    if let (SAY_STOP_EVERYTHING, Some(race)) = (input.transcript, &self.1) {
-                        race.classifying.notify_one();
-                        // Bounded by the server's own decision timeout.
-                        race.release.notified().await;
-                    }
-                    match input.transcript {
-                        SAY_QUEUE => SpokenIntent::Queue,
-                        SAY_PAUSE => SpokenIntent::Pause,
-                        SAY_CONTINUE => SpokenIntent::Continue,
-                        SAY_STOP_EVERYTHING => SpokenIntent::StopEverything,
-                        SAY_STEER => SpokenIntent::Steer,
-                        _ => SpokenIntent::Instruction,
-                    }
-                }
-            }
-
             capture_logs();
             let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
             std::fs::write(
@@ -3588,12 +3155,15 @@ while (read(STDIN, my $head, 9) == 9) {
                 r#"#!/usr/bin/perl
 $| = 1;
 my @say = qw(TRANSCRIPTS);
+my %shown;
 while (read(STDIN, my $head, 9) == 9) {
     my ($tag, $id, $len) = unpack("a V V", $head);
     read(STDIN, my $audio, $len) if $len;
+    print qq({"id":$id,"preview":"tentative"}\n) if PREVIEWS && $tag eq "a" && !$shown{$id}++;
     print qq({"id":$id,"text":"), shift(@say), qq("}\n) if $tag eq "e";
 }
 "#
+                .replace("PREVIEWS", if previews { "1" } else { "0" })
                 .replace("TRANSCRIPTS", &say.join(" ")),
             )
             .unwrap();
@@ -3603,7 +3173,8 @@ while (read(STDIN, my $head, 9) == 9) {
             let mock_addr = mock.local_addr().unwrap();
             let goals = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let seen = goals.clone();
-            let capture = race.clone();
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capture = prompts.clone();
             let app = Router::new().route(
                 "/v1/chat/completions",
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
@@ -3611,9 +3182,7 @@ while (read(STDIN, my $head, 9) == 9) {
                         ["text"]
                         .as_str()
                         .unwrap();
-                    if let Some(race) = &capture {
-                        *race.latest_prompt.lock().unwrap() = prompt.to_owned();
-                    }
+                    capture.lock().unwrap().push(prompt.to_owned());
                     let (_, goal) = prompt.split_once("Task Goal: ").unwrap();
                     let goal = goal.lines().next().unwrap().to_owned();
                     let nth = {
@@ -3638,6 +3207,9 @@ while (read(STDIN, my $head, 9) == 9) {
             });
 
             let cfg = AgentServerConfig {
+                native_interaction: true,
+                execution_feedback: true,
+                tell_model_to_stop: true,
                 host: "127.0.0.1".parse().unwrap(),
                 port: 0,
                 tls_cert: None,
@@ -3663,16 +3235,7 @@ while (read(STDIN, my $head, 9) == 9) {
             #[allow(deprecated)]
             let _ = rustls::crypto::ring::default_provider().install_default();
             let gateway = build_gateway_config(&cfg);
-            let decisions = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let mut backend = CascadeOrchestratorBackend::new(cfg)
-                .unwrap()
-                .with_spoken_intent_classifier(Arc::new(OpaqueDecision(
-                    decisions.clone(),
-                    race.clone(),
-                )));
-            if let Some(observer) = frontmost {
-                backend = backend.with_frontmost(observer);
-            }
+            let backend = CascadeOrchestratorBackend::new(cfg).unwrap();
             let router = axum_router(Arc::new(backend), gateway);
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -3694,14 +3257,10 @@ while (read(STDIN, my $head, 9) == 9) {
                 .unwrap(),
             );
             let camera = sim.clone();
-            let video_gate = Arc::new(tokio::sync::Mutex::new(()));
-            let gate = video_gate.clone();
             let video = tokio::spawn(async move {
                 for i in 0u32.. {
-                    let permit = gate.lock().await;
                     let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
                     let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
-                    drop(permit);
                     tokio::time::sleep(Duration::from_millis(33)).await;
                 }
             });
@@ -3709,9 +3268,8 @@ while (read(STDIN, my $head, 9) == 9) {
                 sim,
                 executor,
                 goals,
-                decisions,
+                prompts,
                 video,
-                video_gate,
                 server,
                 helper,
             }
@@ -3727,20 +3285,15 @@ while (read(STDIN, my $head, 9) == 9) {
             panic!("timed out waiting for {what}");
         }
 
-        /// Says the next transcript and waits until the decision was asked for.
         async fn speak(&self) {
-            let before = self.decisions.lock().unwrap().len();
+            let before = self.goals().len();
             play_speech(&self.sim, &speech_sample()).await;
-            self.wait_for("a decision", |s| s.decisions.lock().unwrap().len() > before)
+            self.wait_for("a conversational request", |s| s.goals().len() > before)
                 .await;
         }
 
         fn goals(&self) -> Vec<String> {
             self.goals.lock().unwrap().clone()
-        }
-
-        fn decisions(&self) -> Vec<DecisionFacts> {
-            self.decisions.lock().unwrap().clone()
         }
 
         fn events(&self) -> Vec<serde_json::Value> {
@@ -3757,7 +3310,7 @@ while (read(STDIN, my $head, 9) == 9) {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn standalone_answer_ends_without_suspending_or_replaying() {
-        let session = SpokenQueue::start(&[], None, |_, nth| {
+        let session = Conversation::start(&[], false, |_, nth| {
             (nth == 1).then_some("answer\t18 100,100:Blue.")
         }).await;
         session.sim.send_text_prompt("What color is the sky?").await.unwrap();
@@ -3770,10 +3323,10 @@ while (read(STDIN, my $head, 9) == 9) {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn standalone_note_waits_for_input_without_redrawing() {
+    async fn explicit_clarification_waits_for_input_without_redrawing() {
         const GOAL: &str = "Find the selected item";
-        let session = SpokenQueue::start(&[SAY_CONTINUE], None, |_, nth| match nth {
-            1 => Some("```og\nog note 18 100,100:Which item?\n```\n"),
+        let session = Conversation::start(&["blue"], false, |_, nth| match nth {
+            1 => Some("```og\nog ask 18 100,100:Which item?\n```\n"),
             2 => Some("press f1\n"),
             _ => Some("finish\n"),
         }).await;
@@ -3800,381 +3353,40 @@ while (read(STDIN, my $head, 9) == 9) {
                 gesture: Some(g), color: Some(c), ..
             }) if g == "on" && c == "#ffcc00")));
         session.speak().await;
-        session.wait_for("resume after note", |s| s.goals().len() >= 3).await;
-        assert_eq!(session.decisions(), [(Some(GOAL.to_owned()), true, 0)]);
+        session.wait_for("reply after question", |s| s.goals().len() >= 2).await;
+        assert_eq!(session.goals()[1], "blue");
+        assert!(session.prompts.lock().unwrap()[1].contains(GOAL));
         session.close().await;
     }
 
-    /// The queued item waits out the pause, and the suspended goal goes first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_queue_survives_pause_and_runs_after_the_resumed_goal() {
-        use sky_bridge_protocol::CommandPayload;
-
-        const GOAL: &str = "Click the center once";
-        let session = SpokenQueue::start(
-            &[SAY_QUEUE, SAY_PAUSE, SAY_CONTINUE],
-            None,
-            |goal, nth| match (goal, nth) {
-                (GOAL, 1) => Some("move320,180\nclick left\n"),
-                // Parked until the pause cancels it.
-                (GOAL, 2) => None,
-                (SAY_QUEUE, 1) => Some("press f1\n"),
-                _ => Some("finish\n"),
-            },
-        )
-        .await;
-        session.sim.send_text_prompt(GOAL).await.unwrap();
-        session
-            .wait_for("the second turn", |s| s.goals().len() == 2)
-            .await;
-        session.speak().await;
-        session.speak().await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(session.goals(), [GOAL, GOAL], "nothing runs while paused");
-        // Keep the screen unavailable beyond the normal post-action sample window.
-        let stalled = session.video_gate.lock().await;
-        session.speak().await;
-        session
-            .wait_for("resume", |s| s.events().iter().any(|e| e["stage"] == "cua_task_resumed"))
-            .await;
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        drop(stalled);
-        assert_eq!(session.goals(), [GOAL, GOAL], "no inference without fresh video");
-        assert_eq!(task_ends(&session.events(), 1), ["cua_task_cancelled spoken_stop"]);
-        session
-            .wait_for("the queued item to finish", |s| {
-                !task_ends(&s.events(), 2).is_empty()
-            })
-            .await;
-        // Leave time for a wrong replay to show up.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let goal = || Some(GOAL.to_owned());
-        assert_eq!(
-            session.decisions(),
-            [(goal(), false, 0), (goal(), false, 1), (goal(), true, 1)]
-        );
-        assert_eq!(session.goals(), [GOAL, GOAL, GOAL, SAY_QUEUE, SAY_QUEUE]);
-        assert_eq!(session.executor.clicks.lock().unwrap().len(), 1, "replayed");
-        let presses = session
-            .executor
-            .updates
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, update)| {
-                matches!(
-                    update,
-                    CommandUpdate::Ready { command: CommandPayload::Press { .. }, .. }
-                )
-            })
-            .count();
-        assert_eq!(presses, 1);
-        let events = session.events();
-        assert_eq!(
-            task_ends(&events, 1),
-            ["cua_task_cancelled spoken_stop", "cua_task_completed model_finished"]
-        );
-        assert_eq!(task_ends(&events, 2), ["cua_task_completed model_finished"]);
-        let mut resumed = events
-            .iter()
-            .skip_while(|event| event["stage"] != "cua_task_resumed");
-        let fence = resumed.next().unwrap()["fence_ntp"].as_i64().unwrap();
-        let turn = resumed.find(|e| e["stage"] == "cua_turn_start").unwrap();
-        assert_eq!(turn["task_id"], 1);
-        assert!(fence > 0 && turn["capture_ntp_ms"].as_i64().unwrap() >= fence);
-        assert_no_private_text(&events, &[GOAL, "zq"]);
-        session.close().await;
-    }
-
-    /// A correction can begin before the instruction it follows has started. It reaches that task
-    /// only if the session was idle. One spoken during older work never moves to the replacement.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_correction_before_the_start_reaches_only_a_task_started_from_idle() {
-        let race = Arc::new(StopRace::default());
-        let session = SpokenQueue::start_with_race(
-            &[SAY_HELD_START, SAY_STEER, SAY_HELD_START, SAY_STEER],
-            None,
-            |_, _| None,
-            Some(race.clone()),
-        )
-        .await;
-        // The correction is spoken in full while the first instruction is still undecided.
-        session.speak().await;
-        play_speech(&session.sim, &speech_sample()).await;
-        assert_eq!(session.decisions().len(), 1, "nothing may start before the release");
-        race.release.notify_one();
-        // The first run may be corrected before it asks the model anything.
-        session
-            .wait_for("the corrected turn", |_| {
-                let prompt = race.latest_prompt.lock().unwrap();
-                prompt.contains(&format!("Task Goal: {SAY_HELD_START}"))
-                    && prompt.contains(&format!("Method only (keep all constraints): {SAY_STEER}"))
-            })
-            .await;
-
-        // Now the same words again, but heard while the first task is running.
-        session.speak().await;
-        session.speak().await;
-        race.release.notify_one();
-        session
-            .wait_for("the correction to be decided again", |s| s.decisions().len() == 5)
-            .await;
-        // Leave time for the older correction to be applied by mistake.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let mut errors = Vec::new();
-        while let Ok(event) = session.sim.server_events_rx.lock().await.try_recv() {
-            if let ServerWireEvent::Error { error } = event {
-                errors.extend(error.code);
-            }
-        }
-        let decisions = session.decisions();
-        let events = session.events();
-        session.close().await;
-        let steered: Vec<_> = events
-            .iter()
-            .filter(|event| event["stage"] == "cua_task_steered")
-            .map(|event| (event["task_id"].as_u64(), event["utterance"].as_u64()))
-            .collect();
-        assert_eq!(steered, [(Some(1), Some(2))]);
-        assert_eq!(errors, ["speech_not_routed"], "only the older correction is refused");
-        let goal = || Some(SAY_HELD_START.to_owned());
-        assert_eq!(
-            decisions,
-            [
-                (None, false, 0),
-                (goal(), false, 0),
-                (goal(), false, 0),
-                (goal(), false, 0),
-                (goal(), false, 0)
-            ]
-        );
-        assert_eq!(task_ends(&events, 1), ["cua_task_replaced new_instruction"]);
-        assert!(task_ends(&events, 2).is_empty(), "the replacement keeps running");
-        assert_no_private_text(&events, &["zq"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_stop_everything_overtakes_a_stalled_decision() {
-        let session = SpokenQueue::start(
-            &["zq_slow", SAY_STOP_EVERYTHING], None, |_, _| None,
-        ).await;
-        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
-        session.wait_for("active inference", |s| s.goals().len() == 1).await;
-        session.speak().await;
-        play_speech(&session.sim, &speech_sample()).await;
-        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
-            session.wait_for("stop before classification timeout", |s| {
-                task_ends(&s.events(), 1) == ["cua_task_cancelled spoken_stop"]
-            }).await;
+    async fn spoken_instruction_steers_a_stalled_turn_with_prior_context() {
+        let session = Conversation::start(&["correction"], false, |goal, _| {
+            (goal == "correction").then_some("finish\n")
         }).await;
-        let decisions = session.decisions();
+        session.sim.send_text_prompt("Original").await.unwrap();
+        session.wait_for("initial request", |s| !s.goals().is_empty()).await;
+        session.speak().await;
+        session.wait_for("steered finish", |s| !task_ends(&s.events(), 2).is_empty()).await;
+        assert_eq!(session.goals(), ["Original", "correction"]);
+        assert!(session.prompts.lock().unwrap()[1].contains("Original"));
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_replaced new_instruction"]);
+        assert_no_private_text(&session.events(), &["original", "correction"]);
         session.close().await;
-        assert!(stopped.is_ok(), "Stop Everything waited behind earlier speech");
-        assert_eq!(decisions.len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_stop_overtakes_the_remaining_classifier_after_rollover() {
+    async fn interrupted_command_is_reported_before_spoken_followup() {
         let race = Arc::new(StopRace::default());
-        race.release.notify_one();
-        let session = SpokenQueue::start_with_race(
-            &["zq_first", "zq_slow", SAY_STOP_EVERYTHING],
-            None,
-            |_, _| None,
-            Some(race),
-        ).await;
-        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
-        session.wait_for("active inference", |s| s.goals().len() == 1).await;
+        let session = Conversation::start_with_race(&["next"], false, |goal, n| {
+            (goal == "Press F1" && n == 1).then_some("press f1\n")
+        }, Some(race.clone())).await;
+        session.sim.send_text_prompt("Press F1").await.unwrap();
+        session.wait_for("interrupted receipt", |s| s.goals().len() == 2).await;
         session.speak().await;
-        session.speak().await;
-        play_speech(&session.sim, &speech_sample()).await;
-        let stopped = tokio::time::timeout(Duration::from_secs(1), async {
-            session.wait_for("stop during rollover", |s| {
-                task_ends(&s.events(), 1) == ["cua_task_cancelled spoken_stop"]
-            }).await;
-        }).await;
-        let count = session.decisions().len();
-        session.close().await;
-        assert!(stopped.is_ok(), "Stop Everything waited for the second classifier");
-        assert_eq!(count, 3, "each final should be classified once");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn queued_speech_cannot_start_a_task_after_its_deadline() {
-        // Idle routing is serial. The first decision consumes part of the second
-        // final's lifetime, but the second reply fits its own four-second timeout.
-        let session = SpokenQueue::start(&["zq_slow", "zq_late"], None, |_, _| None).await;
-        session.speak().await;
-        session.speak().await;
-        let mut refusals = 0;
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut events = session.sim.server_events_rx.lock().await;
-            while let Some(event) = events.recv().await {
-                if let ServerWireEvent::Error { error } = event {
-                    if error.code.as_deref() == Some("speech_not_routed") {
-                        refusals += 1;
-                        if refusals == 2 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }).await;
-        let goals = session.goals();
-        let decisions = session.decisions().len();
-        session.close().await;
-        assert!(goals.is_empty(), "expired speech started a task");
-        assert_eq!(decisions, 2);
-        assert_eq!(refusals, 2);
-    }
-
-    /// Nothing is left for a later continue.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_queue_stop_everything_leaves_nothing_to_continue() {
-        const GOAL: &str = "Click the center once";
-        let session = SpokenQueue::start(
-            &[SAY_QUEUE, SAY_PAUSE, SAY_STOP_EVERYTHING, SAY_CONTINUE],
-            None,
-            |_, nth| (nth == 1).then_some("move320,180\nclick left\n"),
-        )
-        .await;
-        session.sim.send_text_prompt(GOAL).await.unwrap();
-        session
-            .wait_for("the second turn", |s| s.goals().len() == 2)
-            .await;
-        for _ in 0..4 {
-            session.speak().await;
-        }
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-
-        let goal = || Some(GOAL.to_owned());
-        assert_eq!(
-            session.decisions(),
-            [
-                (goal(), false, 0),
-                (goal(), false, 1),
-                (goal(), true, 1),
-                (None, false, 0)
-            ]
-        );
-        assert_eq!(session.goals(), [GOAL, GOAL], "nothing may start");
-        assert_eq!(session.executor.clicks.lock().unwrap().len(), 1);
-        assert_eq!(
-            task_ends(&session.events(), 1),
-            ["cua_task_cancelled spoken_stop"]
-        );
-        session.close().await;
-    }
-
-    /// A stop that is still being classified survives the client interrupting the run.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_queue_stop_during_command_interruption() {
-        const GOAL: &str = "Press F1";
-        let race = Arc::new(StopRace::default());
-        let session = SpokenQueue::start_with_race(
-            &[SAY_QUEUE, SAY_STOP_EVERYTHING, SAY_CONTINUE],
-            None,
-            |goal, _| (goal == GOAL).then_some("press f1\n"),
-            Some(race.clone()),
-        )
-        .await;
-        session.sim.send_text_prompt(GOAL).await.unwrap();
-        session
-            .wait_for("the first press", |_| race.presses.load(Ordering::SeqCst) == 1)
-            .await;
-        session.speak().await;
-        session.speak().await;
-        session
-            .wait_for("the interruption to stop the run", |s| {
-                s.events().iter().any(|event| {
-                    event["stage"] == "preempt_executed"
-                        && event["reason"] == "command_interrupted"
-                })
-            })
-            .await;
-        race.release.notify_one();
-        // Decisions are applied in order, so this one sees what the stop left behind.
-        session.speak().await;
-
-        let goal = || Some(GOAL.to_owned());
-        assert_eq!(
-            session.decisions(),
-            [(goal(), false, 0), (goal(), false, 1), (None, false, 0)],
-            "the stop must clear the goal and the queue"
-        );
-        // Leave time for a wrong start to show up.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(session.goals(), [GOAL, GOAL], "nothing may start");
-
-        // A new request must see the last uncertain effect, not just the earlier retry.
-        session.sim.send_text_prompt("Inspect the screen").await.unwrap();
-        session.wait_for("the fresh request", |s| s.goals().len() == 3).await;
-        let prompt = race.latest_prompt.lock().unwrap().clone();
-        assert!(prompt.contains("[Turn 2: press f1 -> interrupted by physical input; effects uncertain, do not replay]"), "{prompt}");
-        session.close().await;
-    }
-
-    /// Continuing in another app is refused, and works again once the first app is back.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_queue_continue_in_another_app_keeps_work_held() {
-        use std::sync::atomic::AtomicBool;
-
-        static OTHER_APP: AtomicBool = AtomicBool::new(false);
-        fn front() -> Option<(String, String)> {
-            let name = if OTHER_APP.load(Ordering::SeqCst) {
-                "zq-other"
-            } else {
-                "zq-first"
-            };
-            Some((name.to_owned(), format!("test.{name}")))
-        }
-
-        const GOAL: &str = "Click the center once";
-        let session = SpokenQueue::start(
-            &[SAY_QUEUE, SAY_PAUSE, SAY_CONTINUE, SAY_CONTINUE],
-            Some(front),
-            |_, _| None,
-        )
-        .await;
-        session.sim.send_text_prompt(GOAL).await.unwrap();
-        session
-            .wait_for("the first turn", |s| s.goals().len() == 1)
-            .await;
-        session.speak().await;
-        session.speak().await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        OTHER_APP.store(true, Ordering::SeqCst);
-        session.speak().await;
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        let mut errors = Vec::new();
-        while let Ok(event) = session.sim.server_events_rx.lock().await.try_recv() {
-            if let ServerWireEvent::Error { error } = event {
-                assert!(!error.message.contains("zq"), "app name in an error");
-                errors.extend(error.code);
-            }
-        }
-        assert_eq!(errors, ["continue_app_changed"]);
-        assert_eq!(session.goals(), [GOAL], "nothing may start");
-
-        OTHER_APP.store(false, Ordering::SeqCst);
-        session.speak().await;
-        session
-            .wait_for("the goal to resume", |s| s.goals().len() == 2)
-            .await;
-        let goal = || Some(GOAL.to_owned());
-        assert_eq!(
-            session.decisions(),
-            [
-                (goal(), false, 0),
-                (goal(), false, 1),
-                (goal(), true, 1),
-                (goal(), true, 1)
-            ]
-        );
-        assert_eq!(session.goals(), [GOAL, GOAL]);
-        assert_no_private_text(&session.events(), &[GOAL, "zq"]);
+        assert_eq!(session.goals(), ["Press F1", "Press F1", "next"]);
+        assert_eq!(race.presses.load(Ordering::SeqCst), 1);
+        assert!(session.prompts.lock().unwrap()[2].contains("interrupted by physical input; effects uncertain, do not replay"));
         session.close().await;
     }
 
@@ -4199,268 +3411,17 @@ while (read(STDIN, my $head, 9) == 9) {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn spoken_wait_joins_only_after_a_second_final() {
-        let routed = assert_spoken_stop("Pause now", true, |backend| backend).await;
-        assert_eq!(routed, ["Click the", "center", "Pause now"]);
+    async fn revised_speech_reaches_the_model_without_executing_the_preview() {
+        let session = Conversation::start(&["final"], true, |goal, _| {
+            Some(if goal == "tentative" { "move320,180\nclick left\n" } else { "finish\n" })
+        }).await;
+        session.speak().await;
+        session.wait_for("final delivery", |s| s.goals().iter().any(|g| g == "final")).await;
+        assert_eq!(session.goals(), ["tentative", "final"]);
+        assert!(session.executor.clicks.lock().unwrap().is_empty());
+        assert!(!session.prompts.lock().unwrap()[1].contains("tentative"));
+        session.close().await;
     }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn automatic_scroll_precedes_the_final_and_does_not_replay() {
-        let routed = speech_loopback("", false, true, |backend| backend).await;
-        assert_eq!(routed, ["Scroll down", "pause"]);
-    }
-
-    /// Returns the transcripts that the model was asked to route, oldest first.
-    async fn assert_spoken_stop(
-        second: &str,
-        split: bool,
-        configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
-    ) -> Vec<String> {
-        speech_loopback(second, split, false, configure).await
-    }
-
-    async fn speech_loopback(
-        second: &str,
-        split: bool,
-        scroll: bool,
-        configure: impl FnOnce(CascadeOrchestratorBackend) -> CascadeOrchestratorBackend,
-    ) -> Vec<String> {
-        capture_logs();
-        use std::os::unix::fs::PermissionsExt;
-        let early = scroll || (!split && early_routing());
-        let helper = std::env::temp_dir().join(format!("speech-{}", uuid::Uuid::new_v4()));
-        std::fs::write(
-            &helper,
-            r#"#!/usr/bin/perl
-$| = 1;
-my @say = ("Click the center", "SECOND_TRANSCRIPT");
-my %shown;
-while (read(STDIN, my $head, 9) == 9) {
-    my ($tag, $id, $len) = unpack("a V V", $head);
-    read(STDIN, my $audio, $len) if $len;
-    print qq({"id":$id,"preview":"), $say[0], qq("}\n) if SHOW_PREVIEWS && $tag eq "a" && !$shown{$id}++;
-    print qq({"id":$id,"text":"), shift(@say), qq(FINAL_SUFFIX"}\n) if $tag eq "e";
-}
-"#
-            .replace("SHOW_PREVIEWS", if early { "1" } else { "0" })
-            .replace("\"Click the center\"", if split { "\"Click the\", \"center\"" } else { "\"Click the center\"" })
-            .replace("Click the center", if scroll { "Scroll down" } else { "Click the center" })
-            .replace("FINAL_SUFFIX", if scroll { ", pause" } else { "" })
-            .replace("SECOND_TRANSCRIPT", second),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = mock.local_addr().unwrap();
-        // Action requests only. Routing requests are kept apart.
-        let bodies = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let seen = bodies.clone();
-        let routed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let routes = routed.clone();
-        let app = Router::new().route(
-            "/v1/chat/completions",
-            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                assert_eq!(body["model"], "test");
-                // Hold the early reply until recognition finishes in the isolated test.
-                let slow = early && routed_transcript(&body).as_deref() == Some("Click the center");
-                let label = routed_transcript(&body).map(|transcript| {
-                    if split && transcript == "center" {
-                        let facts: serde_json::Value = serde_json::from_str(
-                            body["messages"][1]["content"].as_str().unwrap(),
-                        ).unwrap();
-                        routes.lock().unwrap().push(transcript);
-                        return if facts["pending"] == "Click the" { "join" } else { "ignore" };
-                    }
-                    if scroll {
-                        let plan = if transcript == "Scroll down" { "early_scroll_down" } else { "ignore" };
-                        routes.lock().unwrap().push(transcript);
-                        return plan;
-                    }
-                    let first = transcript == "Click the center";
-                    if split && transcript == "Click the" {
-                        routes.lock().unwrap().push(transcript);
-                        return "wait";
-                    }
-                    routes.lock().unwrap().push(transcript);
-                    if first { "instruction" } else { "pause" }
-                });
-                if label.is_none() {
-                    seen.lock().unwrap().push(body.to_string());
-                }
-                async move {
-                    if let Some(label) = label {
-                        if slow {
-                            tokio::time::timeout(Duration::from_secs(3), async {
-                                while !String::from_utf8_lossy(&LOGS.lock().unwrap())
-                                    .contains("local_speech_final")
-                                {
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
-                                }
-                            }).await.expect("recognition never finished");
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        return routing_reply(label);
-                    }
-                    let items = vec![
-                        (30, "data: {\"choices\":[{\"delta\":{\"content\":\"move320,180\\nclick left\\n\"}}]}\n\n"),
-                        (0, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
-                    ];
-                    Response::builder()
-                        .header("content-type", "text/event-stream")
-                        .body(Body::from_stream(async_stream_chunks(items)))
-                        .unwrap()
-                }
-            }),
-        );
-        tokio::spawn(async move {
-            let _ = axum::serve(mock, app).await;
-        });
-
-        let cfg = AgentServerConfig {
-            host: "127.0.0.1".parse().unwrap(),
-            port: 0,
-            tls_cert: None,
-            tls_key: None,
-            provider: ProviderId::Local,
-            voice_protocol: VoiceProtocol::LocalSpeech,
-            speech_helper: Some(helper.clone()),
-            coordinate_space: CoordinateSpace::Pixels,
-            dashscope_api_key: SecretApiKey::new(""),
-            dashscope_http_url: format!("http://{addr}/v1/chat/completions"),
-            cua_model: "test".to_owned(),
-            guardian: None,
-            frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
-            max_settle_ms: DEFAULT_MAX_SETTLE_MS,
-            fresh_frame_timeout_ms: DEFAULT_FRESH_FRAME_TIMEOUT_MS,
-            sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
-            jpeg_quality: DEFAULT_JPEG_QUALITY,
-            max_cua_turns: 500,
-            json_logs: false,
-            trace_dir: None,
-            trace_max_sessions: DEFAULT_TRACE_MAX_SESSIONS,
-        };
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let gateway = build_gateway_config(&cfg);
-        let backend = configure(CascadeOrchestratorBackend::new(cfg).unwrap());
-        let router = axum_router(Arc::new(backend), gateway);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let executor = Arc::new(RecordingActionExecutor::default());
-        let sim = Arc::new(
-            SkyBridgeSimClient::connect(
-                SimConnectOptions {
-                    base_url: format!("http://{server_addr}"),
-                    ..SimConnectOptions::default()
-                },
-                executor.clone(),
-            )
-            .await
-            .unwrap(),
-        );
-        let camera = sim.clone();
-        let video = tokio::spawn(async move {
-            for i in 0u32.. {
-                let rgb = vec![60 + (i % 8) as u8; 640 * 360 * 3];
-                let _ = camera.send_video_frame_rgb24(640, 360, &rgb, None).await;
-                tokio::time::sleep(Duration::from_millis(33)).await;
-            }
-        });
-        let speech = speech_sample();
-
-        if scroll {
-            // Resume before the 800 ms utterance boundary, after the first command arrived.
-            let steps = || async {
-                executor.updates.lock().await.iter().filter(|(_, update)| matches!(update,
-                    CommandUpdate::Ready { command: sky_bridge_protocol::CommandPayload::Scroll {
-                        dx: 0, dy: 120 }, .. })).count()
-            };
-            play_speech(&sim, &speech[..18_400]).await;
-            assert_eq!(steps().await, 1, "no bounded step before speech resumed");
-            assert!(!lifecycle_events(sim.session_id()).iter().any(|e| e["stage"] == "local_speech_final"));
-            play_speech(&sim, &speech).await;
-            tokio::time::timeout(Duration::from_secs(4), async {
-                while routed.lock().unwrap().len() < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }).await.unwrap();
-            assert_eq!(steps().await, 1);
-            assert!(bodies.lock().unwrap().is_empty());
-            video.abort();
-            let _ = sim.close().await;
-            server_task.abort();
-            let _ = std::fs::remove_file(helper);
-            let result = routed.lock().unwrap().clone();
-            return result;
-        }
-        play_speech(&sim, &speech).await;
-        if split {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while routed.lock().unwrap().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }).await.unwrap();
-            assert!(bodies.lock().unwrap().is_empty());
-            play_speech(&sim, &speech).await;
-        }
-        for _ in 0..200 {
-            if executor.clicks.lock().unwrap().len() >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        assert!(executor.clicks.lock().unwrap().len() >= 2,
-            "no completed goal; routes: {:?}, finals: {:?}", routed.lock().unwrap(),
-            lifecycle_events(sim.session_id()).iter()
-                .filter(|e| e["stage"] == "local_speech_final")
-                .map(|e| (e["utterance"].clone(), e["unix_ms"].clone())).collect::<Vec<_>>());
-        assert!(bodies.lock().unwrap()[0].contains("Click the center"));
-
-        play_speech(&sim, &speech).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        let requests = bodies.lock().unwrap().len();
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
-        assert_eq!(bodies.lock().unwrap().len(), requests, "stop ends the task");
-        assert!(!bodies.lock().unwrap().iter().any(|b| b.contains(second)));
-
-        let events = lifecycle_events(sim.session_id());
-        let speech: Vec<_> = events
-            .iter()
-            .filter(|event| event["utterance"] == if split { 2 } else { 1 })
-            .filter(|event| event["stage"] != "local_speech_preview")
-            .collect();
-        let stages: Vec<_> = speech
-            .iter()
-            .map(|event| event["stage"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            stages,
-            [
-                "local_speech_started",
-                "local_speech_ended",
-                "local_speech_final",
-                "instruction_received"
-            ]
-        );
-        assert!(speech[1]["speech_ms"].as_u64().unwrap() > 0);
-        assert_eq!(speech[2]["text_chars"], if split { "center" } else { "Click the center" }.len());
-        if split {
-            assert_eq!(events.iter().filter(|e| e["stage"] == "instruction_received").count(), 1);
-        }
-        assert_eq!(speech[3]["task_id"], 1);
-        assert_eq!(task_ends(&events, 1), ["cua_task_cancelled spoken_stop"]);
-        assert_no_private_text(&events, &["click the center", &second.to_lowercase()]);
-
-        video.abort();
-        let _ = sim.close().await;
-        server_task.abort();
-        let _ = std::fs::remove_file(helper);
-        let routed = routed.lock().unwrap().clone();
-        routed
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
         // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)
@@ -4498,6 +3459,9 @@ while (read(STDIN, my $head, 9) == 9) {
         });
 
         let ant_cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,
@@ -4598,6 +3562,9 @@ while (read(STDIN, my $head, 9) == 9) {
         });
 
         let local_cfg = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,

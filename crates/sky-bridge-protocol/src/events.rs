@@ -1304,6 +1304,11 @@ pub struct CommandResultItem {
 }
 
 impl CommandResultItem {
+    /// A missing status is a legacy acknowledgement only without an error code.
+    pub fn confirms_execution(&self) -> bool {
+        self.code.is_none() && matches!(self.status.as_str(), "" | "ok" | "completed" | "succeeded")
+    }
+
     /// Unknown statuses cannot establish whether an action took effect.
     pub fn has_uncertain_effects(&self) -> bool {
         if self.code.as_deref() == Some("stale_context") {

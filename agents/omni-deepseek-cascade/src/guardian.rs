@@ -260,6 +260,9 @@ mod live_tests {
         let model = "haiku".to_owned();
 
         let config = AgentServerConfig {
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
             tls_cert: None,

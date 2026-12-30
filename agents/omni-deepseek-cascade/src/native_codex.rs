@@ -30,7 +30,7 @@ pub(crate) static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
 const CWD: &str = "/var/empty";
 const STARTUP: Duration = Duration::from_secs(12);
 const CONTROL: Duration = Duration::from_secs(3);
-const TURN: Duration = Duration::from_secs(90);
+const IDLE: Duration = Duration::from_secs(90);
 const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INVALID: &str = "Invalid native protocol response";
 const CANCELLED: &str = "Native turn cancelled";
@@ -175,10 +175,125 @@ impl CodexSettings {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum ToolMode {
+    #[default]
+    ScreenOnly,
+    Provider,
+}
+
+impl ToolMode {
+    fn configure(self, command: &mut Command) {
+        // Provider mode inherits the user's existing configuration and grants.
+        if matches!(self, Self::Provider) { return; }
+        {
+            for setting in [
+                "web_search=\"disabled\"",
+                "features.standalone_web_search=false",
+                "tools.update_plan.enabled=false",
+            ] {
+                command.args(["-c", setting]);
+            }
+        }
+        for setting in [
+            "approval_policy=\"never\"",
+            "sandbox_mode=\"read-only\"",
+            "mcp_servers={}",
+            "plugins={}",
+            "skills.bundled.enabled=false",
+            "skills.include_instructions=false",
+            "cloud.skills.enabled=false",
+            "features.skip_host_skill_discovery=true",
+            "tools.experimental_request_user_input.enabled=false",
+            "analytics.enabled=false",
+            "history.persistence=\"none\"",
+            "project_doc_max_bytes=0",
+        ] {
+            command.args(["-c", setting]);
+        }
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "shell_snapshot",
+            "apps",
+            "plugins",
+            "hooks",
+            "plugin_hooks",
+            "memories",
+            "multi_agent",
+            "multi_agent_v2",
+            "code_mode",
+            "browser_use",
+            "computer_use",
+            "view_image",
+            "image_generation",
+            "skill_search",
+            "skill_mcp_dependency_install",
+            "request_permissions_tool",
+            "tool_search",
+            "js_repl",
+            "goals",
+            "enable_fanout",
+            "deferred_executor",
+        ] {
+            command.args(["-c", &format!("features.{feature}=false")]);
+        }
+    }
+
+    fn thread_params(self) -> Value {
+        if matches!(self, Self::Provider) {
+            return json!({"ephemeral": true, "modelProvider": "openai",
+                "developerInstructions": "Follow the supplied response contract. Use only granted tools."});
+        }
+        let instructions = "Follow the supplied response contract. Never use independent tools.";
+        json!({
+            "cwd": CWD, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
+            "modelProvider": "openai", "environments": [], "dynamicTools": [],
+            "baseInstructions": instructions
+        })
+    }
+
+    fn allows_item(self, kind: &str) -> bool {
+        matches!(kind, "agentMessage" | "userMessage" | "reasoning" | "contextCompaction")
+            || matches!(self, Self::Provider)
+    }
+}
+
+type StopAck = tokio::sync::oneshot::Sender<()>;
+type StopReceiver = tokio::sync::mpsc::Receiver<Option<StopAck>>;
+
+struct ActiveTurn {
+    cancel: CancellationToken,
+    stop: tokio::sync::mpsc::Sender<Option<StopAck>>,
+}
+
+// Keep one session from accumulating unlimited detached provider processes.
+struct TurnRegistry {
+    current: RwLock<Option<ActiveTurn>>,
+    capacity: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for TurnRegistry {
+    fn default() -> Self {
+        Self { current: RwLock::new(None), capacity: Arc::new(tokio::sync::Semaphore::new(4)) }
+    }
+}
+
+fn stop_request(thread: &str, turn: &str) -> (&'static str, Value) {
+    ("turn/steer", json!({
+        "threadId": thread, "expectedTurnId": turn,
+        "input": [{"type": "text", "text": "stop"}]
+    }))
+}
+
 #[derive(Clone, Default)]
 pub struct NativeCodex {
+    mode: ToolMode,
+    // None: native cancellation. Some: detach, optionally steering literal stop.
+    soft_stop: Option<bool>,
+    active: Arc<TurnRegistry>,
+    shutdown: CancellationToken,
     action: Arc<Mutex<Option<Session>>>,
-    speech: Arc<Mutex<Option<Session>>>,
     settings: SharedCodexSettings,
 }
 
@@ -275,19 +390,7 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub(crate) fn accept(mut self) {
-        if self.session.history.is_empty() {
-            // A label is complete. Never keep the caller waiting for housekeeping,
-            // or expose a previous transcript to another classification.
-            tokio::spawn(async move {
-                let params = json!({"threadId": self.session.thread});
-                if matches!(timeout(CONTROL, self.session.call("thread/unsubscribe", params)).await, Ok(Ok(_))) {
-                    self.session.thread.clear();
-                    *self.slot = Some(self.session);
-                }
-            });
-        } else {
-            *self.slot = Some(self.session);
-        }
+        *self.slot = Some(self.session);
     }
 }
 
@@ -296,27 +399,58 @@ impl NativeCodex {
         Self { settings, ..Self::default() }
     }
 
-    /// Prepare an empty, isolated thread while audio is arriving. No turn or
-    /// transcript is sent. Never compete with a real request for the lane.
-    pub(crate) fn prepare_speech(&self) -> tokio::task::JoinHandle<()> {
-        let lane = self.speech.clone();
-        let settings = self.settings.read().unwrap().turn();
-        tokio::spawn(async move {
-            let ready = timeout(STARTUP, async {
-                let mut session = Session::connect().await?;
-                session.start_thread().await?;
-                session.settings = settings;
-                Ok::<_, anyhow::Error>(session)
-            }).await;
-            if let Ok(Ok(session)) = ready {
-                if let Ok(mut slot) = lane.try_lock() {
-                    if slot.is_none() {
-                        *slot = Some(session);
-                        tracing::debug!(stage = "native_speech_ready", "empty speech thread ready");
-                    }
-                }
+    pub(crate) fn for_config(config: &crate::config::AgentServerConfig, settings: SharedCodexSettings) -> Self {
+        let mode = if config.native_interaction || config.guardian.is_some() {
+            ToolMode::ScreenOnly
+        } else {
+            ToolMode::Provider
+        };
+        Self {
+            mode,
+            soft_stop: (!config.native_interaction).then_some(config.tell_model_to_stop),
+            ..Self::with_settings(settings)
+        }
+    }
+
+    fn admit_turn(&self, cancel: &CancellationToken, admit: impl FnOnce() -> bool) -> Result<StopReceiver> {
+        let mut current = self.active.current.write().unwrap();
+        ensure!(!cancel.is_cancelled() && !self.shutdown.is_cancelled(), CANCELLED);
+        if !admit() {
+            return Err(crate::realtime_socket::RetiredFrame.into());
+        }
+        let (stop, receiver) = tokio::sync::mpsc::channel(1);
+        if self.soft_stop.is_some() {
+            *current = Some(ActiveTurn { cancel: cancel.clone(), stop });
+        }
+        Ok(receiver)
+    }
+
+    /// Serialize dispatch retirement with admission. Either the old run cannot
+    /// start, or its worker owns a stop message before cancellation is visible.
+    pub(crate) fn steer_stop(&self, dispatch: &CancellationToken) -> Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+        let mut current = self.active.current.write().unwrap();
+        let mut reply = None;
+        if let Some(active) = current.take().filter(|turn| !turn.cancel.is_cancelled()) {
+            let ack = self.soft_stop.filter(|enabled| *enabled).map(|_| {
+                let (ack, rx) = tokio::sync::oneshot::channel();
+                reply = Some(rx);
+                ack
+            });
+            if active.stop.try_send(ack).is_err() {
+                reply = None; // Turn already completed.
             }
-        })
+        }
+        dispatch.cancel();
+        Ok(reply)
+    }
+
+    /// Session teardown, unlike frontend Stop, also retires detached workers.
+    pub(crate) fn shutdown(&self) {
+        self.shutdown.cancel();
+        self.active.current.write().unwrap().take();
+        if let Ok(mut slot) = self.action.try_lock() {
+            slot.take();
+        }
     }
 
     /// Open an empty action thread before sampling. No picture, goal or turn
@@ -329,7 +463,7 @@ impl NativeCodex {
                 return Ok(());
             }
             slot.take();
-            let mut session = Session::connect().await?;
+            let mut session = Session::connect_mode(self.mode).await?;
             session.start_thread().await?;
             session.settings = settings;
             *slot = Some(session);
@@ -338,6 +472,7 @@ impl NativeCodex {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!(CANCELLED),
+            _ = self.shutdown.cancelled() => bail!(CANCELLED),
             result = timeout(STARTUP, prepare) => result.context("Native turn setup timed out")?,
         }
     }
@@ -359,7 +494,13 @@ impl NativeCodex {
 
     /// The same settings with none of this client's processes or threads.
     pub(crate) fn unpooled(&self) -> Self {
-        Self::with_settings(self.settings.clone())
+        Self { mode: self.mode, soft_stop: self.soft_stop, ..Self::with_settings(self.settings.clone()) }
+    }
+
+    /// One-use observations must not enter the pool, but still belong to this
+    /// frontend session for Stop and teardown.
+    pub(crate) fn isolated_thread(&self) -> Self {
+        Self { action: Arc::default(), ..self.clone() }
     }
 
     pub(crate) async fn run(
@@ -368,23 +509,12 @@ impl NativeCodex {
         cancel: CancellationToken,
         admit: impl Fn() -> bool + Send + Sync,
     ) -> Result<(String, Pending)> {
-        let speech = messages
-            .iter()
-            .any(|m| m["role"] == "system" && m["content"] == crate::spoken_intent::ROUTING_PROMPT);
-        let lane = if speech { &self.speech } else { &self.action };
         let cancel = cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
         let prepare = async {
-            // A superseded draft can still be draining an interrupt. A final must
-            // not spend its decision window waiting behind that cancelled work.
-            let mut slot = if speech && !messages.last().is_some_and(|m| m["role"] == "system") {
-                match lane.clone().try_lock_owned() {
-                    Ok(slot) => slot,
-                    Err(_) => Arc::new(Mutex::new(None)).lock_owned().await,
-                }
-            } else {
-                lane.clone().lock_owned().await
-            };
+            let permit = self.active.capacity.clone().try_acquire_owned()
+                .map_err(|_| anyhow!("Native turns still draining"))?;
+            let mut slot = self.action.clone().lock_owned().await;
             let (_, history) = messages.split_last().context("Missing turn")?;
             // Only reuse a thread if all its inputs and outputs are still in the
             // caller's allowed history, including the original frame and instructions.
@@ -398,42 +528,65 @@ impl NativeCodex {
             }
             let mut session = match slot.take() {
                 Some(session) => session,
-                None => Session::connect().await?,
+                None => Session::connect_mode(self.mode).await?,
             };
             if session.thread.is_empty() {
                 session.start_thread().await?;
             }
             let warm = !session.history.is_empty();
-            if !speech {
-                session.history = messages.clone();
-            }
-            let mut params = json!({"threadId": session.thread, "environments": []});
+            session.history = messages.clone();
+            let mut params = json!({"threadId": session.thread});
+            if matches!(self.mode, ToolMode::ScreenOnly) { params["environments"] = json!([]); }
             settings.apply(&mut params);
             session.settings = settings;
             params["input"] = input(messages, warm)?;
             let request = session.request("turn/start", params)?;
-            ensure!(!cancel.is_cancelled(), CANCELLED);
-            if !admit() {
-                // No bytes written: the caller may resample exactly once.
-                return Err(crate::realtime_socket::RetiredFrame.into());
-            }
-            session.write(&request).await?;
-            Ok::<_, anyhow::Error>((slot, session))
+            Ok::<_, anyhow::Error>((slot, session, request, permit))
         };
-        let (slot, mut session) = tokio::select! {
+        let (slot, mut session, request, permit) = tokio::select! {
             biased;
+            _ = self.shutdown.cancelled() => bail!(CANCELLED),
             _ = cancel.cancelled() => bail!(CANCELLED),
             result = timeout(STARTUP, prepare) => result.context("Native turn setup timed out")??,
         };
-        // No await between writing the terminating newline and transferring ownership.
-        // Even a dropped caller must drain the start acknowledgement to learn the turn id.
+        let stops = self.admit_turn(&cancel, admit)?;
+        let shutdown = self.shutdown.clone();
+        // No await between admission and transferring ownership. A soft stop
+        // must not truncate turn/start or lose the response containing its ID.
         tokio::spawn(async move {
-            let answer = session.finish(&cancel).await?;
-            ensure!(!cancel.is_cancelled(), CANCELLED);
-            if !speech {
-                session.history.push(json!({"role":"assistant", "content":answer.trim()}));
-            }
-            Ok((answer, Pending { slot, session }))
+            let _permit = permit;
+            let mut slot = Some(slot);
+            let answer = {
+                let work = async {
+                    // A replacement can retire us before this task first runs.
+                    // Only a registered soft Stop may finish a pending write.
+                    {
+                        let write = timeout(STARTUP, session.write(&request));
+                        tokio::pin!(write);
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                ensure!(!stops.is_empty(), CANCELLED);
+                                write.await
+                            }
+                            result = &mut write => result,
+                        }.context("Native start write timed out")??;
+                    }
+                    session.finish(&cancel, stops).await
+                };
+                tokio::pin!(work);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => bail!(CANCELLED),
+                        _ = cancel.cancelled(), if slot.is_some() => drop(slot.take()),
+                        result = &mut work => break result?,
+                    }
+                }
+            };
+            ensure!(!cancel.is_cancelled() && !shutdown.is_cancelled(), CANCELLED);
+            session.history.push(json!({"role":"assistant", "content":answer.trim()}));
+            Ok((answer, Pending { slot: slot.context(CANCELLED)?, session }))
         })
         .await
         .map_err(|_| anyhow!("Native turn worker stopped"))?
@@ -537,11 +690,12 @@ impl Drop for PrivateHome {
 }
 
 struct Session {
+    mode: ToolMode,
     _child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     line: Vec<u8>,
-    _home: PrivateHome,
+    _home: Option<PrivateHome>,
     id: u64,
     thread: String,
     /// What the current thread's turns were started with.
@@ -551,61 +705,25 @@ struct Session {
 
 impl Session {
     async fn connect() -> Result<Self> {
-        let home = PrivateHome::create()?;
+        Self::connect_mode(ToolMode::ScreenOnly).await
+    }
+
+    async fn connect_mode(mode: ToolMode) -> Result<Self> {
+        let home = match mode {
+            ToolMode::ScreenOnly => Some(PrivateHome::create()?),
+            ToolMode::Provider => None,
+        };
         let mut command = Command::new("/opt/homebrew/bin/codex");
-        command
-            .env_clear()
-            .env("HOME", &home.0)
-            .env("TMPDIR", &home.0)
-            .env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin")
-            .current_dir(CWD)
-            .args(["app-server", "--stdio"]);
-        for setting in [
-            "approval_policy=\"never\"",
-            "sandbox_mode=\"read-only\"",
-            "web_search=\"disabled\"",
-            "mcp_servers={}",
-            "plugins={}",
-            "skills.bundled.enabled=false",
-            "skills.include_instructions=false",
-            "cloud.skills.enabled=false",
-            "features.skip_host_skill_discovery=true",
-            "tools.update_plan.enabled=false",
-            "tools.experimental_request_user_input.enabled=false",
-            "analytics.enabled=false",
-            "history.persistence=\"none\"",
-            "project_doc_max_bytes=0",
-        ] {
-            command.args(["-c", setting]);
+        command.env_clear().env("PATH", "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        if let Some(private) = &home {
+            command.env("HOME", &private.0).env("TMPDIR", &private.0).current_dir(CWD);
+        } else {
+            let user_home = PathBuf::from(std::env::var_os("HOME").context("Missing user home")?);
+            ensure!(user_home.is_absolute(), INVALID);
+            command.env("HOME", &user_home).current_dir(&user_home);
         }
-        for feature in [
-            "shell_tool",
-            "unified_exec",
-            "shell_snapshot",
-            "apps",
-            "plugins",
-            "hooks",
-            "plugin_hooks",
-            "memories",
-            "multi_agent",
-            "multi_agent_v2",
-            "code_mode",
-            "browser_use",
-            "computer_use",
-            "view_image",
-            "image_generation",
-            "skill_search",
-            "skill_mcp_dependency_install",
-            "standalone_web_search",
-            "request_permissions_tool",
-            "tool_search",
-            "js_repl",
-            "goals",
-            "enable_fanout",
-            "deferred_executor",
-        ] {
-            command.args(["-c", &format!("features.{feature}=false")]);
-        }
+        command.args(["app-server", "--stdio"]);
+        mode.configure(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -614,6 +732,7 @@ impl Session {
             .spawn()
             .map_err(|_| anyhow!("Cannot start native app server"))?;
         let mut session = Self {
+            mode,
             stdin: child.stdin.take().context("Missing native input pipe")?,
             stdout: BufReader::new(child.stdout.take().context("Missing native output pipe")?),
             _child: child,
@@ -642,16 +761,12 @@ impl Session {
     }
 
     async fn start_thread(&mut self) -> Result<()> {
-        let params = json!({
-            "cwd": CWD, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
-            "modelProvider": "openai", "environments": [], "dynamicTools": [],
-            "baseInstructions": "Follow the supplied response contract. Return only the final answer. Never use tools."
-        });
+        let params = self.mode.thread_params();
         let result = self.call("thread/start", params).await?;
         ensure!(
-            result["approvalPolicy"] == "never"
+            (matches!(self.mode, ToolMode::Provider) || (result["approvalPolicy"] == "never"
                 && result["sandbox"]["type"] == "readOnly"
-                && result["sandbox"]["networkAccess"] == false
+                && result["sandbox"]["networkAccess"] == false))
                 && result["thread"]["ephemeral"] == true
                 && result["modelProvider"] == "openai",
             "Native isolation unavailable"
@@ -695,22 +810,48 @@ impl Session {
             .map_err(|_| anyhow!("Native read failed"))?;
         ensure!(line.last() == Some(&b'\n'), "Incomplete native response");
         let msg: Value = serde_json::from_slice(line).map_err(|_| anyhow!(INVALID))?;
-        ensure!(!crate::cua_client::exhausted(&msg["error"]), crate::cua_client::LIMIT);
         line.clear();
-        ensure!(
-            msg.is_object() && msg["error"].is_null(),
-            "Native request failed"
-        );
-        ensure!(
-            msg.get("id").is_none() || msg.get("method").is_none(),
-            "Unexpected native request"
-        );
+        ensure!(msg.is_object(), INVALID);
         Ok(msg)
+    }
+
+    fn check_error(msg: &Value) -> Result<()> {
+        ensure!(!crate::cua_client::exhausted(&msg["error"]), crate::cua_client::LIMIT);
+        ensure!(msg["error"].is_null(), "Native request failed");
+        Ok(())
+    }
+
+    // Server request IDs are independent of ours. Never match one to a
+    // pending call, even during initialization or while awaiting a steer.
+    // Finish the entire reply before observing soft cancellation again.
+    async fn decline_request(&mut self, msg: &Value) -> Result<bool> {
+        let (Some(id), Some(method)) = (msg.get("id"), msg.get("method")) else {
+            return Ok(false);
+        };
+        ensure!((id.is_i64() || id.is_string()) && msg.get("result").is_none(), INVALID);
+        let mut reply = match method.as_str().context(INVALID)? {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                json!({"result":{"decision":"decline"}})
+            }
+            "item/permissions/requestApproval" => json!({"result":{"permissions":{},"scope":"turn"}}),
+            "execCommandApproval" | "applyPatchApproval" => json!({"result":{"decision":"denied"}}),
+            _ => json!({"error":{"code":-32601,"message":"Interactive approval unavailable"}}),
+        };
+        reply["id"] = id.clone();
+        let mut bytes = serde_json::to_vec(&reply)?;
+        ensure!(bytes.len() < FRAME_LIMIT, INVALID);
+        bytes.push(b'\n');
+        timeout(CONTROL, self.write(&bytes)).await.context("RPC response timed out")??;
+        Ok(true)
     }
 
     async fn response(&mut self) -> Result<Value> {
         loop {
             let mut msg = self.read().await?;
+            Self::check_error(&msg)?;
+            if self.decline_request(&msg).await? {
+                continue;
+            }
             if msg.get("id").is_some() {
                 ensure!(msg["id"] == self.id && msg["result"].is_object(), INVALID);
                 return Ok(msg["result"].take());
@@ -718,19 +859,19 @@ impl Session {
         }
     }
 
-    async fn finish(&mut self, cancel: &CancellationToken) -> Result<String> {
+    async fn finish(&mut self, cancel: &CancellationToken, mut stops: StopReceiver) -> Result<String> {
         let start = timeout(CONTROL, self.response())
             .await
             .context("Native start timed out")??;
         let turn = identifier(&start["turn"])?;
         #[cfg(test)]
         STARTS.fetch_add(1, Ordering::SeqCst);
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(anyhow!(CANCELLED)),
-            answer = timeout(TURN, self.answer(&turn)) => answer.unwrap_or_else(|_| Err(anyhow!("Native turn timed out"))),
-        };
-        if result.is_err() || cancel.is_cancelled() {
+        let mut detached = false;
+        let result = self.answer(&turn, &mut stops, &mut detached, cancel).await;
+        // Linearize completion against a Stop racing the last notification.
+        stops.close();
+        detached |= stops.try_recv().is_ok();
+        if result.is_err() && !detached {
             let params = json!({"threadId": self.thread, "turnId": turn});
             let interrupted = timeout(CONTROL, self.call("turn/interrupt", params)).await;
             #[cfg(test)]
@@ -739,13 +880,57 @@ impl Session {
             }
             drop(interrupted);
         }
+        // Never offer a stopped turn to the command sink or reuse its history.
+        ensure!(!detached, CANCELLED);
         result
     }
 
-    async fn answer(&mut self, turn: &str) -> Result<String> {
+    async fn answer(
+        &mut self,
+        turn: &str,
+        stops: &mut StopReceiver,
+        detached: &mut bool,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
         let mut answer = None;
+        let mut pending: Option<StopAck> = None;
         loop {
-            let msg = self.read().await?;
+            // Read notifications and the steer response on the same stream.
+            // A nested call() here could swallow the final turn/completed.
+            let msg = tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if !*detached => {
+                    // Frontend Stop sent before cancelling this dispatch. All
+                    // other cancellations (including replacement) stay hard.
+                    let Ok(ack) = stops.try_recv() else { bail!(CANCELLED) };
+                    *detached = true;
+                    if let Some(ack) = ack {
+                        let (method, params) = stop_request(&self.thread, turn);
+                        let request = self.request(method, params)?;
+                        timeout(CONTROL, self.write(&request)).await.context("Stop write timed out")??;
+                        pending = Some(ack);
+                    }
+                    continue;
+                }
+                msg = timeout(IDLE, self.read()) => msg.context("Native turn stalled")??,
+            };
+            // A rejected steer is not a failed turn. Withhold the ack and
+            // keep draining instead of killing the provider's work.
+            if pending.is_some() && msg.get("method").is_none() && msg["id"] == self.id
+                && msg["error"].is_object() && msg.get("result").is_none()
+            {
+                pending.take();
+                continue;
+            }
+            Self::check_error(&msg)?;
+            if self.decline_request(&msg).await? {
+                continue;
+            }
+            if msg.get("id").is_some() {
+                ensure!(msg["id"] == self.id && msg["result"]["turnId"] == turn, INVALID);
+                let _ = pending.take().context(INVALID)?.send(());
+                continue;
+            }
             let p = &msg["params"];
             if p["threadId"] != self.thread {
                 continue;
@@ -754,12 +939,7 @@ impl Session {
                 Some("item/started" | "item/completed") if p["turnId"] == turn => {
                     let item = &p["item"];
                     ensure!(
-                        matches!(
-                            item["type"].as_str(),
-                            Some(
-                                "agentMessage" | "userMessage" | "reasoning" | "contextCompaction"
-                            )
-                        ),
+                        self.mode.allows_item(item["type"].as_str().context(INVALID)?),
                         "Unexpected native tool activity"
                     );
                     if msg["method"] == "item/completed"
@@ -787,6 +967,9 @@ impl Session {
                         p["turn"]["status"] == "completed" && p["turn"]["error"].is_null(),
                         "Native turn incomplete"
                     );
+                    if *detached {
+                        return Ok(String::new());
+                    }
                     return answer.context("Missing native final answer");
                 }
                 _ => {}
@@ -806,6 +989,46 @@ fn identifier(value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_thread_has_no_tool_environment() {
+        let mode = ToolMode::default();
+        let params = mode.thread_params();
+        assert_eq!(params["environments"], json!([]));
+        assert_eq!(params["dynamicTools"], json!([]));
+        assert_eq!(params["sandbox"], "read-only");
+        assert!(!mode.allows_item("commandExecution"));
+        assert!(!mode.allows_item("webSearch"));
+        assert!(!mode.allows_item("mcpToolCall"));
+        let mut command = Command::new("unused");
+        mode.configure(&mut command);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert!(args.iter().any(|v| *v == "features.shell_tool=false"));
+        assert!(args.iter().any(|v| *v == "web_search=\"disabled\""));
+    }
+
+    #[tokio::test]
+    async fn soft_stop_addresses_the_current_turn_without_interrupting_it() {
+        let client = NativeCodex { soft_stop: Some(true), ..Default::default() };
+        let dispatch = CancellationToken::new();
+        let lane = client.pinned().isolated_thread();
+        let mut active = lane.admit_turn(&dispatch.child_token(), || true).unwrap();
+        // Stop after admission but before the start response supplies a turn ID.
+        let send = client.steer_stop(&dispatch).unwrap().unwrap();
+        assert!(dispatch.is_cancelled());
+        assert!(!lane.shutdown.is_cancelled());
+        let receive = async {
+            let ack = active.recv().await.unwrap().unwrap();
+            let (method, params) = stop_request("thread", "turn");
+            assert_eq!(method, "turn/steer");
+            assert_eq!(params["threadId"], "thread");
+            assert_eq!(params["expectedTurnId"], "turn");
+            assert_eq!(params["input"], json!([{"type":"text", "text":"stop"}]));
+            ack.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(send, receive);
+        result.unwrap();
+    }
 
     fn catalog() -> Vec<CodexModel> {
         let mut models = Vec::new();

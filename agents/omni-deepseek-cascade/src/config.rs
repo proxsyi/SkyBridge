@@ -189,9 +189,9 @@ pub struct CliArgs {
     )]
     pub jpeg_quality: u8,
 
-    /// Maximum closed-loop visual turns per CUA task before halting safely.
+    /// Legacy option retained for launch compatibility; no task turn cap.
     #[arg(
-        long,
+        long, hide = true,
         env = "SKY_BRIDGE_MAX_CUA_TURNS",
         default_value_t = DEFAULT_MAX_CUA_TURNS
     )]
@@ -308,6 +308,9 @@ pub struct AgentServerConfig {
     /// Active CUA vision model identifier.
     pub cua_model: String,
     pub guardian: Option<GuardianConfig>,
+    pub native_interaction: bool,
+    pub execution_feedback: bool,
+    pub tell_model_to_stop: bool,
     pub frame_settle_threshold: f32,
     pub max_settle_ms: u64,
     pub fresh_frame_timeout_ms: u64,
@@ -461,6 +464,9 @@ impl AgentServerConfig {
             dashscope_api_key: SecretApiKey::new(raw_api_key),
             dashscope_http_url: cua_http_url,
             cua_model,
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             guardian: match (args.guardian_endpoint, args.guardian_model) {
                 (None, None) => None,
                 (Some(endpoint), Some(model)) => Some(GuardianConfig { endpoint, model }),
@@ -569,9 +575,6 @@ impl AgentServerConfig {
         }
         if !(0.0..=255.0).contains(&self.frame_settle_threshold) {
             bail!("--frame-settle-threshold must be between 0.0 and 255.0");
-        }
-        if self.max_cua_turns == 0 {
-            bail!("--max-cua-turns must be >= 1");
         }
         Ok(())
     }
@@ -788,6 +791,9 @@ mod tests {
             dashscope_api_key: SecretApiKey::new("unit_test_dummy_key"),
             dashscope_http_url: DEFAULT_DASHSCOPE_HTTP_URL.to_owned(),
             cua_model: CUA_MODEL.to_owned(),
+            native_interaction: true,
+            execution_feedback: true,
+            tell_model_to_stop: true,
             guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,

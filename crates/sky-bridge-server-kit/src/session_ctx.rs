@@ -293,9 +293,7 @@ pub fn format_execution_outcome(results: &[CommandResultItem], had_stale_context
     }
     let total = results.len();
     // A stale_context code contradicts a succeeded status, so it is not evidence of success.
-    let is_success = |r: &CommandResultItem| {
-        r.status == "succeeded" && r.code.as_deref() != Some("stale_context")
-    };
+    let is_success = CommandResultItem::confirms_execution;
     let succeeded = results.iter().filter(|r| is_success(r)).count();
     if had_stale_context {
         format!(

@@ -124,6 +124,9 @@ async fn serve(app: Router, name: &str) -> anyhow::Result<Server> {
     };
 
     let config = AgentServerConfig {
+        native_interaction: true,
+        execution_feedback: true,
+        tell_model_to_stop: true,
         host: Ipv4Addr::LOCALHOST.into(),
         port: 0,
         tls_cert: None,
