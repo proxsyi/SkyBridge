@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an optional native app-server backend using the local ChatGPT sign-in, reusable session threads and turn interruption.
+
 - Show standalone replies once, color them only when specified, and wait for input instead of redrawing. Limit the initial wait for generic chat output to 15 seconds.
 
 - Distinguish short voice requests from background fragments. Guide website actions toward the browser, omit rejected prose from retries, and collect split click confirmations without repeating input.

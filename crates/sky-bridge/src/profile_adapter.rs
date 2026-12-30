@@ -1,5 +1,6 @@
 //! In-process native signaling for dedicated loopback model profiles, each with an
 //! optional API key of its own.
+use sky_bridge_agent_server::CODEX_LOCAL;
 use sky_bridge_agent_server::config::*;
 use sky_bridge_agent_server::orchestrator::CascadeOrchestratorBackend;
 use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
@@ -437,6 +438,7 @@ async fn update_key(input: &[u8], keys: &dyn KeyStore) -> i32 {
     let Ok(request) = serde_json::from_slice::<KeyRequest>(input) else {
         return 2;
     };
+    if request.url == CODEX_LOCAL { return 2; }
     let Some(profile) = Profile::with_keys(&request.url, keys) else {
         return 2;
     };
@@ -502,7 +504,9 @@ impl<'a> Profile<'a> {
     }
 
     fn with_keys(url: &'a str, keys: &'a dyn KeyStore) -> Option<Self> {
-        let (base, model) = if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
+        let (base, model) = if url == CODEX_LOCAL {
+            (url, "codex-default")
+        } else if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
             // The socket is a consent identity, so accept exactly one spelling.
             let (port, path) = rest.split_once("/p/")?;
             let number = port.parse::<u16>().ok()?;
@@ -544,6 +548,9 @@ impl<'a> Profile<'a> {
 
     /// Check the profile with its own saved key, if it has one.
     pub(crate) async fn verify(&self) -> Result<(), ProfileError> {
+        if self.base == CODEX_LOCAL {
+            return sky_bridge_agent_server::probe_codex().await.map_err(|_| ProfileError::Unavailable);
+        }
         let key = self.keys.load(self.base)?;
         self.discover(&key).await
     }
@@ -600,7 +607,7 @@ impl<'a> Profile<'a> {
     pub(crate) fn guardian_target(&self) -> anyhow::Result<Option<&str>> {
         match std::env::var_os("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
             None => Ok(None),
-            Some(url) if url == self.base => Ok(Some(self.base)),
+            Some(url) if url == self.base && self.base != CODEX_LOCAL => Ok(Some(self.base)),
             Some(_) => anyhow::bail!("Guardian URL must exactly match the saved profile"),
         }
     }
@@ -620,7 +627,8 @@ impl<'a> Profile<'a> {
         } else {
             (VoiceProtocol::None, None)
         };
-        let chat_url = if self.is_socket() {
+        anyhow::ensure!(self.base != CODEX_LOCAL || guardian_url.is_none(), "Native backend does not support a separate Guardian");
+        let chat_url = if self.base == CODEX_LOCAL || self.is_socket() {
             self.base.to_owned()
         } else {
             format!("{}/chat/completions", self.base)
@@ -645,7 +653,7 @@ impl<'a> Profile<'a> {
             voice_protocol,
             speech_helper,
             coordinate_space: CoordinateSpace::Auto,
-            dashscope_api_key: self.keys.load(self.base)?,
+            dashscope_api_key: if self.base == CODEX_LOCAL { Default::default() } else { self.keys.load(self.base)? },
             dashscope_http_url: chat_url,
             cua_model: self.model.to_owned(),
             guardian,

@@ -38,6 +38,7 @@ pub const DEFAULT_ADMIN_ADDR: &str = "127.0.0.1:8766";
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConnectionKind {
+    Codex,
     /// Speaks SkyBridge's own native protocol (the one the real Skydive app expects):
     /// answers `GET /healthz` the way our bundled agent server does.
     Native,
@@ -53,6 +54,7 @@ pub enum ConnectionKind {
 impl ConnectionKind {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Codex => "Codex",
             Self::Native => "Native",
             Self::OpenAiCompatible => "OpenAI-Compatible",
             Self::Unknown => "Unknown",
@@ -62,6 +64,7 @@ impl ConnectionKind {
 
 /// Probe the selected path. An arbitrary error page is not a model API.
 pub async fn detect_connection_kind(client: &reqwest::Client, base_url: &str) -> ConnectionKind {
+    if base_url == sky_bridge_agent_server::CODEX_LOCAL { return ConnectionKind::Codex; }
     if let Some(profile) = crate::profile_adapter::Profile::parse(base_url) {
         return if profile.verify().await.is_ok() {
             ConnectionKind::OpenAiCompatible
@@ -147,11 +150,13 @@ impl PersistedBridgeConfig {
                     let u = p.url.trim();
                     u.starts_with("http://")
                         || u.starts_with("https://")
+                        || u == sky_bridge_agent_server::CODEX_LOCAL
                         || is_realtime_profile_url(u)
                 });
                 // Preserve socket targets for strict startup validation.
                 if !parsed.upstream_url.starts_with("http://")
                     && !parsed.upstream_url.starts_with("https://")
+                    && parsed.upstream_url != sky_bridge_agent_server::CODEX_LOCAL
                     && websocket_scheme(&parsed.upstream_url).is_none()
                 {
                     parsed.upstream_url.clear();
@@ -327,6 +332,20 @@ async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Op
         return (false, None, Some("empty upstream URL".to_owned()));
     }
     let t0 = Instant::now();
+    if trimmed == sky_bridge_agent_server::CODEX_LOCAL {
+        // Status is polled by the menu. Do not launch a process per refresh.
+        static CHECK: tokio::sync::Mutex<Option<(Instant, bool)>> = tokio::sync::Mutex::const_new(None);
+        let mut check = CHECK.lock().await;
+        let ok = match *check {
+            Some((when, ok)) if when.elapsed() < Duration::from_secs(30) => ok,
+            _ => {
+                let ok = sky_bridge_agent_server::probe_codex().await.is_ok();
+                *check = Some((Instant::now(), ok));
+                ok
+            }
+        };
+        return (ok, None, (!ok).then(|| "Check Codex installation and ChatGPT sign-in".into()));
+    }
     if let Some(profile) = crate::profile_adapter::Profile::parse(trimmed) {
         return match profile.verify().await {
             Ok(()) => (true, Some(round2(t0.elapsed().as_secs_f64() * 1000.0)), None),
@@ -403,8 +422,11 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
             && crate::profile_adapter::Profile::parse(&upstream_url).is_some()
         {
             if let Some(p) = cfg.presets.iter_mut().find(|p| p.url == upstream_url) {
-                if p.kind != ConnectionKind::OpenAiCompatible {
-                    p.kind = ConnectionKind::OpenAiCompatible;
+                let kind = if upstream_url == sky_bridge_agent_server::CODEX_LOCAL {
+                    ConnectionKind::Codex
+                } else { ConnectionKind::OpenAiCompatible };
+                if p.kind != kind {
+                    p.kind = kind;
                     if let Err(err) = cfg.save(&state.config_path) {
                         warn!(kind = ?err.kind(), "could not save refreshed connection kind");
                     }
@@ -430,7 +452,9 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
         })
         .unwrap_or((0, 0));
 
-    let scheme = if upstream_url.starts_with("https://") {
+    let scheme = if upstream_url == sky_bridge_agent_server::CODEX_LOCAL {
+        "codex"
+    } else if upstream_url.starts_with("https://") {
         "https"
     } else {
         websocket_scheme(&upstream_url).unwrap_or("http")
@@ -545,7 +569,9 @@ async fn handle_switch(
     // Refuse a profile whose key is missing or unusable before saving or routing anything.
     // One that is merely offline can still be selected.
     let mut profile_kind = None;
-    if let Ok(profile) = configured_capability_subject(req.mode, next.upstream_url.trim()) {
+    if next.upstream_url == sky_bridge_agent_server::CODEX_LOCAL {
+        profile_kind = Some(ConnectionKind::Codex);
+    } else if let Ok(profile) = configured_capability_subject(req.mode, next.upstream_url.trim()) {
         profile_kind = Some(match profile.verify().await {
             Ok(()) => ConnectionKind::OpenAiCompatible,
             Err(err) => match err.key_status() {
@@ -572,6 +598,13 @@ async fn handle_switch(
     }
     next.mode = req.mode;
     let effective_url = next.upstream_url.clone();
+    if req.mode == BridgeRoutingMode::Custom && effective_url == sky_bridge_agent_server::CODEX_LOCAL {
+        let ready = tokio::time::timeout(Duration::from_secs(4), sky_bridge_agent_server::probe_codex()).await;
+        if !matches!(ready, Ok(Ok(()))) || std::env::var_os("SKY_BRIDGE_GUARDIAN_PROFILE_URL").is_some() {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"ok": false,
+                "error": "Check Codex installation, ChatGPT sign-in and Guardian settings"}))).into_response();
+        }
+    }
 
     // A ready Watchdog can still refuse, so confirm the route before changing anything.
     let reservation = if entering_custom {
@@ -1262,7 +1295,8 @@ pub fn normalize_upstream_url(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with("http://")
+    if trimmed == sky_bridge_agent_server::CODEX_LOCAL
+        || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || is_realtime_profile_url(trimmed)
     {
@@ -1305,6 +1339,26 @@ mod tests {
     use super::*;
     use axum::routing::get;
     use axum::Router;
+
+    #[test]
+    fn native_backend_uses_exact_local_identity_without_http_or_keys() {
+        let local = "codex://local";
+        assert_eq!(normalize_upstream_url(local), local);
+        assert_eq!(normalize_upstream_url("codex://remote"), "");
+        let profile = configured_capability_subject(BridgeRoutingMode::Custom, local).unwrap();
+        assert!(profile.agent_config(None, Some(local)).is_err());
+        let config = profile.agent_config(None, None).unwrap();
+        config.validate().unwrap();
+        let client = sky_bridge_agent_server::cua_client::CuaClient::new(&config).unwrap();
+        assert_eq!(client.endpoint_url(), local);
+        assert!(client.retry_wait(1).is_none());
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut saved = PersistedBridgeConfig::default();
+        saved.upstream_url = local.into();
+        saved.save(&path).unwrap();
+        assert_eq!(PersistedBridgeConfig::load_or_default(&path).upstream_url, local);
+        fs::remove_file(path).unwrap();
+    }
 
     async fn serve(router: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

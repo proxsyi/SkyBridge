@@ -182,7 +182,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             offer,
             handle,
             self.config.clone(),
-            if matches!(self.cua, CuaClient::Realtime(_)) {
+            if matches!(self.cua, CuaClient::Realtime(_) | CuaClient::Codex(..)) {
                 CuaClient::new(&self.config)?
             } else {
                 self.cua.clone()
@@ -2037,6 +2037,12 @@ impl SessionOrchestrator {
                 text_context.as_ref().map(|context| context.valid_until()),
                 move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)),
             );
+            // Never pool a thread carrying single-use text observations.
+            if text_context.is_some() {
+                if let CuaClient::Codex(native, _) = &mut client {
+                    *native = Default::default();
+                }
+            }
             // Text-only turns never gain a picture. Guarded drafts and ordered dictation accept
             // each picture as evidence for one step, so theirs stays fixed for the whole reply.
             if !text_only && local.is_none() && policy.dictation_hint().is_none() {
@@ -2247,6 +2253,7 @@ impl SessionOrchestrator {
             if delta_sink.filter.rejected {
                 raw_content = std::mem::take(&mut delta_sink.filter.model_prefix);
             }
+            let delivery = delta_sink.delivery.take();
             let mut og_parse_errors = delta_sink.take_parse_errors();
             if delta_sink.filter.rejected || !og_parse_errors.is_empty() {
                 policy.revoke_submission();
@@ -2347,6 +2354,15 @@ impl SessionOrchestrator {
                 )
             };
             turn_peer_errors.extend(og_parse_errors.iter().cloned());
+            if let Some(accept) = delivery {
+                if turn_peer_errors.is_empty() && !cancel.is_cancelled()
+                    && !summary.was_interrupted && !summary.uncertain_action
+                    && !summary.skipped_or_failed_action && !summary.had_stale_context
+                    && summary.emitted_commands > 0
+                {
+                    accept();
+                }
+            }
 
             turn_log.outcome = if summary.was_interrupted {
                 "interrupted"
@@ -4462,6 +4478,7 @@ struct LiveOgStreamerSink<'a> {
     turn_log: &'a TurnLog<'a>,
     command_logged: bool,
     filter: ResilientOgDeltaFilter,
+    delivery: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl<'a> LiveOgStreamerSink<'a> {
@@ -4479,6 +4496,7 @@ impl<'a> LiveOgStreamerSink<'a> {
             streamer,
             turn_log,
             command_logged: false,
+            delivery: None,
             filter,
         }
     }
@@ -4512,6 +4530,10 @@ impl<'a> LiveOgStreamerSink<'a> {
 
 #[async_trait]
 impl CuaDeltaSink for LiveOgStreamerSink<'_> {
+    fn on_delivery(&mut self, accept: Box<dyn FnOnce() + Send>) {
+        self.delivery = Some(accept);
+    }
+
     async fn on_delta(&mut self, delta: &str) -> Result<()> {
         if delta.is_empty() {
             return Ok(());
