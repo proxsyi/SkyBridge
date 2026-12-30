@@ -827,6 +827,9 @@ impl CuaConversationHistory {
         }
     }
 
+    // Relays may separate the system reference from the latest spoken correction.
+    const ACTION_FORMAT: &str = "Only og commands, one per line. Do not echo the request or narrate. For app actions use controls, not overlays. Start with the next safe step. Use note for answers or clarification. Never repeat uncertain actions.";
+
     /// Build the exact dimension-grounded turn prompt for the attached screenshot.
     pub fn build_turn_prompt(&self, width: u32, height: u32) -> String {
         let mut sections = Vec::with_capacity(7);
@@ -877,6 +880,7 @@ impl CuaConversationHistory {
                 ));
             }
         }
+        sections.push(Self::ACTION_FORMAT.to_owned());
         sections.join("\n")
     }
 
@@ -943,9 +947,11 @@ impl CuaConversationHistory {
         let current_prompt = self.build_turn_prompt(frame.width, frame.height);
         let live_prompt = method.map(|method| {
             format!(
-                "{current_prompt}\nMethod only (keep all constraints): {method}\n\
+                "{}Method only (keep all constraints): {method}\n\
                  Continue from this fresh screen. Interrupted actions may already have taken effect. \
-                 Do not repeat completed or uncertain side effects; ask if unsure."
+                 Do not repeat completed or uncertain side effects; ask if unsure.\n{}",
+                current_prompt.trim_end_matches(Self::ACTION_FORMAT),
+                Self::ACTION_FORMAT,
             )
         });
         (current_prompt, live_prompt)
@@ -2091,6 +2097,10 @@ mod tests {
         assert!(summary.contains("prior request") && summary.contains("marker-1") && summary.contains("do not replay"));
         let live = messages.last().unwrap().to_string();
         assert!(live.contains("correction") && live.contains("Ag=="));
+        let request = messages.last().unwrap()["content"][0]["text"].as_str().unwrap();
+        let after_method = request.split_once("correction").unwrap().1;
+        assert!(after_method.contains("Only og commands"));
+        assert!(after_method.contains("Do not echo"));
     }
 
     #[test]
@@ -2280,6 +2290,7 @@ mod tests {
         assert!(turn_prompt.contains("1=(0,0,1512,982) SIZE=12.5"));
         assert!(turn_prompt.contains("2=(-174,-1080,1746,0) SIZE=9.8"));
         assert!(turn_prompt.contains("Multi-Display Active:"));
+        assert!(turn_prompt.contains("Do not echo"));
 
         let cleaned = sanitize_host_session_context(
             "Screen 1024×664, inspect 1182×768.\nDefault text1 SIZE=13.5\nDefault save folder: \"~/Documents/Skydive\"",

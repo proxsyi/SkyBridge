@@ -1574,7 +1574,14 @@ async fn handle_datachannel_message(
                                 .iter()
                                 .any(|r| &r.command_id == exp)
                         });
-                        batch_seq != 0 || has_abort_status || all_expected_received
+                        // A numbered move + click may arrive one result at a time.
+                        // Keep only clean partial acknowledgments open, under the
+                        // original deadline. Never reissue the batch.
+                        let split = !waiter.strict_text && !results.is_empty()
+                            && results.iter().all(|r| {
+                                waiter.expected_ids.contains(&r.command_id) && r.code.is_none()
+                            });
+                        (batch_seq != 0 && !split) || has_abort_status || all_expected_received
                     } else {
                         false
                     };
@@ -3136,6 +3143,24 @@ mod session_end_tests {
         step.abort().await.unwrap();
         let cleanup: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
         assert_eq!(cleanup["updates"][0]["command"]["type"], "computer.release");
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
+    async fn action_turn_collects_split_numbered_click_results_without_replay() {
+        let (inner, mut writes, turn) = local_task("Click the target once").await;
+        let mut step = turn(10);
+        step.push_delta("click 100,200 left\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let updates = packet["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 2);
+        for update in updates {
+            text_result(&inner, &packet, update["command_id"].as_str().unwrap()).await;
+        }
+        let summary = step.finish_with_timeout(Duration::from_millis(100)).await.unwrap();
+        assert_eq!(summary.results.len(), 2);
+        assert!(summary.ran_action && !summary.uncertain_action);
+        assert!(writes.try_recv().is_err());
         inner.close_connection().await;
     }
 
