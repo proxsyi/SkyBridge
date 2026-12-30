@@ -1512,6 +1512,14 @@ impl SessionOrchestrator {
                 }
             }
             if let Err((code, err)) = result {
+                if crate::cua_client::is_limit(&err) {
+                    let _start = orch.run_start.lock().await;
+                    let message = if code == "model_turn_uncertain" {
+                        "Your limits have been reached. Actions may have taken effect. Switch models in SkyBridge Settings."
+                    } else { sky_bridge_protocol::LIMIT_MESSAGE };
+                    orch.fail_task_if_current(epoch, sky_bridge_protocol::LIMIT_CODE, message).await;
+                    return;
+                }
                 // A blocked trailing key can surface during streaming, flush or finish.
                 if err.is::<sky_bridge_protocol::named_app::ManualReturn>() && code != "model_turn_uncertain" {
                     // Recheck the epoch and publish under the same lock as Stop and replacement.
@@ -3053,7 +3061,11 @@ impl SessionOrchestrator {
         let _ = self
             .handle
             .update_cursor_label(HUD_STATUS_LABEL_ID,
-                (code == "manual_return").then_some("Check address & focus · Return if correct"))
+                match code {
+                    "manual_return" => Some("Check address & focus · Return if correct"),
+                    sky_bridge_protocol::LIMIT_CODE => Some(sky_bridge_protocol::LIMIT_MESSAGE),
+                    _ => None,
+                })
             .await;
         if self.handle.fail_task(task_id, origin, code, reason).await.is_err() {
             warn!(session_id = %self.session_id, task_id, "could not deliver task failure");
@@ -3596,7 +3608,13 @@ impl SessionOrchestrator {
             }
         };
         warn!(session_id = %self.session_id, utterance = heard.utterance, failure, "no spoken decision; utterance dropped");
-        if matches!(self.cua, CuaClient::Codex(..)) && matches!(failure, "timed_out" | "waited_too_long") {
+        if failure == sky_bridge_protocol::LIMIT_CODE {
+            let _start = self.run_start.lock().await;
+            if !heard.superseded.is_cancelled() && decided.still_applies(&*self.state.lock().await, false) {
+                self.report_refusal((sky_bridge_protocol::LIMIT_CODE, sky_bridge_protocol::LIMIT_MESSAGE)).await;
+                let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, Some(sky_bridge_protocol::LIMIT_MESSAGE)).await;
+            }
+        } else if matches!(self.cua, CuaClient::Codex(..)) && matches!(failure, "timed_out" | "waited_too_long") {
             self.report_refusal(("speech_not_routed", "Codex took too long. Please repeat your request.")).await;
         } else {
             self.report_refusal(SPEECH_NOT_ROUTED).await;

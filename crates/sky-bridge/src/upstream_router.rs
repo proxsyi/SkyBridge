@@ -130,17 +130,26 @@ async fn handle_primary_dot() -> impl IntoResponse {
     )
 }
 
-async fn handle_wham_usage() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "plan_type": "pro",
-            "rate_limit": {
-                "allowed": true,
-                "limit_reached": false
-            }
-        })),
-    )
+async fn handle_wham_usage(State(state): State<BridgeGatewayState>) -> impl IntoResponse {
+    let native = {
+        let target = state.target.read().unwrap();
+        (target.mode == BridgeRoutingMode::Custom && !target.generation.retired()
+            && target.upstream_url.trim() == sky_bridge_agent_server::CODEX_LOCAL)
+            .then(|| target.generation.clone())
+    };
+    let exhausted = native.is_some() && sky_bridge_agent_server::codex_usage_limited().await.unwrap_or(false);
+    let target = state.target.read().unwrap();
+    let limited = target.mode == BridgeRoutingMode::Custom && !target.generation.retired()
+        && (target.generation.dispatch.limit_reached()
+            || (exhausted && native.is_some_and(|g| Arc::ptr_eq(&g, &target.generation))));
+    let mut usage = json!({
+        "plan_type": "pro",
+        "rate_limit": {"allowed": !limited, "limit_reached": limited}
+    });
+    if limited {
+        usage["message"] = json!(sky_bridge_protocol::LIMIT_MESSAGE);
+    }
+    (StatusCode::OK, Json(usage))
 }
 
 async fn handle_ces_telemetry(body: Bytes) -> impl IntoResponse {

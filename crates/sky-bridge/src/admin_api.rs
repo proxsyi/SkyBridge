@@ -333,6 +333,11 @@ async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Op
     }
     let t0 = Instant::now();
     if trimmed == sky_bridge_agent_server::CODEX_LOCAL {
+        match sky_bridge_agent_server::codex_usage_limited().await {
+            Ok(true) => return (false, None, Some(sky_bridge_protocol::LIMIT_MESSAGE.to_owned())),
+            Ok(false) => return (true, None, None),
+            Err(_) => {} // Usage discovery is optional. Check login independently below.
+        }
         // Status is polled by the menu. Do not launch a process per refresh.
         static CHECK: tokio::sync::Mutex<Option<(Instant, bool)>> = tokio::sync::Mutex::const_new(None);
         let mut check = CHECK.lock().await;
@@ -344,7 +349,9 @@ async fn probe_upstream_health(client: &reqwest::Client, url: &str) -> (bool, Op
                 ok
             }
         };
-        return (ok, None, (!ok).then(|| "Check Codex installation and ChatGPT sign-in".into()));
+        let detail = if ok { "Signed in; usage status unavailable" }
+            else { "Check Codex installation and ChatGPT sign-in" };
+        return (ok, None, Some(detail.into()));
     }
     if let Some(profile) = crate::profile_adapter::Profile::parse(trimmed) {
         return match profile.verify().await {

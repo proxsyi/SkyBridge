@@ -3,7 +3,7 @@ pub mod config;
 pub mod cua_client;
 mod native_codex;
 pub const CODEX_LOCAL: &str = "codex://local";
-pub use native_codex::probe as probe_codex;
+pub use native_codex::{probe as probe_codex, usage_limited as codex_usage_limited};
 pub mod deepseek_client;
 mod guardian;
 pub mod local_speech;
@@ -1560,6 +1560,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn webrtc_e2e_cold_typed_initial_input_triggers_inspect_and_completes() {
+        capture_logs();
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -1610,7 +1611,8 @@ mod tests {
             guardian: None,
             frame_settle_threshold: DEFAULT_FRAME_SETTLE_THRESHOLD,
             max_settle_ms: DEFAULT_MAX_SETTLE_MS,
-            fresh_frame_timeout_ms: 250,
+            // Leave a loaded machine time to answer the inspect after the click.
+            fresh_frame_timeout_ms: 5_000,
             sliding_window_images: DEFAULT_SLIDING_WINDOW_IMAGES,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             max_cua_turns: DEFAULT_MAX_CUA_TURNS,
@@ -1652,55 +1654,59 @@ mod tests {
             panic!("closed before inspect");
         }).await.unwrap();
         assert_eq!(first_inspect, None, "cannot reference an unseen picture");
-        let mut last_inspect_count = 0usize;
-        let mut task_done = false;
-        for step in 0..60 {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            let inspect_count = executor
-                .updates
-                .lock()
-                .await
-                .iter()
-                .filter(|(_, u)| {
-                    matches!(
-                        u,
-                        CommandUpdate::Ready {
-                            command: sky_bridge_protocol::CommandPayload::Inspect {},
-                            ..
-                        }
-                    )
-                })
-                .count();
-            if inspect_count > last_inspect_count {
-                last_inspect_count = inspect_count;
-                let rgb = vec![(100 + (step % 20)) as u8; 1024 * 664 * 3];
-                sim.send_video_frame_rgb24(1024, 664, &rgb, None)
-                    .await
-                    .unwrap();
-            }
+        // Send exactly one new frame per inspect, and none otherwise.
+        let mut sent = Vec::<i64>::new();
+        let ends = tokio::time::timeout(Duration::from_secs(20), async {
             let mut rx = sim.server_events_rx.lock().await;
-            while let Ok(ev) = rx.try_recv() {
-                if let ServerWireEvent::MemoryUpdate {
-                    update: Some(m), ..
-                } = ev
-                {
-                    if m.upsert_tasks.iter().any(|t| t.state == TaskState::Done) {
-                        task_done = true;
+            let mut inspects = vec![first_inspect];
+            let done = 'task: loop {
+                for seen in inspects.drain(..) {
+                    let rgb = vec![100 + (sent.len() % 20) as u8; 1024 * 664 * 3];
+                    let capture = sim
+                        .send_video_frame_rgb24(1024, 664, &rgb, None)
+                        .await
+                        .unwrap();
+                    if let Some(seen) = seen {
+                        assert!(sent.contains(&seen), "inspect references an unknown picture");
+                        assert!(capture > seen, "inspect must be answered with a newer picture");
                     }
+                    sent.push(capture);
                 }
+                match rx.recv().await.expect("closed without task completion") {
+                    ServerWireEvent::ComputerCommands { updates, .. } => {
+                        for update in updates {
+                            if let CommandUpdate::Ready {
+                                command: sky_bridge_protocol::CommandPayload::Inspect {},
+                                input_video_capture_ntp_ms, ..
+                            } = update {
+                                inspects.push(input_video_capture_ntp_ms);
+                            }
+                        }
+                    }
+                    ServerWireEvent::MemoryUpdate { update: Some(update), .. } => {
+                        for task in update.upsert_tasks {
+                            if task.state == TaskState::Done {
+                                break 'task task;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            assert_eq!(done.reason, None, "cold typed task failed");
+            // The end is logged just after the app hears that the task is done.
+            loop {
+                let ends = task_ends(&lifecycle_events(sim.session_id()), done.id);
+                if !ends.is_empty() {
+                    break ends;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            if task_done {
-                break;
-            }
-        }
-        assert!(
-            last_inspect_count >= 1,
-            "server must emit computer.inspect when cold typed-only session has not streamed video yet"
-        );
-        assert!(
-            task_done,
-            "cold typed-only session with lazy computer.inspect video must complete cleanly"
-        );
+        })
+        .await
+        .expect("cold typed-only session must complete before the deadline");
+        assert_eq!(ends, ["cua_task_completed model_finished"]);
+        assert!(sent.len() >= 2, "the finish needs a picture taken after the click");
         assert_eq!(executor.clicks.lock().unwrap().len(), 1);
         assert_eq!(executor.clicks.lock().unwrap()[0].1, Point { x: 320, y: 640 });
         let _ = sim.close().await;

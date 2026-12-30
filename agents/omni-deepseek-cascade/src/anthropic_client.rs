@@ -193,6 +193,7 @@ impl AnthropicCuaClient {
                     telemetry,
                 });
             };
+            crate::cua_client::check_quota(&err_body)?;
             let error = format!(
                 "Anthropic CUA HTTP {} error: {}",
                 status.as_u16(),
@@ -375,6 +376,7 @@ where
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in Anthropic SSE stream")?;
     let event_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    anyhow::ensure!(!crate::cua_client::exhausted(&payload["error"]), crate::cua_client::LIMIT);
     if event_type == "error"
         || [&payload, &payload["message"], &payload["content_block"], &payload["delta"]]
             .iter()

@@ -774,6 +774,10 @@ impl Session {
 
     fn event(&mut self, text: &str) -> Result<(), Failure> {
         let event: Value = serde_json::from_str(text).map_err(|_| MALFORMED)?;
+        let rejection = if [&event["error"], &event["response"]["error"],
+            &event["response"]["status_details"]["error"]].into_iter().any(crate::cua_client::exhausted) {
+            crate::cua_client::LIMIT
+        } else { REJECTED };
         match event["type"].as_str() {
             Some("response.created") => {
                 let response = &event["response"];
@@ -787,7 +791,7 @@ impl Session {
                 {
                     // Bind first so the cancellation targets only this response.
                     let tag = response["metadata"]["turn"].as_str().ok_or(MALFORMED)?;
-                    return self.fail(tag, REJECTED);
+                    return self.fail(tag, rejection);
                 }
                 Ok(())
             }
@@ -812,7 +816,7 @@ impl Session {
                 let entry = self.active.get_mut(&tag).ok_or(AMBIGUOUS)?;
                 if entry.events.is_none() { return Ok(()); }
                 if refused {
-                    return self.fail(&tag, REJECTED);
+                    return self.fail(&tag, rejection);
                 }
                 let ends = kind == "response.output_text.done";
                 let field = if ends { "text" } else { "delta" };
@@ -866,8 +870,8 @@ impl Session {
                         final_item.and_then(valid_id) != Some(item)
                             && event["response"]["status"] == "completed"
                     });
-                    if rejected(&event) || rejected(&event["response"]) {
-                        let _ = entry.shared.failure.set(REJECTED);
+                    if rejection != REJECTED || rejected(&event) || rejected(&event["response"]) {
+                        let _ = entry.shared.failure.set(rejection);
                     } else if mismatched {
                         let _ = entry.shared.failure.set(MALFORMED);
                     } else if !entry.offer(text.len(), event) {
@@ -888,7 +892,7 @@ impl Session {
                 }
                 Ok(())
             }
-            Some("error") => self.provider_error(&event["error"]["event_id"]),
+            Some("error") => self.provider_error(&event["error"]["event_id"], rejection),
             Some(_) => Ok(()),
             None => Err(MALFORMED),
         }
@@ -923,9 +927,9 @@ impl Session {
         Ok(())
     }
 
-    fn provider_error(&mut self, event_id: &Value) -> Result<(), Failure> {
+    fn provider_error(&mut self, event_id: &Value, rejection: Failure) -> Result<(), Failure> {
         // Without a request to blame, no active response can be trusted.
-        let event_id = event_id.as_str().ok_or(REJECTED)?;
+        let event_id = event_id.as_str().ok_or(rejection)?;
         // A cancel can lose the race with completion. Ignore only exact IDs
         // issued on this socket, not arbitrary errors sharing the prefix.
         if let Some(suffix) = event_id.strip_prefix(CANCEL_PREFIX) {
@@ -954,9 +958,9 @@ impl Session {
         }
         let entry = self.active.get(event_id).ok_or(REJECTED)?;
         if entry.response_id.is_some() {
-            return self.fail(event_id, REJECTED);
+            return self.fail(event_id, rejection);
         }
-        let _ = entry.shared.failure.set(REJECTED);
+        let _ = entry.shared.failure.set(rejection);
         self.active.remove(event_id);
         Ok(())
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report model limits to Skydive and direct users to switch models in SkyBridge Settings.
+
 - Hand browser navigation back to the user for Return instead of silently stopping at the address bar.
 
 - Keep spoken requests from waiting on cancelled drafts or thread cleanup, and refresh stale screen input before sending.
