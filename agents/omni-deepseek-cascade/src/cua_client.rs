@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -110,12 +111,20 @@ impl CuaClient {
         self
     }
 
-    pub fn model(&self) -> &str {
+    /// Fixes the native model settings for one turn, so its trace names what ran.
+    pub(crate) fn for_turn(&self) -> Self {
         match self {
-            Self::Codex(..) => "codex-default",
-            Self::OpenAiCompat(c) => c.model(),
-            Self::Anthropic(c) => c.model(),
-            Self::Realtime(c) => c.model(),
+            Self::Codex(native, floor) => Self::Codex(native.pinned(), floor.clone()),
+            other => other.clone(),
+        }
+    }
+
+    pub fn model(&self) -> Cow<'_, str> {
+        match self {
+            Self::Codex(native, _) => native.model_id().into(),
+            Self::OpenAiCompat(c) => c.model().into(),
+            Self::Anthropic(c) => c.model().into(),
+            Self::Realtime(c) => c.model().into(),
         }
     }
 
@@ -148,7 +157,11 @@ impl CuaClient {
     ) -> Value {
         match self {
             Self::OpenAiCompat(c) => c.build_request_body_with_thinking(messages, enable_thinking),
-            Self::Codex(..) => json!({"transport":"codex", "messages":messages}),
+            Self::Codex(native, _) => {
+                let mut body = json!({"transport":"codex", "messages":messages});
+                native.describe(&mut body);
+                body
+            }
             Self::Anthropic(c) => c.build_request_body(messages),
             Self::Realtime(_) => crate::realtime_wire::request(messages, "trace").unwrap_or(Value::Null),
         }
@@ -1601,6 +1614,30 @@ pub fn sanitize_host_session_context(ctx: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_turns_report_the_settings_they_were_pinned_to() {
+        let settings = crate::SharedCodexSettings::default();
+        let client = CuaClient::Codex(crate::native_codex::NativeCodex::with_settings(settings.clone()), None);
+        let plain = json!({"transport": "codex", "messages": []});
+        assert_eq!(client.model(), "codex-default");
+        assert_eq!(client.build_request_body_with_thinking(vec![], false), plain);
+
+        *settings.write().unwrap() = serde_json::from_value(json!({
+            "model": "alpha", "per_model": {"alpha": {"effort": "low", "fast": true}},
+        })).unwrap();
+        let turn = client.for_turn();
+        *settings.write().unwrap() = Default::default();
+        assert_eq!(client.model(), "codex-default");
+        // The guarded clone that runs the turn keeps what the trace recorded.
+        for pinned in [turn.with_frame_floor(std::sync::Arc::new(|| None)), turn] {
+            assert_eq!(pinned.model(), "alpha");
+            assert_eq!(pinned.build_request_body_with_thinking(vec![], false), json!({
+                "transport": "codex", "messages": [],
+                "model": "alpha", "effort": "low", "serviceTier": "priority",
+            }));
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires explicit synthetic inference consent"]

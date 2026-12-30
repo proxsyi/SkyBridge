@@ -147,13 +147,21 @@ pub fn notice(config: &AgentServerConfig) -> String {
 
 /// Returns the report, and whether the model answers, sees images and gives valid commands.
 pub async fn check_model(config: &AgentServerConfig) -> Result<(String, bool)> {
-    let check = check_model_with_capabilities(config).await?;
+    let check = check_model_with_capabilities(config, Default::default()).await?;
     Ok((check.report, check.passed))
 }
 
 /// Return both representations of one explicit check, without a second request.
-pub async fn check_model_with_capabilities(config: &AgentServerConfig) -> Result<ModelCheck> {
-    let client = CuaClient::new(config)?;
+/// Only the native backend uses `codex`.
+pub async fn check_model_with_capabilities(
+    config: &AgentServerConfig,
+    codex: crate::CodexSettings,
+) -> Result<ModelCheck> {
+    let mut client = CuaClient::new(config)?;
+    if let CuaClient::Codex(native, _) = &mut client {
+        let settings = std::sync::Arc::new(std::sync::RwLock::new(codex));
+        *native = crate::native_codex::NativeCodex::with_settings(settings);
+    }
     let number = (10_000 + uuid::Uuid::new_v4().as_u128() % 90_000).to_string();
     let frame = test_image(&number, config.jpeg_quality)?;
 

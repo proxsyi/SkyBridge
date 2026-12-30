@@ -8,6 +8,7 @@
 //! line for each `e`: `{"id": 1, "text": "..."}`. It sends `{"ready": true}` once it has loaded.
 //! Before that answer it may send any number of `{"id": 1, "preview": "..."}` lines. Each holds the
 //! full transcript so far, replaces the one before it, and is never an instruction.
+//! `{"id": 1, "blocked": true}` answers `e` when the playback guard discarded the speech.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -46,13 +47,28 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FAILURES: u32 = 3;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
+/// Consecutive empty results before the helper is replaced, once until words are recognized.
+const MAX_EMPTY_FINALS: u32 = 2;
+/// A loaded helper is released after this long without any audio. New audio starts another.
+const HELPER_IDLE: Duration = Duration::from_secs(60);
+
+const NOT_HEARD: &str = "No final transcript. Check the microphone or type your request.";
+const RESTARTING: &str =
+    "No final transcript. Restarting speech recognition.";
+const STILL_NOT_HEARD: &str =
+    "Still no words recognized. Check the microphone and speech language, or type your request.";
+const TOO_LATE: &str = "Speech recognition took too long. Check for any earlier actions.";
+const HELPER_STOPPED: &str = "Speech recognition stopped responding. Check for any earlier actions.";
+const SPEECH_OFF: &str =
+    "Speech recognition is off for this session. Typed requests still work.";
+const BLOCKED: &str = "Speech was ignored because this Mac may be playing audio.";
 
 enum Command {
     /// Samples, arrival time and the run active at capture, not at decode.
     Audio(Vec<i16>, Instant, u64),
     /// Drop speech that has not become an instruction yet.
     Discard,
-    Gap(Instant),
+    Gap(Instant, Option<u64>),
     Shutdown,
 }
 
@@ -89,12 +105,12 @@ impl SpeechInbox {
                 None
             }
             Command::Shutdown => Some(Command::Shutdown),
-            Command::Audio(_, at, _) => Some(Command::Gap(at)),
+            Command::Audio(_, at, epoch) => Some(Command::Gap(at, Some(epoch))),
             // A cancellation that removes queued speech must also suppress its tail.
             Command::Discard
-                if !q.audio.is_empty() || matches!(q.control, Some(Command::Gap(_))) =>
+                if !q.audio.is_empty() || matches!(q.control, Some(Command::Gap(..))) =>
             {
-                Some(Command::Gap(Instant::now()))
+                Some(Command::Gap(Instant::now(), None))
             }
             other => Some(other),
         };
@@ -146,6 +162,10 @@ pub(crate) trait SpokenInstructionHandler: Send + Sync + 'static {
     /// The speaker paused briefly inside `utterance`, which is still in progress.
     /// Return false to check again while quiet audio continues. The final covers all speech.
     async fn on_natural_pause(&self, _utterance: u32, _epoch: u64) -> bool { true }
+
+    /// Finished speech produced no instruction. `message` is for the user and never holds a
+    /// transcript. `epoch` is that of the lost speech, or `None` if the whole session is affected.
+    async fn on_unheard(&self, _epoch: Option<u64>, _message: &'static str) {}
 }
 
 /// One decoded event from a speech recognizer backend, independent of its wire
@@ -162,6 +182,8 @@ enum RecognizerEvent {
     /// The one verified result for `id`. Only this variant may ever reach
     /// [`SpokenInstructionHandler::on_spoken_instruction`].
     Final { id: u32, text: String },
+    /// `id` was deliberately not recognized, so it has no result.
+    Blocked { id: u32 },
 }
 
 impl From<HelperReply> for RecognizerEvent {
@@ -171,6 +193,7 @@ impl From<HelperReply> for RecognizerEvent {
             HelperReply::Error { error } => RecognizerEvent::Error(error),
             HelperReply::Preview { id, preview } => RecognizerEvent::Partial { id, text: preview },
             HelperReply::Final { id, text } => RecognizerEvent::Final { id, text },
+            HelperReply::Blocked { id, .. } => RecognizerEvent::Blocked { id },
         }
     }
 }
@@ -449,6 +472,7 @@ enum HelperReply {
     // Only the bundled helper's exact final shape is executable. A queued preview
     // can reach us after end_speech has already registered the same id.
     Final { id: u32, text: String },
+    Blocked { id: u32, blocked: bool },
 }
 
 impl HelperReply {
@@ -457,7 +481,9 @@ impl HelperReply {
         if !line.trim_start().starts_with('{') {
             return None;
         }
-        serde_json::from_str(line).ok()
+        serde_json::from_str(line)
+            .ok()
+            .filter(|reply| !matches!(reply, Self::Blocked { blocked: false, .. }))
     }
 }
 
@@ -588,6 +614,11 @@ struct LocalSpeech {
     warned_loading: bool,
     /// When the newest audio arrived, not when it was handled.
     last_audio: Instant,
+    /// Empty results since words were last recognized.
+    empty_finals: u32,
+    /// The helper was already replaced for the current run of empty results.
+    replaced: bool,
+    blocked_reported: bool,
 }
 
 impl LocalSpeech {
@@ -604,6 +635,52 @@ impl LocalSpeech {
             restart_at: None,
             warned_loading: false,
             last_audio: Instant::now(),
+            empty_finals: 0,
+            replaced: false,
+            blocked_reported: false,
+        }
+    }
+
+    fn helper_ready(&self) -> bool {
+        self.helper.as_ref().is_some_and(|helper| helper.is_ready())
+    }
+
+    /// The epoch of speech that is in progress, if any.
+    fn speaking_epoch(&self) -> Option<u64> {
+        self.started
+            .filter(|&(id, ..)| id == self.id)
+            .map(|(_, _, epoch)| epoch)
+    }
+
+    /// Counts an empty result and returns what to tell the user. It stops after a few, so steady
+    /// noise cannot flood the app.
+    fn empty_final(&mut self, utterance: u32) -> Option<&'static str> {
+        self.empty_finals = self.empty_finals.saturating_add(1);
+        // Never replace a helper that still holds other speech.
+        let replace = self.empty_finals >= MAX_EMPTY_FINALS
+            && !self.replaced
+            && self.waiting.is_empty()
+            && self.speaking_epoch().is_none();
+        warn!(
+            stage = "local_speech_empty",
+            unix_ms = unix_now_ms(),
+            session_id = %self.session_id,
+            utterance,
+            consecutive = self.empty_finals,
+            replace,
+            "speech produced no words"
+        );
+        if replace {
+            // Dropping it stops the process. The next audio starts another.
+            self.helper = None;
+            self.replaced = true;
+            self.warned_loading = false;
+            return Some(RESTARTING);
+        }
+        match self.empty_finals {
+            1..=MAX_EMPTY_FINALS => Some(NOT_HEARD),
+            3 => Some(STILL_NOT_HEARD),
+            _ => None,
         }
     }
 
@@ -715,6 +792,9 @@ impl LocalSpeech {
                     if let Some(handler) = previews {
                         handler.on_preview_discard(None).await;
                     }
+                    if let Some(handler) = previews {
+                        handler.on_unheard(Some(epoch), "Speech was too long for one instruction.").await;
+                    }
                     warn!("ignored speech that was too long to be one instruction");
                     self.send_discard_current().await;
                     self.id += 1;
@@ -795,7 +875,7 @@ impl LocalSpeech {
     async fn deliver_event(&mut self, event: RecognizerEvent, handler: &dyn SpokenInstructionHandler) {
         let failed = matches!(event, RecognizerEvent::Error(_));
         let final_id = match &event {
-            RecognizerEvent::Final { id, .. } => Some(*id),
+            RecognizerEvent::Final { id, .. } | RecognizerEvent::Blocked { id } => Some(*id),
             _ => None,
         };
         // Accepting a final removes its entry.
@@ -811,6 +891,12 @@ impl LocalSpeech {
             }
             SpeechOutcome::Preview { utterance, epoch, text } => {
                 handler.on_partial_preview(utterance, epoch, &text).await;
+            }
+            SpeechOutcome::Unheard { epoch, message } => {
+                if final_id.is_some() {
+                    handler.on_preview_discard(final_id).await;
+                }
+                handler.on_unheard(Some(epoch), message).await;
             }
             SpeechOutcome::None if failed || final_id.is_some() => {
                 handler.on_preview_discard(final_id).await;
@@ -831,11 +917,33 @@ impl LocalSpeech {
                 SpeechOutcome::None
             }
             RecognizerEvent::Ready(ready) => {
-                if ready {
-                    self.waiting
-                        .retain(|waiting| waiting.ended.elapsed() <= MAX_RESULT_AGE);
+                if !ready {
+                    return SpeechOutcome::None;
                 }
-                SpeechOutcome::None
+                let expired = |waiting: &Waiting| waiting.ended.elapsed() > MAX_RESULT_AGE;
+                let lost = self.waiting.iter().rev().find(|w| expired(w)).map(|w| w.epoch);
+                self.waiting.retain(|waiting| !expired(waiting));
+                lost.map_or(SpeechOutcome::None, |epoch| SpeechOutcome::Unheard {
+                    epoch,
+                    message: TOO_LATE,
+                })
+            }
+            RecognizerEvent::Blocked { id } => {
+                let Some(index) = self.waiting.iter().position(|waiting| waiting.id == id) else {
+                    return SpeechOutcome::None;
+                };
+                let Waiting { epoch, .. } = self.waiting.remove(index).unwrap();
+                info!(
+                    stage = "local_speech_blocked",
+                    unix_ms = unix_now_ms(),
+                    session_id = %self.session_id,
+                    utterance = id,
+                    "the playback guard ignored speech"
+                );
+                if std::mem::replace(&mut self.blocked_reported, true) {
+                    return SpeechOutcome::None;
+                }
+                SpeechOutcome::Unheard { epoch, message: BLOCKED }
             }
             RecognizerEvent::Partial { id, text } => {
                 // Only a preview for speech in progress or still actually waiting on
@@ -880,17 +988,24 @@ impl LocalSpeech {
                 };
                 let Waiting { ended, epoch, .. } = self.waiting.remove(index).unwrap();
                 let text = text.trim().to_owned();
-                self.failures = 0;
+                if !text.is_empty() {
+                    // Only words prove that the helper works.
+                    self.failures = 0;
+                    self.empty_finals = 0;
+                    self.replaced = false;
+                }
                 let elapsed = ended.elapsed();
                 if elapsed > MAX_RESULT_AGE {
                     warn!(
                         elapsed_ms = elapsed.as_millis() as u64,
                         "ignored a late speech result"
                     );
-                    return SpeechOutcome::None;
+                    return SpeechOutcome::Unheard { epoch, message: TOO_LATE };
                 }
                 if text.is_empty() {
-                    return SpeechOutcome::None;
+                    return self.empty_final(id).map_or(SpeechOutcome::None, |message| {
+                        SpeechOutcome::Unheard { epoch, message }
+                    });
                 }
                 info!(
                     stage = "local_speech_final",
@@ -919,6 +1034,8 @@ enum SpeechOutcome {
     Preview { utterance: u32, epoch: u64, text: String },
     /// The single verified final result; forward to the instruction handler.
     Instruction { utterance: u32, epoch: u64, text: String },
+    /// Finished speech was lost. Tell the user, but never act on it.
+    Unheard { epoch: u64, message: &'static str },
 }
 
 #[cfg(test)]
@@ -938,25 +1055,44 @@ async fn run_local_speech(
     let mut speech = LocalSpeech::new(session_id, path);
     // Start early so the first instruction does not wait for the recognizer to load.
     speech.ensure_helper();
+    drive(speech, handler, commands).await;
+}
+
+async fn drive(
+    mut speech: LocalSpeech,
+    handler: Arc<dyn SpokenInstructionHandler>,
+    commands: Arc<SpeechInbox>,
+) {
     loop {
         let speaking = speech.segmenter.speaking;
         let failures = speech.failures;
+        let ready = speech.helper_ready();
+        let asked = speech.waiting.front().filter(|_| ready).map(|w| w.asked);
+        let idle = speech.last_audio + HELPER_IDLE;
+        // What a helper failure below would lose.
+        let mut lost = speech.waiting.back().map(|w| w.epoch).or(speech.speaking_epoch());
         let gap = speech.last_audio + AUDIO_GAP;
         tokio::select! {
             // Queued commands first: a cancel must win over an older result, and queued audio
             // means the speaker has not gone quiet.
             biased;
             command = commands.recv() => match command {
-                Command::Audio(samples, queued, epoch) => speech.audio(&samples, queued, epoch, Some(handler.as_ref())).await,
+                Command::Audio(samples, queued, epoch) => {
+                    lost = lost.or(Some(epoch));
+                    speech.audio(&samples, queued, epoch, Some(handler.as_ref())).await;
+                }
                 // Void previews first: telling the helper can block on a full pipe.
                 Command::Discard => {
                     handler.on_preview_discard(None).await;
                     speech.discard().await;
                 }
                 // The inbox turns a discard into a gap when audio was still queued.
-                Command::Gap(at) => {
+                Command::Gap(at, overflow) => {
                     handler.on_preview_discard(None).await;
                     speech.gap(at).await;
+                    if let Some(epoch) = overflow {
+                        handler.on_unheard(Some(epoch), "Speech input fell behind. Audio was discarded.").await;
+                    }
                 }
                 Command::Shutdown => break,
             },
@@ -968,10 +1104,24 @@ async fn run_local_speech(
                 speech.segmenter.reset();
                 speech.end_speech().await;
             }
+            // The client may send no more audio, so a stuck helper needs its own timer.
+            _ = tokio::time::sleep_until(asked.unwrap_or(idle) + REPLY_TIMEOUT), if asked.is_some() => {
+                speech.helper_failed("the helper stopped answering");
+            }
+            // A session left open after a reconnect must not keep a loaded recognizer.
+            _ = tokio::time::sleep_until(idle), if ready && asked.is_none() => {
+                info!(session_id = %speech.session_id, "released the idle speech helper");
+                speech.helper = None;
+            }
         }
         // Any branch can lose the helper; only a final lowers the count.
         if speech.failures > failures {
             handler.on_preview_discard(None).await;
+            if speech.failures >= MAX_FAILURES {
+                handler.on_unheard(None, SPEECH_OFF).await;
+            } else if lost.is_some() {
+                handler.on_unheard(lost, HELPER_STOPPED).await;
+            }
         }
     }
 }
@@ -1012,6 +1162,9 @@ mod tests {
             restart_at: None,
             warned_loading: false,
             last_audio: now,
+            empty_finals: 0,
+            replaced: false,
+            blocked_reported: false,
         };
         let mut receive = |line: &str| {
             HelperReply::parse(line)
@@ -1056,6 +1209,9 @@ mod tests {
             restart_at: None,
             warned_loading: false,
             last_audio: now,
+            empty_finals: 0,
+            replaced: false,
+            blocked_reported: false,
         };
         assert_eq!(
             speech.accept_event(RecognizerEvent::Partial {
@@ -1117,6 +1273,9 @@ mod tests {
             restart_at: None,
             warned_loading: false,
             last_audio: now,
+            empty_finals: 0,
+            replaced: false,
+            blocked_reported: false,
         };
         // Sanity: previews work for the live pending utterance, so the later
         // `None`s below prove staleness/discard rejection, not an absent feature.
@@ -1331,10 +1490,108 @@ mod tests {
     struct RecordingHandler {
         pauses: std::sync::Mutex<Vec<(u32, u64)>>,
         finals: std::sync::Mutex<Vec<(u32, u64, String)>>,
+        unheard: std::sync::Mutex<Vec<(Option<u64>, &'static str)>>,
+    }
+
+    /// Finishes one utterance and delivers `text` as its final.
+    async fn say(speech: &mut LocalSpeech, handler: &RecordingHandler, text: &str) {
+        let id = speech.id;
+        speech.speech_started(7);
+        speech.end_speech().await;
+        let event = RecognizerEvent::Final { id, text: text.into() };
+        speech.deliver_event(event, handler).await;
+    }
+
+    #[tokio::test]
+    async fn repeated_empty_finals_are_reported_and_replace_the_helper_once() {
+        let handler = RecordingHandler::default();
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        let mut replaced = Vec::new();
+        for text in ["", " ", "", "", "hello", "", ""] {
+            speech.helper = Some(Box::new(RecordingRecognizer(Default::default())));
+            say(&mut speech, &handler, text).await;
+            replaced.push(speech.helper.is_none());
+        }
+        assert_eq!(replaced, [false, true, false, false, false, false, true]);
+        assert_eq!(speech.failures, 0, "a replacement is not a crash");
+        assert_eq!(
+            *handler.unheard.lock().unwrap(),
+            [NOT_HEARD, RESTARTING, STILL_NOT_HEARD, NOT_HEARD, RESTARTING].map(|m| (Some(7), m))
+        );
+        assert_eq!(*handler.finals.lock().unwrap(), [(5, 7, "hello".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn empty_finals_never_replace_a_helper_that_is_still_needed() {
+        let handler = RecordingHandler::default();
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.helper = Some(Box::new(RecordingRecognizer(Default::default())));
+        for _ in 0..2 {
+            speech.speech_started(7);
+            speech.end_speech().await;
+        }
+        speech.speech_started(7);
+        for id in [1, 2] {
+            let event = RecognizerEvent::Final { id, text: String::new() };
+            speech.deliver_event(event, &handler).await;
+        }
+        assert!(speech.helper.is_some(), "the third utterance is in progress");
+        // A cancelled utterance is neither counted nor reported.
+        speech.discard().await;
+        let event = RecognizerEvent::Final { id: 3, text: String::new() };
+        speech.deliver_event(event, &handler).await;
+        assert_eq!(speech.empty_finals, 2);
+        assert_eq!(handler.unheard.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn blocked_speech_is_explained_once_and_is_not_an_empty_result() {
+        let handler = RecordingHandler::default();
+        let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+        speech.helper = Some(Box::new(RecordingRecognizer(Default::default())));
+        for id in 1..=3 {
+            speech.speech_started(7);
+            speech.end_speech().await;
+            let line = format!(r#"{{"id":{id},"blocked":true}}"#);
+            let event = HelperReply::parse(&line).unwrap().into();
+            speech.deliver_event(event, &handler).await;
+        }
+        assert!(speech.helper.is_some() && speech.waiting.is_empty());
+        assert_eq!(speech.empty_finals, 0);
+        assert_eq!(*handler.unheard.lock().unwrap(), [(Some(7), BLOCKED)]);
+        assert!(HelperReply::parse(r#"{"id":1,"blocked":false}"#).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_cannot_hide_a_stuck_helper_or_keep_an_idle_one() {
+        for (stuck, wait) in [(true, REPLY_TIMEOUT), (false, HELPER_IDLE)] {
+            // The recognizer holds the other reference for as long as it lives.
+            let alive = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let handler = Arc::new(RecordingHandler::default());
+            let commands = Arc::new(SpeechInbox::default());
+            let mut speech = LocalSpeech::new("test".into(), PathBuf::new());
+            speech.helper = Some(Box::new(RecordingRecognizer(alive.clone())));
+            if stuck {
+                speech.speech_started(7);
+                speech.end_speech().await;
+            }
+            let task = tokio::spawn(drive(speech, handler.clone(), commands.clone()));
+            tokio::time::sleep(wait - Duration::from_secs(1)).await;
+            assert_eq!(Arc::strong_count(&alive), 2);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(Arc::strong_count(&alive), 1);
+            let expected: &[_] = if stuck { &[(Some(7), HELPER_STOPPED)] } else { &[] };
+            assert_eq!(*handler.unheard.lock().unwrap(), expected);
+            commands.send(Command::Shutdown);
+            task.await.unwrap();
+        }
     }
 
     #[async_trait]
     impl SpokenInstructionHandler for RecordingHandler {
+        async fn on_unheard(&self, epoch: Option<u64>, message: &'static str) {
+            self.unheard.lock().unwrap().push((epoch, message));
+        }
         async fn on_spoken_instruction(&self, utterance: u32, epoch: u64, _: Instant, text: String) {
             self.finals.lock().unwrap().push((utterance, epoch, text));
         }
@@ -1386,7 +1643,7 @@ mod tests {
         for _ in 0..=MAX_CHUNKS {
             client.push_audio_pcm16k_mono(vec![900; FRAME], 0);
         }
-        let Command::Gap(at) = commands.recv().await else {
+        let Command::Gap(at, Some(0)) = commands.recv().await else {
             panic!("stale audio survived overflow")
         };
         assert!(commands.queue.lock().unwrap().audio.is_empty());
@@ -1409,7 +1666,7 @@ mod tests {
         inbox.send(Command::Audio(vec![0; MAX_SAMPLES], Instant::now(), 0));
         assert_eq!(inbox.queue.lock().unwrap().samples, MAX_SAMPLES);
         inbox.send(Command::Audio(vec![1], Instant::now(), 0));
-        assert!(matches!(inbox.recv().await, Command::Gap(_)));
+        assert!(matches!(inbox.recv().await, Command::Gap(_, Some(0))));
         assert_eq!(inbox.queue.lock().unwrap().samples, 0);
     }
 

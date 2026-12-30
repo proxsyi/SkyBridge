@@ -263,6 +263,24 @@ pub struct CapabilityCheckRecord {
     pub capabilities: model_check::ProviderCapabilities,
     #[serde(skip)]
     generation: std::sync::Weak<crate::profile_adapter::Generation>,
+    /// The native settings the check ran with. `None` on other backends.
+    #[serde(skip)]
+    codex: Option<CodexSettings>,
+}
+
+impl CapabilityCheckRecord {
+    /// URL equality alone misses A -> B -> A, and native settings change without a switch.
+    fn is_current(&self, target: &DynamicUpstreamTarget) -> bool {
+        self.upstream_url == target.upstream_url
+            && self.generation.ptr_eq(&Arc::downgrade(&target.generation))
+            && self.codex == selected_codex(target)
+    }
+}
+
+/// The selected native model and its controls. `None` on other backends, which ignore them.
+fn selected_codex(target: &DynamicUpstreamTarget) -> Option<CodexSettings> {
+    (target.upstream_url == sky_bridge_agent_server::CODEX_LOCAL)
+        .then(|| target.codex.read().unwrap().active())
 }
 
 /// The configured custom model profile to check, or a plain reason there is none:
@@ -1069,14 +1087,15 @@ async fn handle_set_codex_model(
 async fn handle_capabilities_status(
     State(state): State<Arc<BridgeControlState>>,
 ) -> impl IntoResponse {
-    // Snapshot cache and route together. URL equality alone misses A -> B -> A.
+    // Snapshot cache and route together.
     let cache = state.capability_check.lock().await;
     let target = state.target.read().unwrap();
+    let codex = selected_codex(&target);
     let subject = configured_capability_subject(target.mode, &target.upstream_url);
     let (model, reason, configured) = match subject {
         Ok(profile) => match profile.agent_config(None, None) {
             Ok(cfg) => (
-                Some(cfg.cua_model.clone()),
+                Some(codex.as_ref().map_or(cfg.cua_model.as_str(), |c| c.model_id()).to_owned()),
                 None,
                 Some(model_check::ProviderCapabilities::for_config(&cfg)),
             ),
@@ -1085,9 +1104,7 @@ async fn handle_capabilities_status(
         Err(reason) => (None, Some(reason.to_owned()), None),
     };
     let last_check = cache.as_ref().filter(|record| {
-        model.as_ref() == Some(&record.model)
-            && record.upstream_url == target.upstream_url
-            && record.generation.ptr_eq(&Arc::downgrade(&target.generation))
+        model.as_ref() == Some(&record.model) && record.is_current(&target)
     });
     let capabilities = last_check.map(|record| record.capabilities).or(configured);
     Json(json!({
@@ -1105,9 +1122,9 @@ async fn handle_capabilities_status(
 /// `model_check::check_model_with_capabilities`. Fails closed with a clear
 /// reason for official passthrough or a custom upstream with no known model.
 async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>) -> Response {
-    let (mode, upstream_url, generation) = {
+    let (mode, upstream_url, generation, codex) = {
         let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone(), g.generation.clone())
+        (g.mode, g.upstream_url.clone(), g.generation.clone(), selected_codex(&g))
     };
     let profile = match configured_capability_subject(mode, &upstream_url) {
         Ok(profile) => profile,
@@ -1132,8 +1149,9 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
                 .into_response();
         }
     };
-    let model = config.cua_model.clone();
-    let check = match model_check::check_model_with_capabilities(&config).await {
+    let model = codex.as_ref().map_or(config.cua_model.as_str(), |c| c.model_id()).to_owned();
+    let settings = codex.clone().unwrap_or_default();
+    let check = match model_check::check_model_with_capabilities(&config, settings).await {
         Ok(result) => result,
         Err(err) => {
             return (
@@ -1151,10 +1169,11 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
         report: check.report,
         capabilities: check.capabilities,
         generation: Arc::downgrade(&generation),
+        codex,
     };
     let mut cache = state.capability_check.lock().await;
     let target = state.target.read().unwrap();
-    if !Arc::ptr_eq(&generation, &target.generation) {
+    if !record.is_current(&target) {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Profile changed during the model check." })),
@@ -1482,6 +1501,51 @@ mod tests {
         saved.save(&path).unwrap();
         assert_eq!(PersistedBridgeConfig::load_or_default(&path).upstream_url, local);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capability_verdicts_belong_to_the_selected_native_settings() {
+        let settings = |value: Value| serde_json::from_value::<CodexSettings>(value).unwrap();
+        let record = |target: &DynamicUpstreamTarget| CapabilityCheckRecord {
+            checked_at_unix_ms: 0,
+            model: String::new(),
+            upstream_url: target.upstream_url.clone(),
+            passed: true,
+            report: String::new(),
+            capabilities: model_check::ProviderCapabilities::configured(
+                sky_bridge_agent_server::providers::ProviderId::OpenAiCompatible,
+            ),
+            generation: Arc::downgrade(&target.generation),
+            codex: selected_codex(target),
+        };
+        let native = DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, "codex://local".into());
+        let default = record(&native);
+        assert!(default.is_current(&native));
+
+        *native.codex.write().unwrap() = settings(json!({"model": "alpha"}));
+        assert!(!default.is_current(&native));
+        let alpha = record(&native);
+        assert_eq!(alpha.codex.as_ref().unwrap().model_id(), "alpha");
+
+        // Saved controls for another model do not matter. The selected model's do.
+        *native.codex.write().unwrap() =
+            settings(json!({"model": "alpha", "per_model": {"alpha": {}, "beta": {"fast": true}}}));
+        assert!(alpha.is_current(&native));
+        for changed in [
+            json!({"model": "alpha", "per_model": {"alpha": {"effort": "low"}}}),
+            json!({"model": "alpha", "per_model": {"alpha": {"fast": true}}}),
+            json!({"model": "beta"}),
+            json!({}),
+        ] {
+            *native.codex.write().unwrap() = settings(changed);
+            assert!(!alpha.is_current(&native));
+        }
+
+        // Other backends ignore these settings.
+        let http = DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, "http://127.0.0.1:9/p/demo/v1".into());
+        let demo = record(&http);
+        *http.codex.write().unwrap() = settings(json!({"model": "alpha"}));
+        assert!(demo.codex.is_none() && demo.is_current(&http));
     }
 
     #[test]

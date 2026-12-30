@@ -147,6 +147,19 @@ impl CodexSettings {
         Ok(())
     }
 
+    /// The selected model, or the name used for the app server's own default.
+    pub fn model_id(&self) -> &str {
+        self.model.as_deref().unwrap_or("codex-default")
+    }
+
+    /// Only what affects a turn: the selected model and its controls.
+    pub fn active(&self) -> Self {
+        let per_model = self.model.iter()
+            .map(|id| (id.clone(), self.per_model.get(id).cloned().unwrap_or_default()))
+            .collect();
+        Self { model: self.model.clone(), per_model }
+    }
+
     fn turn(&self) -> TurnSettings {
         let Some(model) = &self.model else {
             return TurnSettings::default();
@@ -275,6 +288,44 @@ impl Pending {
 impl NativeCodex {
     pub(crate) fn with_settings(settings: SharedCodexSettings) -> Self {
         Self { settings, ..Self::default() }
+    }
+
+    /// Prepare an empty, isolated thread while audio is arriving. No turn or
+    /// transcript is sent. Never compete with a real request for the lane.
+    pub(crate) fn prepare_speech(&self) -> tokio::task::JoinHandle<()> {
+        let lane = self.speech.clone();
+        let settings = self.settings.read().unwrap().turn();
+        tokio::spawn(async move {
+            let ready = timeout(STARTUP, async {
+                let mut session = Session::connect().await?;
+                session.start_thread().await?;
+                session.settings = settings;
+                Ok::<_, anyhow::Error>(session)
+            }).await;
+            if let Ok(Ok(session)) = ready {
+                if let Ok(mut slot) = lane.try_lock() {
+                    if slot.is_none() {
+                        *slot = Some(session);
+                        tracing::debug!(stage = "native_speech_ready", "empty speech thread ready");
+                    }
+                }
+            }
+        })
+    }
+
+    /// The same processes and threads, unaffected by later settings changes.
+    pub(crate) fn pinned(&self) -> Self {
+        let settings = self.settings.read().unwrap().active();
+        Self { settings: Arc::new(RwLock::new(settings)), ..self.clone() }
+    }
+
+    pub(crate) fn model_id(&self) -> String {
+        self.settings.read().unwrap().model_id().to_owned()
+    }
+
+    /// Adds the same overrides that a turn sends.
+    pub(crate) fn describe(&self, body: &mut Value) {
+        self.settings.read().unwrap().turn().apply(body);
     }
 
     /// The same settings with none of this client's processes or threads.

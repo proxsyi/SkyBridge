@@ -53,6 +53,15 @@ struct BridgeStatusResponse: Codable {
         }
     }
 
+    /// Matches the bridge's fixed limit message, which is never shown as is.
+    var usageLimited: Bool {
+        upstream_error == "Your limits have been reached. Switch models in SkyBridge Settings."
+    }
+
+    var unhealthyLabel: String {
+        usageLimited ? "Limit reached" : (keyError ?? "Waiting")
+    }
+
     var customRouteReady: Bool {
         mode == "custom" && system_route_installed && cert_trusted != false && route_watchdog_ready != false
     }
@@ -1116,9 +1125,14 @@ private final class CodexModelsModel: ObservableObject {
     @Published private(set) var settings: CodexModelSettings?
     @Published private(set) var isBusy = false
     @Published private(set) var failure: String?
+    /// Only a successful listing clears this, so saving a choice keeps Retry available.
+    @Published private(set) var listFailure: String?
 
+    /// The chosen model, or the reported default when none is chosen.
     var selected: CodexModelOption? {
-        models.first { $0.id == settings?.model }
+        guard let settings else { return nil }
+        guard let model = settings.model else { return models.first { $0.is_default } }
+        return models.first { $0.id == model }
     }
 
     var controls: CodexModelControls {
@@ -1130,6 +1144,7 @@ private final class CodexModelsModel: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         apply(await Self.request(adminBaseURL: adminBaseURL), fallback: "Could not load models.")
+        listFailure = failure
     }
 
     /// Pass no controls to restore what was last chosen for the model.
@@ -1188,7 +1203,7 @@ private struct CodexModelRow: View {
     @StateObject private var codex = CodexModelsModel()
 
     private var fastHelp: String {
-        guard let selected = codex.selected else { return "Choose a model to use fast mode" }
+        guard let selected = codex.selected else { return "Fast mode needs an available model" }
         guard selected.fast else { return "This model has no fast mode" }
         return codex.controls.fast ? "Fast mode is on" : "Fast mode is off"
     }
@@ -1200,7 +1215,8 @@ private struct CodexModelRow: View {
         let isFast = selected != nil && controls.fast
 
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            // Model names can fill the panel, so effort and fast mode get their own line.
+            VStack(alignment: .leading, spacing: 4) {
                 Picker("Model", selection: Binding(
                     get: { model ?? "" },
                     set: { codex.choose($0.isEmpty ? nil : $0, adminBaseURL: adminBaseURL) }
@@ -1215,49 +1231,53 @@ private struct CodexModelRow: View {
                 }
                 .help("Models available to your ChatGPT sign-in")
 
-                if let selected, !selected.efforts.isEmpty {
-                    Picker("Effort", selection: Binding(
-                        get: { controls.effort ?? "" },
-                        set: { effort in
-                            codex.choose(
-                                selected.id,
-                                controls: CodexModelControls(effort: effort.isEmpty ? nil : effort, fast: isFast),
-                                adminBaseURL: adminBaseURL
-                            )
+                HStack(spacing: 6) {
+                    if let selected, !selected.efforts.isEmpty {
+                        Picker("Effort", selection: Binding(
+                            get: { controls.effort ?? "" },
+                            set: { effort in
+                                // Picking the current value again must not select the default model.
+                                guard effort != controls.effort ?? "" else { return }
+                                codex.choose(
+                                    selected.id,
+                                    controls: CodexModelControls(effort: effort.isEmpty ? nil : effort, fast: isFast),
+                                    adminBaseURL: adminBaseURL
+                                )
+                            }
+                        )) {
+                            Text(selected.default_effort.map { "Default (\($0))" } ?? "Default effort").tag("")
+                            ForEach(selected.efforts, id: \.self) { Text($0.capitalized).tag($0) }
                         }
-                    )) {
-                        Text(selected.default_effort.map { "Default (\($0))" } ?? "Default effort").tag("")
-                        ForEach(selected.efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                        .fixedSize()
+                        .help("Reasoning effort for this model. Higher effort can delay spoken requests.")
                     }
-                    .fixedSize()
-                    .help("Reasoning effort for this model. Higher effort can delay spoken requests.")
-                }
 
-                Button {
-                    guard let selected else { return }
-                    codex.choose(
-                        selected.id,
-                        controls: CodexModelControls(effort: controls.effort, fast: !isFast),
-                        adminBaseURL: adminBaseURL
-                    )
-                } label: {
-                    Image(systemName: isFast ? "bolt.fill" : "bolt")
-                        .foregroundStyle(isFast ? Color.yellow : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(selected?.fast != true)
-                .help(fastHelp)
-                .accessibilityLabel("Fast mode")
-                .accessibilityValue(isFast ? "On" : "Off")
+                    Button {
+                        guard let selected else { return }
+                        codex.choose(
+                            selected.id,
+                            controls: CodexModelControls(effort: controls.effort, fast: !isFast),
+                            adminBaseURL: adminBaseURL
+                        )
+                    } label: {
+                        Image(systemName: isFast ? "bolt.fill" : "bolt")
+                            .foregroundStyle(isFast ? Color.yellow : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selected?.fast != true)
+                    .help(fastHelp)
+                    .accessibilityLabel("Fast mode")
+                    .accessibilityValue(isFast ? "On" : "Off")
 
-                if codex.isBusy { ProgressView().controlSize(.mini) }
+                    if codex.isBusy { ProgressView().controlSize(.mini) }
+                }
             }
             .labelsHidden()
             .pickerStyle(.menu)
             .controlSize(.small)
             .disabled(codex.isBusy)
 
-            if let failure = codex.failure {
+            if let failure = codex.failure ?? codex.listFailure {
                 HStack(spacing: 6) {
                     Text(failure).font(.caption2).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1634,7 +1654,7 @@ struct BridgePopoverView: View {
             if st.upstream_healthy {
                 return st.upstream_rtt_ms.map { String(format: "%.1f ms", $0) } ?? "ON"
             }
-            return st.keyError ?? "Waiting"
+            return st.unhealthyLabel
         }()
         let pillColor: Color = {
             if st.profile_stopped == true { return .red }
@@ -1836,7 +1856,7 @@ struct BridgePopoverView: View {
                                 .frame(width: 6, height: 6)
                             Text(st.upstream_healthy
                                  ? "Server reachable"
-                                 : (st.keyError ?? "Waiting"))
+                                 : st.unhealthyLabel)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(st.upstream_healthy ? .green : .orange)
                         }
@@ -1860,6 +1880,12 @@ struct BridgePopoverView: View {
                     .controlSize(.small)
                     .disabled(vm.isSwitching || (isCustomOn && st.upstream_scheme == "codex"))
                     .help("Uses your signed-in Codex model for speech and shared screen input, without a relay.")
+                }
+                if isCustomOn && st.usageLimited {
+                    Text("Your limits have been reached. Switch models in SkyBridge Settings or wait for the limit to reset.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if isCustomOn && st.upstream_scheme == "codex" {
                     CodexModelRow(adminBaseURL: vm.adminBaseURL)
