@@ -80,6 +80,7 @@ pub struct DeepSeekCuaClient {
     profile_reasoning_off: bool,
     /// Set while OpenRouter says the model cannot run without reasoning.
     reasoning_required: Arc<AtomicBool>,
+    tools_unsupported: Arc<AtomicBool>,
 }
 
 impl DeepSeekCuaClient {
@@ -145,6 +146,7 @@ impl DeepSeekCuaClient {
             vendor,
             profile_reasoning_off,
             reasoning_required: Arc::default(),
+            tools_unsupported: Arc::default(),
         })
     }
 
@@ -303,6 +305,10 @@ impl DeepSeekCuaClient {
         }
 
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
+        if sink.accepts_tools() && !self.tools_unsupported.load(Ordering::Relaxed) {
+            body["tools"] = crate::hybrid::specs(false);
+            body["parallel_tool_calls"] = json!(false);
+        }
         let mut openrouter_reasoning_fallback_used = body["reasoning"]["effort"].is_string();
         let mut window = if self.vendor == OpenAiCompatVendor::Generic {
             InferenceWindow::interactive()
@@ -356,6 +362,39 @@ impl DeepSeekCuaClient {
             };
 
             crate::cua_client::check_quota(&err_body)?;
+            // Only a definite parameter rejection may downgrade this endpoint.
+            if matches!(status.as_u16(), 400 | 422) && body.get("tools").is_some() {
+                let lower = err_body.to_ascii_lowercase();
+                if lower.contains("parallel_tool_calls") && body.get("parallel_tool_calls").is_some() {
+                    body.as_object_mut().unwrap().remove("parallel_tool_calls");
+                    continue;
+                }
+                if lower.contains("tool")
+                    && [
+                        "unsupported",
+                        "not supported",
+                        "does not support",
+                        "not allowed",
+                        "unknown parameter",
+                        "unrecognized",
+                    ]
+                    .iter()
+                    .any(|s| lower.contains(s))
+                {
+                    self.tools_unsupported.store(true, Ordering::Relaxed);
+                    let fields = body.as_object_mut().unwrap();
+                    fields.remove("tools");
+                    fields.remove("parallel_tool_calls");
+                    if !body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "tool")
+                    {
+                        continue;
+                    }
+                }
+            }
             // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
             // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
             if self.vendor == OpenAiCompatVendor::OpenRouter
@@ -389,6 +428,12 @@ impl DeepSeekCuaClient {
             return Err(RefusedRequestError(error).into());
         };
 
+        // Use the shape actually accepted, including a text-only compatibility retry.
+        let mut delivery = HttpDelivery {
+            sink,
+            tools: body.get("tools").is_some(),
+            function_reply: false,
+        };
         let mut byte_stream = response.bytes_stream();
         let mut sse_decoder = crate::cua_client::SseDecoder::default();
         let mut json_buffer = Vec::<u8>::new();
@@ -453,7 +498,7 @@ impl DeepSeekCuaClient {
                     started_at,
                     &mut telemetry,
                     &mut accumulated,
-                    sink,
+                    &mut delivery,
                 )
                 .await
                 .map_err(|err| {
@@ -472,7 +517,7 @@ impl DeepSeekCuaClient {
                 started_at,
                 &mut telemetry,
                 &mut accumulated,
-                sink,
+                &mut delivery,
             )
             .await
             .map_err(|err| {
@@ -482,7 +527,7 @@ impl DeepSeekCuaClient {
             saw_finish_reason = true;
         }
 
-        if !saw_done && cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             telemetry.total_ms = elapsed_ms(started_at);
             return Ok(CuaStreamOutcome::Cancelled {
                 partial_content: accumulated,
@@ -496,6 +541,17 @@ impl DeepSeekCuaClient {
             anyhow::bail!("CUA SSE stream ended without a [DONE] terminator or finish_reason");
         }
 
+        if delivery.tools {
+            if telemetry.reply_cut_off {
+                // Nothing was dispatched, including complete lines before the cutoff.
+                // Do not put those commands into history as if they had run.
+                accumulated.clear();
+            } else if delivery.function_reply {
+                anyhow::ensure!(accumulated.trim().is_empty(), "Mixed command and function reply");
+            } else if !accumulated.is_empty() {
+                delivery.sink.on_delta(&accumulated).await?;
+            }
+        }
         telemetry.total_ms = elapsed_ms(started_at);
         if telemetry.first_line_ms.is_none() && !accumulated.trim().is_empty() {
             telemetry.first_line_ms = Some(telemetry.total_ms);
@@ -521,6 +577,36 @@ impl DeepSeekCuaClient {
     }
 }
 
+/// A later SSE event can change the entire choice from text to a function call.
+/// The parser already bounds and accumulates text, so defer only its delivery.
+/// Tool fragments are inert until the orchestrator accepts the completed response.
+struct HttpDelivery<'a, S: ?Sized> {
+    sink: &'a mut S,
+    tools: bool,
+    function_reply: bool,
+}
+
+#[async_trait::async_trait]
+impl<S: CuaDeltaSink + ?Sized> CuaDeltaSink for HttpDelivery<'_, S> {
+    fn accepts_tools(&self) -> bool { self.tools }
+
+    fn tool_delta(&mut self, calls: &Value, finish: Option<&str>) -> Result<()> {
+        if self.tools {
+            self.function_reply |= calls.as_array().is_some_and(|items| !items.is_empty())
+                || finish == Some("tool_calls");
+            self.sink.tool_delta(calls, finish)?;
+        }
+        Ok(())
+    }
+
+    async fn on_delta(&mut self, delta: &str) -> Result<()> {
+        if !self.tools {
+            self.sink.on_delta(delta).await?;
+        }
+        Ok(())
+    }
+}
+
 async fn process_sse_json_payload<S>(
     data_str: &str,
     text_closed: bool,
@@ -535,7 +621,7 @@ where
     let payload: Value = serde_json::from_str(data_str)
         .with_context(|| "invalid JSON chunk in CUA SSE stream")?;
     let content = "/choices/0/delta/content";
-    if text_closed && payload.pointer(content).and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+    if text_closed && (!payload["choices"][0]["delta"]["tool_calls"].is_null() || payload.pointer(content).and_then(Value::as_str).is_some_and(|s| !s.is_empty())) {
         anyhow::bail!("content arrived after finish_reason");
     }
     process_payload(&payload, content, started_at, telemetry, accumulated, sink).await
@@ -618,6 +704,23 @@ where
         anyhow::bail!("CUA provider reported finish_reason=error");
     }
 
+    let (part, other) = if content_path.contains("/delta/") {
+        (&choice["delta"], &choice["message"])
+    } else {
+        (&choice["message"], &choice["delta"])
+    };
+    if !other["tool_calls"].is_null() || !other["function_call"].is_null()
+        || !part["function_call"].is_null() || finish_reason == Some("function_call")
+    {
+        anyhow::bail!("Unexpected function envelope");
+    }
+    let calls = &part["tool_calls"];
+    if !sink.accepts_tools() && (finish_reason == Some("tool_calls")
+        || (!calls.is_null() && !calls.as_array().is_some_and(Vec::is_empty)))
+    {
+        anyhow::bail!("No live tool executor");
+    }
+    sink.tool_delta(calls, finish_reason)?;
     if let Some(usage) = payload.get("usage") {
         if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             telemetry.prompt_tokens = pt as u32;
@@ -858,6 +961,58 @@ mod tests {
             }
             CuaStreamOutcome::Cancelled { .. } => panic!("unexpected cancellation"),
         }
+    }
+
+    async fn reject_mixed_http(body: &'static str) {
+        #[derive(Default)]
+        struct Executor {
+            writes: usize,
+            fragments: crate::hybrid::Fragments,
+        }
+        #[async_trait::async_trait]
+        impl CuaDeltaSink for Executor {
+            fn accepts_tools(&self) -> bool { true }
+            fn tool_delta(&mut self, calls: &Value, finish: Option<&str>) -> Result<()> {
+                self.fragments.push(calls, finish)
+            }
+            async fn on_delta(&mut self, _: &str) -> Result<()> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(
+            move |axum::Json(request): axum::Json<Value>| async move {
+                assert_eq!(request["tools"][1]["function"]["name"], "look");
+                body
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = DeepSeekCuaClient::with_vendor(
+            endpoint, Default::default(), "fixture".into(), OpenAiCompatVendor::Generic,
+        ).unwrap();
+        let frame = CuaFrameInput {width: 1, height: 1, capture_ntp_ms: 1, jpeg_bytes: Vec::new()};
+        let mut executor = Executor::default();
+        let result = client.stream_turn(1, &frame, vec![json!({"role":"user","content":"fixture"})],
+            CancellationToken::new(), &mut executor).await;
+        server.abort();
+        assert_eq!(executor.writes, 0, "mixed reply reached the command sink");
+        assert!(result.unwrap_err().to_string().contains("Mixed command and function reply"));
+    }
+
+    #[tokio::test]
+    async fn mixed_http_json_click_and_tool_never_write() {
+        reject_mixed_http(r#"{"choices":[{"message":{"content":"click left\n","tool_calls":[{"id":"a","type":"function","function":{"name":"look","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#).await;
+    }
+
+    #[tokio::test]
+    async fn mixed_http_sse_click_before_tool_never_writes() {
+        reject_mixed_http(concat!(
+            r#"data: {"choices":[{"delta":{"content":"click left\n"}}]}"#, "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"look","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        )).await;
     }
 
     async fn run_sse_fixture(body: &'static str, cancel_on_delta: bool) -> Result<CuaStreamOutcome> {

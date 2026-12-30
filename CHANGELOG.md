@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pair automatic screen updates with on-demand screen, visible text and execution result tools. Execution Feedback now controls only unsolicited reports.
+
 - Move task interpretation and follow-ups to the selected model. Add interaction-mode, result-feedback and Stop steering preferences.
 
 - Recover again if speech recognition keeps returning no words, without repeating prompts or dropping pending speech.

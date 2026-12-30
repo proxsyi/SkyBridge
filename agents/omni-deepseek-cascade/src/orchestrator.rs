@@ -1194,6 +1194,8 @@ impl SessionOrchestrator {
         let mut retry_after_ntp_ms: Option<i64> = None;
         let mut restarting = false;
         let mut previous_cleanup = None;
+        let mut native_turn: Option<crate::native_codex::ToolTurn> = None;
+        let mut reply: Option<crate::hybrid::Reply> = None;
         // Reads the desktop from here until this run ends, and never between tasks.
         let mut text_turns = self
             .text_vision
@@ -1387,7 +1389,7 @@ impl SessionOrchestrator {
             };
 
             // A retry and ordered dictation always keep the screenshot.
-            let text_only = retry.first_attempt()
+            let text_only = !matches!(self.cua,CuaClient::Codex(..)|CuaClient::OpenAiCompat(_)) && retry.first_attempt()
                 && matches!((&text_turns, &text_context), (Some(turns), Some(context))
                     if turns.may_skip_screenshot(context));
             let capture = sampled.frame.capture_ntp_ms;
@@ -1469,7 +1471,7 @@ impl SessionOrchestrator {
                     .build_request_body_with_thinking(recorded, turn_enable_thinking)
             });
             // Added last, so the text reaches the live request but not the trace or the history.
-            if let Some(context) = &text_context {
+            if let Some(context) = text_context.as_ref().filter(|_| !reply.as_ref().is_some_and(crate::hybrid::Reply::requests_text)) {
                 text_context::attach(&mut messages, &text_context::live_text(context, text_only));
             }
 
@@ -1544,11 +1546,124 @@ impl SessionOrchestrator {
                     if let CuaStreamOutcome::Completed { raw_content, .. } = &prepared.outcome {
                         delta_sink.on_delta(raw_content).await?;
                     }
-                    Ok(prepared.outcome)
-                } else {
-                    client.stream_turn_with_thinking(turn_index, &cua_frame, messages,
-                        turn_enable_thinking, cancel.clone(), &mut delta_sink).await
+                    return Ok(prepared.outcome);
                 }
+                let visible = text_context.as_ref().map(|ctx| ctx.text());
+                let (mut outcome, call) = if let CuaClient::Codex(native, floor) = &client {
+                    let start = Instant::now();
+                    crate::cua_client::admit_http_frame(floor, capture, false)?;
+                    let resumed = native_turn.is_some();
+                    if let Some(turn) = &mut native_turn {
+                        let output = reply.as_ref().context("Missing tool response")?.native(
+                            &messages,
+                            visible,
+                            (cua_frame.width, cua_frame.height),
+                        )?;
+                        turn.resume(output, floor.clone(), capture, observation_epoch)?;
+                    } else {
+                        native_turn = Some(crate::native_codex::ToolTurn::start(
+                            native.clone(),
+                            messages,
+                            cancel.clone(),
+                            floor.clone(),
+                            capture,
+                            observation_epoch,
+                        ));
+                    }
+                    let event = native_turn.as_mut().unwrap().next().await;
+                    let mut telemetry = DeepSeekTurnTelemetry {
+                        turn_index,
+                        width: cua_frame.width,
+                        height: cua_frame.height,
+                        capture_ntp_ms: capture,
+                        total_ms: ms(start.elapsed()),
+                        ..Default::default()
+                    };
+                    if cancel.is_cancelled() {
+                        return Ok(CuaStreamOutcome::Cancelled {
+                            partial_content: String::new(),
+                            telemetry,
+                        });
+                    }
+                    if event.is_err() {
+                        native_turn = None;
+                    }
+                    let event = event?;
+                    telemetry.first_line_ms = Some(telemetry.total_ms);
+                    telemetry.chunk_count = 1;
+                    // The text TTL applies at submission. After inference, recheck the
+                    // session and its video cutoff rather than expiring an admitted view.
+                    anyhow::ensure!(
+                        text_context::live_epoch(&self.handle) == Some(observation_epoch)
+                            && capture >= self.handle.min_fresh_ntp_ms(),
+                        "Retired native observation"
+                    );
+                    let (raw_content, call) = match event {
+                        crate::native_codex::ToolEvent::Answer(answer, pending) => {
+                            native_turn = None;
+                            delta_sink.on_delta(&answer).await?;
+                            // Tool outputs contain single-use observations outside pooled history.
+                            if !resumed {
+                                delta_sink.on_delivery(Box::new(move || (*pending).accept()));
+                            }
+                            (answer, None)
+                        }
+                        crate::native_codex::ToolEvent::Call(call) => (String::new(), Some(call)),
+                    };
+                    (
+                        CuaStreamOutcome::Completed {
+                            raw_content,
+                            telemetry,
+                        },
+                        call,
+                    )
+                } else {
+                    if let Some(previous) = &reply {
+                        previous.http(&mut messages, visible);
+                    }
+                    let result = client
+                        .stream_turn_with_thinking(
+                            turn_index,
+                            &cua_frame,
+                            messages,
+                            turn_enable_thinking,
+                            cancel.clone(),
+                            &mut delta_sink,
+                        )
+                        .await?;
+                    let call = if matches!(&result,CuaStreamOutcome::Completed{telemetry,..} if !telemetry.reply_cut_off)
+                    {
+                        std::mem::take(&mut delta_sink.fragments).finish()?
+                    } else {
+                        None
+                    };
+                    (result, call)
+                };
+                reply = None;
+                if let (Some(call), CuaStreamOutcome::Completed { raw_content, .. }) = (call, &mut outcome) {
+                    anyhow::ensure!(raw_content.trim().is_empty(), "Mixed command and function reply");
+                    let (commands, pending) = {
+                        let state = self.state.lock().await;
+                        anyhow::ensure!(
+                            state.generation_epoch == epoch
+                                && !state.closed
+                                && !cancel.is_cancelled()
+                                && text_context::live_epoch(&self.handle) == Some(observation_epoch)
+                                && capture >= self.handle.min_fresh_ntp_ms(),
+                            "Retired tool request"
+                        );
+                        let history = state.cua_history.as_ref().context("Missing conversation")?;
+                        history.tools.dispatch(&call, history.has_unrecorded_dispatch())?
+                    };
+                    reply = Some(pending);
+                    if commands.is_empty() {
+                        *raw_content = format!("# tool {}", call.name);
+                    } else {
+                        delta_sink.on_delta(&commands).await?;
+                        *raw_content = commands;
+                    }
+                }
+                Ok::<_, anyhow::Error>(outcome)
             }).await;
             let stream_outcome = match stream_outcome {
                 Ok(ok) => ok,
@@ -1760,6 +1875,29 @@ impl SessionOrchestrator {
                 let settle = render_margin_ms.max(0) as u64;
                 turns.acted(Duration::from_millis(settle), text_only, clean);
             }
+            let is_action = summary.emitted_commands != 0;
+            if is_action || reply.as_ref().is_some_and(crate::hybrid::Reply::is_batch) {
+                let receipt = if summary.uncertain_action
+                    || summary.was_interrupted
+                    || summary.results.len() != summary.emitted_commands
+                    || !is_action
+                {
+                    "Execution uncertain: incomplete or interrupted receipt".to_owned()
+                } else {
+                    format_turn_outcome(&summary)
+                };
+                let mut state = self.state.lock().await;
+                if state.generation_epoch == epoch {
+                    if let Some(history) = state.cua_history.as_mut() {
+                        history.tools.record(receipt.clone());
+                    }
+                    if self.config.execution_feedback {
+                        if let Some(pending) = &mut reply {
+                            pending.feedback(&receipt);
+                        }
+                    }
+                }
+            }
             if summary.uncertain_action {
                 warn!(session_id = %self.session_id, task_id, turn = turn_index, batches = summary.terminal_batches,
                     received = summary.results.len(),
@@ -1847,6 +1985,8 @@ impl SessionOrchestrator {
             .await;
 
             if summary.was_interrupted {
+                native_turn = None;
+                reply = None;
                 if let (Some(tracer), Some(req_body)) =
                     (self.tracer.as_ref(), trace_req_body)
                 {
@@ -1913,7 +2053,9 @@ impl SessionOrchestrator {
                 && summary.results.len() == summary.emitted_commands
                 && summary.results.iter().all(|item| item.confirms_execution());
             let finished = clean && summary.model_signaled_finish;
-            let mut outcome_desc = if summary.emitted_commands == 0 && !finished {
+            let mut outcome_desc = if !is_action && reply.is_some() {
+                "observation requested".to_owned()
+            } else if summary.emitted_commands == 0 && !finished {
                 EMPTY_REPLY_NOTICE.to_owned()
             } else if summary.emitted_commands == 0 {
                 "model finished".to_owned()
@@ -1985,7 +2127,7 @@ impl SessionOrchestrator {
                         }
                     }
                     task.last_turn_ntp_ms = Some(post_exec_ntp_ms);
-                    if summary.emitted_commands != 0 {
+                    if is_action || reply.as_ref().is_some_and(crate::hybrid::Reply::needs_frame) {
                         task.action_fence_ntp_ms = task.action_fence_ntp_ms.max(Some(post_exec_ntp_ms));
                     }
                 } else {
@@ -2955,6 +3097,7 @@ struct LiveOgStreamerSink<'a> {
     command_logged: bool,
     filter: ResilientOgDeltaFilter,
     delivery: Option<Box<dyn FnOnce() + Send>>,
+    fragments: crate::hybrid::Fragments,
 }
 
 impl<'a> LiveOgStreamerSink<'a> {
@@ -2973,6 +3116,7 @@ impl<'a> LiveOgStreamerSink<'a> {
             turn_log,
             command_logged: false,
             delivery: None,
+            fragments: Default::default(),
             filter,
         }
     }
@@ -3006,6 +3150,10 @@ impl<'a> LiveOgStreamerSink<'a> {
 
 #[async_trait]
 impl CuaDeltaSink for LiveOgStreamerSink<'_> {
+    fn accepts_tools(&self) -> bool { true }
+    fn tool_delta(&mut self, calls:&serde_json::Value, finish:Option<&str>) -> Result<()> {
+        self.fragments.push(calls,finish)
+    }
     fn on_delivery(&mut self, accept: Box<dyn FnOnce() + Send>) {
         self.delivery = Some(accept);
     }
