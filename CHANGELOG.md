@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Publish direct task replacements in one update without an idle gap.
+- Add coordinate clicks, compiled as a validated move followed by a click.
+- Clarify the native screen tool contract and return invalid arguments to the model without executing the batch or ending the task.
+
 - Keep same-Mac profile sessions on separate loopback UDP ports so WebRTC does not switch between local and VPN interfaces.
 
 - Clear stale status on reconnect and report interrupted tasks without replaying them.

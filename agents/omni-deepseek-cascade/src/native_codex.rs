@@ -35,6 +35,17 @@ const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INVALID: &str = "Invalid native protocol response";
 const CANCELLED: &str = "Native turn cancelled";
 
+/// Base instructions for a screen-only thread that carries the Skydive tools.
+const SCREEN_TOOLS: &str = "Follow the supplied response contract. You are authorized to use the four supplied Skydive tools: computer_actions (mouse and keyboard input), look (fresh screen), text_vision (visible text) and execution_result (latest action receipt). Use no other tools.
+To use a tool, make an actual tool call. Tool names, calls or JSON written in final text are not executed.
+Final text must contain only valid og command lines from the contract, one per line, including to end or ask:
+finish
+answer [BG_COLOR] [SIZE] X,Y:TEXT
+ask [BG_COLOR] [SIZE] X,Y:TEXT
+Og input commands in final text remain a valid alternative to computer_actions.";
+/// Base instructions for a screen-only thread started without tools.
+const SCREEN_NO_TOOLS: &str = "Follow the supplied response contract. Never use independent tools.";
+
 /// The service tier the app server lists as "Fast".
 const FAST_TIER: &str = "priority";
 const MAX_MODEL_PAGES: usize = 20;
@@ -246,11 +257,10 @@ impl ToolMode {
                 "dynamicTools":crate::hybrid::specs(true),
                 "developerInstructions": "Follow the supplied response contract. Use only granted tools."});
         }
-        let instructions = "Follow the supplied response contract. Never use independent tools.";
         json!({
             "cwd": CWD, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
             "modelProvider": "openai", "environments": [], "dynamicTools": crate::hybrid::specs(true),
-            "baseInstructions": instructions
+            "baseInstructions": SCREEN_TOOLS
         })
     }
 
@@ -402,6 +412,36 @@ pub(crate) enum ToolEvent {
     Call(crate::hybrid::Call),
 }
 
+/// Logs only a fixed stage name, never the error text or provider content.
+fn log_failure(err: anyhow::Error) -> anyhow::Error {
+    let stage = match err.to_string().as_str() {
+        CANCELLED => return err,
+        INVALID => "protocol",
+        crate::cua_client::LIMIT => "usage_limit",
+        "Missing native final answer" => "no_final",
+        "Unexpected native tool activity" => "tool_rejected",
+        "Native turn failed" => "provider_error",
+        "Native turn incomplete" => "provider_incomplete",
+        "Native request failed" => "rpc_failure",
+        "Expected a JPEG frame" => "image_format",
+        "Native turn setup timed out" => "setup_timeout",
+        "Native start write timed out" | "Native start timed out" => "start_timeout",
+        "Native turn stalled" => "idle_timeout",
+        "Tool response timed out" | "RPC response timed out" | "Stop write timed out" => "write_timeout",
+        "Native write failed" | "Native read failed" | "Incomplete native response" => "transport",
+        "Cannot start native app server" => "spawn",
+        "Sign in with ChatGPT first" => "login",
+        "Native isolation unavailable" => "isolation",
+        "Native turns still draining" => "capacity",
+        "Native turn worker stopped" => "worker_stopped",
+        "Screen frame retired before HTTP compatibility retry" => "retired_after_send",
+        _ if err.is::<crate::realtime_socket::RetiredFrame>() => "retired_before_send",
+        _ => "other",
+    };
+    tracing::warn!(stage, "native tool turn failed");
+    err
+}
+
 impl ToolTurn {
     pub(crate) fn start(
         client: NativeCodex,
@@ -437,7 +477,8 @@ impl ToolTurn {
         ensure!(self.epoch == epoch, CANCELLED);
         self.response
             .take()
-            .context(INVALID)?
+            .context(INVALID)
+            .map_err(log_failure)?
             .send((output, floor, capture))
             .map_err(|_| anyhow!(CANCELLED))
     }
@@ -446,7 +487,7 @@ impl ToolTurn {
         tokio::select! {
             biased;
             result = &mut self.worker => {
-                let (answer, pending) = result?;
+                let (answer, pending) = result.map_err(log_failure)?;
                 Ok(ToolEvent::Answer(answer, Box::new(pending)))
             },
             Some((call,response))=self.calls.recv()=> {
@@ -840,7 +881,12 @@ impl Session {
     async fn start_thread(&mut self, tools: bool) -> Result<()> {
         let mut params = self.mode.thread_params();
         self.tools_enabled = tools;
-        if !tools { params["dynamicTools"] = json!([]); }
+        if !tools {
+            params["dynamicTools"] = json!([]);
+            if matches!(self.mode, ToolMode::ScreenOnly) {
+                params["baseInstructions"] = json!(SCREEN_NO_TOOLS);
+            }
+        }
         let result = self.call("thread/start", params).await?;
         ensure!(
             (matches!(self.mode, ToolMode::Provider) || (result["approvalPolicy"] == "never"
@@ -1121,6 +1167,58 @@ fn identifier(value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_screen_contract_describes_registered_tools() {
+        let params = ToolMode::ScreenOnly.thread_params();
+        let instructions = params["baseInstructions"].as_str().unwrap();
+        for tool in params["dynamicTools"].as_array().unwrap() {
+            assert!(instructions.contains(tool["name"].as_str().unwrap()));
+        }
+        assert!(instructions.contains("answer") && instructions.contains("ask"));
+    }
+
+    #[test]
+    fn handoff_invalid_batch_is_correctable_without_replaying_it() {
+        let tools = crate::hybrid::Dispatcher::default();
+        let mut call = crate::hybrid::Call {
+            id: "first".into(), name: "computer_actions".into(),
+            args: json!({"actions":[{"type":"move","x":-1,"y":80},{"type":"click","button":"left"}]}),
+        };
+        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        assert!(commands.is_empty() && !reply.is_batch() && !reply.needs_frame());
+        let jpeg = "data:image/jpeg;base64,/9j/2Q==";
+        let frame = json!({"content":[{}, {"image_url":{"url":jpeg}}]});
+        let result = reply.native(&[frame], Some("updated"), (640, 480)).unwrap();
+        assert_eq!(result["success"], false);
+        let items = &result["contentItems"];
+        assert!(items[0]["text"].as_str().unwrap().contains("640x480"));
+        assert_eq!(items[1]["text"], "updated");
+        assert_eq!(items[2]["imageUrl"], jpeg);
+        call.args["actions"][0]["x"] = json!(50);
+        assert!(tools.dispatch_native(&call, false).is_err());
+        call.id = "corrected".into();
+        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        assert!(reply.is_batch());
+        assert_eq!(commands.lines().collect::<Vec<_>>(), ["move50,80", "click left"]);
+    }
+
+    #[test]
+    fn handoff_click_at_preserves_order_and_validates_the_entire_batch() {
+        let tools = crate::hybrid::Dispatcher::default();
+        let mut call = crate::hybrid::Call {
+            id: "at".into(), name: "computer_actions".into(),
+            args: json!({"actions":[{"type":"click_at","x":512,"y":599,"button":"left"},
+                {"type":"click_at","x":11,"y":14,"button":"right"}]}),
+        };
+        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        assert!(reply.is_batch());
+        assert_eq!(commands, "move512,599\nclick left\nmove11,14\nclick right\n");
+        call.id = "bad".into();
+        call.args["actions"][1]["button"] = json!("left\nclick left");
+        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        assert!(commands.is_empty() && !reply.is_batch());
+    }
 
     #[test]
     fn native_thread_has_no_tool_environment() {

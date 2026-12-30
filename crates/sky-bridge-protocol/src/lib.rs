@@ -289,6 +289,16 @@ impl SessionHandle {
         self.inner.upsert_task(task, origin_event_id).await
     }
 
+    /// Install an active `record` and close the task it supersedes in one `memory.update` revision.
+    /// Call this instead of `cancel_task` followed by `upsert_task`, which exposes an idle state.
+    pub async fn replace_task(
+        &self,
+        record: TaskRecord,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        self.inner.replace_task(record, origin_event_id).await
+    }
+
     /// Returns the ID of any currently `TaskState::Active` task in `TaskStateStore`.
     pub async fn active_task_id(&self) -> Option<u64> {
         self.inner.tasks.lock().await.active_task().map(|t| t.id)
@@ -310,7 +320,7 @@ impl SessionHandle {
         origin_event_id: Option<String>,
         superseded: bool,
     ) -> Result<Option<u64>> {
-        let reason = if superseded { "Superseded by a new instruction" } else { "Cancelled" };
+        let reason = if superseded { task_store::SUPERSEDED_REASON } else { "Cancelled" };
         self.inner.finish_task(task_id, origin_event_id, Some(reason)).await
     }
 
