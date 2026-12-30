@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Show standalone replies once, color them only when specified, and wait for input instead of redrawing. Limit the initial wait for generic chat output to 15 seconds.
+
 - Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.
 
 - Keep a short record of completed steps during context rollover without carrying their arguments, images or typed text into that record.

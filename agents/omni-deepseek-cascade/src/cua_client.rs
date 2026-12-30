@@ -190,7 +190,7 @@ confirm duration_ms X,Y [label] | confirm.cancel
 task.activate ID | task.dismiss ID | task.finish ID
 stop (batch) | hangup (session) | finish (goal)
 
-Overlays never edit app content. Use shapes/strokes for drawings; note/text1/label for words. Use app controls for edits. Answer with note. Ink may only show in receipts. annotations.clear erases ALL; only on request.
+Overlays never edit app content. Use controls for edits. Standalone note pauses for input; use once for answers or blockers. Use visible controls to bring needed apps forward. Ink may only show in receipts. annotations.clear erases ALL; only on request.
 bg on [COLOR] | bg off | bg down [COLOR] [SIZE] X,Y | bg move POINTS | bg lift
 text1 [COLOR] [SIZE] X,Y:TEXT | note [BG_COLOR] [SIZE] X,Y:TEXT
 pen through pen7: TOOL [stroke|hold|lift] [COLOR] [SIZE] [@SPEED] POINTS
@@ -319,6 +319,10 @@ impl InferenceWindow {
             limit: now + Duration::from_secs(60),
             reason: InferenceTimeout::First,
         }
+    }
+
+    pub(crate) fn interactive() -> Self {
+        Self { deadline: tokio::time::Instant::now() + Duration::from_secs(15), ..Self::new() }
     }
 
     // Arm the next idle wait after delivery. Never drop an in-flight Guardian
@@ -1500,7 +1504,7 @@ mod tests {
 
     #[tokio::test]
     async fn inference_stall_before_headers_is_not_retryable() {
-        let err = delayed_provider(None, 51).await.unwrap_err();
+        let err = delayed_provider(None, 16).await.unwrap_err();
         assert!(!err.is::<RetryableRequestError>());
         assert_eq!(err.to_string(), "Model timed out before first output.");
     }
@@ -1631,8 +1635,9 @@ mod tests {
             Some(_) => CuaClient::Anthropic(AnthropicCuaClient::with_params(
                 url, Default::default(), "fixture".into(),
             )?),
-            None => CuaClient::OpenAiCompat(DeepSeekCuaClient::with_params(
+            None => CuaClient::OpenAiCompat(DeepSeekCuaClient::with_vendor(
                 url, Default::default(), "fixture".into(),
+                crate::deepseek_client::OpenAiCompatVendor::Generic,
             )?),
         };
         let frame = CuaFrameInput {

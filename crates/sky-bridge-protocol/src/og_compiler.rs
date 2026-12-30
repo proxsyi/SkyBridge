@@ -816,7 +816,7 @@ pub fn sanitize_ink_label_lines(text: &str) -> Vec<String> {
     lines
 }
 
-/// Build native floating glass note commands (`bg on [COLOR]` + 1-or-more `text1` lines)
+/// Build a plain note or an explicitly colored background, then the `text1` lines
 /// matching the `Command.Ink` wire schema.
 pub fn build_screen_note_ink_commands(
     at: Point,
@@ -831,13 +831,11 @@ pub fn build_screen_note_ink_commands(
     }
     let step_y = (size.unwrap_or(13.0) * 1.85).round() as i32;
     let mut cmds = Vec::with_capacity(lines.len() + 1);
+    let color = bg_color.map(str::trim).filter(|s| !s.is_empty());
     cmds.push(CommandPayload::Ink {
         tool: "bg".to_string(),
-        gesture: Some("on".to_string()),
-        color: bg_color
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        gesture: Some(if color.is_some() { "on" } else { "off" }.to_string()),
+        color: color.map(str::to_string),
         size: None,
         speed: None,
         points: Vec::new(),
@@ -1237,7 +1235,7 @@ pub fn compile_og_line(raw: &str, width: Option<u32>, height: Option<u32>) -> Re
             let payload = parse_canvas_command(rest)?;
             Ok(Some(OgCompiledLine::Commands(vec![payload])))
         }
-        // Ergonomic floating glass note shorthand: `note [BG_COLOR] X,Y:TEXT` -> `bg on [BG_COLOR]` + `text1 X,Y:TEXT`!
+        // Only an explicit color enables a note background.
         "note" => {
             let cmds = parse_note_shorthand(rest)?;
             Ok(Some(OgCompiledLine::Commands(cmds)))
@@ -1383,7 +1381,7 @@ fn parse_ink_text1(rest: &str) -> Result<Vec<CommandPayload>> {
     Ok(out)
 }
 
-/// `note [BG_COLOR] [SIZE] X,Y:TEXT` -> `bg on [BG_COLOR]` + `text1 [SIZE] X,Y:TEXT`.
+/// `note [BG_COLOR] [SIZE] X,Y:TEXT` uses plain text unless given a background.
 fn parse_note_shorthand(rest: &str) -> Result<Vec<CommandPayload>> {
     let r = rest.trim();
     let (header, raw_text) = if let Some(colon_idx) = find_coord_colon_split(r) {

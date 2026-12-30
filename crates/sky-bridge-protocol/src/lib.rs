@@ -368,7 +368,7 @@ impl SessionHandle {
         self.inner.delete_item(item_id, origin_event_id).await
     }
 
-    /// Print a native `Skydive.app` floating glass note (`computer.ink` `bg on [COLOR]` + `text1 X,Y:TEXT`)
+    /// Print a native `Skydive.app` note with a background only for an explicit color
     /// directly onto the user's desktop screen!
     pub async fn print_screen_note(
         &self,

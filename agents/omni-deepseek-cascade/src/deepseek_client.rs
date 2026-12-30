@@ -296,7 +296,11 @@ impl DeepSeekCuaClient {
 
         let mut body = self.build_request_body_with_thinking(messages, enable_thinking);
         let mut openrouter_reasoning_fallback_used = body["reasoning"]["effort"].is_string();
-        let mut window = InferenceWindow::new();
+        let mut window = if self.vendor == OpenAiCompatVendor::Generic {
+            InferenceWindow::interactive()
+        } else {
+            InferenceWindow::new()
+        };
         let mut already_sent = false;
         let response = loop {
             let request = self
