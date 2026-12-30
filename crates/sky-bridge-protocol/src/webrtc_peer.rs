@@ -1112,11 +1112,21 @@ pub async fn accept_webrtc_session(
     config: &GatewayConfig,
     backend: Arc<dyn SkyBridgeAgentBackend>,
 ) -> Result<(String, String)> {
+    accept_webrtc_session_with_ice_scope(offer_sdp, offer_meta, config, backend, false).await
+}
+
+pub(crate) async fn accept_webrtc_session_with_ice_scope(
+    offer_sdp: String,
+    offer_meta: BootstrapSessionOffer,
+    config: &GatewayConfig,
+    backend: Arc<dyn SkyBridgeAgentBackend>,
+    loopback_only: bool,
+) -> Result<(String, String)> {
     let udp_mux = match config.udp_mux_port {
         Some(port) => Some(get_or_bind_loopback_udp_mux(port).await?),
         None => None,
     };
-    let api = build_webrtc_api_for_offer_with_mode(&offer_sdp, offer_meta.instant_connect, udp_mux)?;
+    let api = build_webrtc_api_inner(&offer_sdp, offer_meta.instant_connect, udp_mux, loopback_only)?;
 
     let ice_servers = if config.ice_urls.is_empty() {
         Vec::new()

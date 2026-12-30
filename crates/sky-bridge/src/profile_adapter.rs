@@ -671,7 +671,7 @@ impl<'a> Profile<'a> {
     pub(crate) async fn router(
         &self,
         generation: Arc<Generation>,
-        _peer: Option<sky_bridge_protocol::proxy::SplitPeer>,
+        peer: Option<sky_bridge_protocol::proxy::SplitPeer>,
         codex: sky_bridge_agent_server::SharedCodexSettings,
     ) -> anyhow::Result<axum::Router> {
         let setting = std::env::var_os("SKY_BRIDGE_SPEECH_PROFILE_URL");
@@ -680,7 +680,7 @@ impl<'a> Profile<'a> {
         let speech_url = self.speech_target(setting.as_deref(), bundled);
         let mut config = self.agent_config(speech_url, self.guardian_target()?)?;
         #[cfg(target_os = "macos")]
-        let local = match _peer {
+        let local = match peer {
             Some(peer) if packaged() => authorized(peer).await,
             _ => false,
         };
@@ -719,7 +719,12 @@ impl<'a> Profile<'a> {
             agent
         };
         let backend = Backend(generation, agent);
-        Ok(sky_bridge_protocol::axum_router(Arc::new(backend), gateway))
+        // SplitPeer comes from the accepted socket, not the model URL or HTTP headers.
+        // Limit ICE paths independently of the desktop authorization check above.
+        let loopback_only = peer.is_some_and(|peer| peer.addr.ip().is_loopback());
+        Ok(sky_bridge_protocol::bootstrap::axum_router_with_ice_scope(
+            Arc::new(backend), gateway, loopback_only,
+        ))
     }
 }
 

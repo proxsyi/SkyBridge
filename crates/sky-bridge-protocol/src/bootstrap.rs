@@ -18,7 +18,7 @@ use crate::events::{
     BootstrapOfferEnvelope, BootstrapSessionOffer,
 };
 use crate::proxy::resolve_ipv4_bypassing_etc_hosts;
-use crate::webrtc_peer::accept_webrtc_session;
+use crate::webrtc_peer::accept_webrtc_session_with_ice_scope;
 use crate::{GatewayConfig, SkyBridgeAgentBackend};
 
 const MAX_BOOTSTRAP_OFFER_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
@@ -27,12 +27,22 @@ const MAX_BOOTSTRAP_OFFER_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 struct GatewayState {
     backend: Arc<dyn SkyBridgeAgentBackend>,
     config: GatewayConfig,
+    loopback_only: bool,
 }
 
 /// Build the complete Axum router serving all 5 `Skydive.app` HTTP endpoints + `/v1/connect` + `/healthz`,
 /// plus a transparent HTTPS upstream fallback for any unknown `chatgpt.com` paths.
 pub fn axum_router(backend: Arc<dyn SkyBridgeAgentBackend>, config: GatewayConfig) -> Router {
-    let state = GatewayState { backend, config };
+    axum_router_with_ice_scope(backend, config, false)
+}
+
+/// Restrict host gathering only for a known same-machine signaling peer.
+pub fn axum_router_with_ice_scope(
+    backend: Arc<dyn SkyBridgeAgentBackend>,
+    config: GatewayConfig,
+    loopback_only: bool,
+) -> Router {
+    let state = GatewayState { backend, config, loopback_only };
 
     Router::new()
         .route("/healthz", get(handle_healthz))
@@ -489,11 +499,12 @@ async fn handle_webrtc_signaling(
         "Accepted Skydive bootstrap offer; negotiating WebRTC SDP"
     );
 
-    match accept_webrtc_session(
+    match accept_webrtc_session_with_ice_scope(
         offer_sdp,
         offer_meta,
         &state.config,
         Arc::clone(&state.backend),
+        state.loopback_only,
     )
     .await
     {
