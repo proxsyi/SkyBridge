@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ground keyboard input in the focused target and keep native instructions on the thread rather than repeating them with each screen.
+
 - Publish direct task replacements in one update without an idle gap.
 - Add coordinate clicks, compiled as a validated move followed by a click.
 - Clarify the native screen tool contract and return invalid arguments to the model without executing the batch or ending the task.
