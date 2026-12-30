@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recover again if speech recognition keeps returning no words, without repeating prompts or dropping pending speech.
+
 - Separate direct answers from requests for input. Show when a reply is needed and keep listening during the handoff.
 
 - End speech over background noise with quiet dips and prepare the first action before screen capture. Explain when a changing screen prevents dispatch.
