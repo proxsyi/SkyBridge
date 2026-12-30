@@ -313,6 +313,29 @@ impl NativeCodex {
         })
     }
 
+    /// Open an empty action thread before sampling. No picture, goal or turn
+    /// is sent here. The normal send path still checks history and admission.
+    pub(crate) async fn prepare_action(&self, cancel: &CancellationToken) -> Result<()> {
+        let prepare = async {
+            let mut slot = self.action.lock().await;
+            let settings = self.settings.read().unwrap().turn();
+            if slot.as_ref().is_some_and(|s| s.history.is_empty() && s.settings == settings) {
+                return Ok(());
+            }
+            slot.take();
+            let mut session = Session::connect().await?;
+            session.start_thread().await?;
+            session.settings = settings;
+            *slot = Some(session);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!(CANCELLED),
+            result = timeout(STARTUP, prepare) => result.context("Native turn setup timed out")?,
+        }
+    }
+
     /// The same processes and threads, unaffected by later settings changes.
     pub(crate) fn pinned(&self) -> Self {
         let settings = self.settings.read().unwrap().active();

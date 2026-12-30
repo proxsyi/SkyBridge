@@ -284,6 +284,12 @@ impl BackgroundTail {
     fn observe(&mut self, rms: f32) -> Option<f32> {
         const MAX_BACKGROUND_RMS: f32 = 1_200.0;
         const MAX_SPREAD: f32 = 1.35;
+        // A quiet dip is further evidence of a pause, not renewed speech.
+        // Only the audible frames define the background spread.
+        if rms < MIN_SPEECH_RMS && self.frames > 0 {
+            self.frames += 1;
+            return (self.frames >= END_FRAMES).then_some(self.low);
+        }
         if !(MIN_SPEECH_RMS..=MAX_BACKGROUND_RMS).contains(&rms)
             || rms * NOISE_RATIO > self.speech_rms
         {
@@ -316,6 +322,7 @@ struct Segmenter {
     pending_epoch: u64,
     preroll: VecDeque<i16>,
     floor: f32,
+    below_floor: usize,
     tail: BackgroundTail,
     loud_frames: usize,
     onset_epoch: u64,
@@ -335,6 +342,7 @@ impl Segmenter {
             pending_epoch: 0,
             preroll: VecDeque::new(),
             floor: MIN_SPEECH_RMS / NOISE_RATIO,
+            below_floor: 0,
             tail: BackgroundTail::default(),
             loud_frames: 0,
             onset_epoch: 0,
@@ -408,12 +416,17 @@ impl Segmenter {
     fn push_frame(&mut self, frame: &[i16], epoch: u64, out: &mut Vec<Segment>) {
         let rms = rms(frame);
         let loud = self.is_loud(rms);
-        // Follow quieter sound quickly and louder sound slowly, so steady noise becomes background.
-        self.floor = if rms < self.floor {
-            self.floor * 0.8 + rms * 0.2
+        // Brief dips in a steady background must not pull the threshold below
+        // that same background and immediately start another utterance.
+        if rms < self.floor {
+            self.below_floor = (self.below_floor + 1).min(START_FRAMES);
+            if self.below_floor == START_FRAMES {
+                self.floor = self.floor * 0.8 + rms * 0.2;
+            }
         } else {
-            (self.floor.max(1.0) * 1.002).min(rms)
-        };
+            self.below_floor = 0;
+            self.floor = (self.floor.max(1.0) * 1.002).min(rms);
+        }
 
         if self.muted {
             self.quiet_frames = if loud { 0 } else { self.quiet_frames + 1 };
@@ -1706,6 +1719,19 @@ mod tests {
         assert!(segmenter.push(&tone(900.0, 200)).is_empty());
         segmenter.push(&tone(9_000.0, 10));
         assert!(segmenter.speaking, "speech is still heard over the noise");
+    }
+
+    #[test]
+    fn quiet_dips_do_not_restart_a_background_tail() {
+        let mut s = Segmenter::new();
+        s.push(&vec![4_000; FRAME * 20]);
+        let mut ends = 0;
+        for i in 0..100 {
+            let level = if i % 5 == 0 { 100 } else { 600 };
+            ends += s.push(&[level; FRAME]).iter().filter(|e| **e == Segment::End).count();
+        }
+        assert_eq!(ends, 1);
+        assert!(!s.speaking);
     }
 
     #[test]
