@@ -251,16 +251,21 @@ impl ToolMode {
         }
     }
 
+    fn instructions(contract: &str) -> String {
+        use crate::cua_client::{CUA_SYSTEM_PROMPT, SCREEN_GUIDANCE};
+        format!("{SCREEN_GUIDANCE}\n\n{contract}\n\n{CUA_SYSTEM_PROMPT}")
+    }
+
     fn thread_params(self) -> Value {
         if matches!(self, Self::Provider) {
             return json!({"ephemeral": true, "modelProvider": "openai",
                 "dynamicTools":crate::hybrid::specs(true),
-                "developerInstructions": "Follow the supplied response contract. Use only granted tools."});
+                "developerInstructions": Self::instructions("Follow the supplied response contract. Use only granted tools.")});
         }
         json!({
             "cwd": CWD, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
             "modelProvider": "openai", "environments": [], "dynamicTools": crate::hybrid::specs(true),
-            "baseInstructions": SCREEN_TOOLS
+            "baseInstructions": Self::instructions(SCREEN_TOOLS)
         })
     }
 
@@ -711,10 +716,14 @@ impl NativeCodex {
 
 fn input(mut messages: Vec<Value>, warm: bool) -> Result<Value> {
     let mut parts = Vec::new();
-    for message in messages.iter().filter(|m| m["role"] == "system") {
+    // The native thread owns the static instructions across turns and compaction.
+    for message in messages.iter().filter(|m| !warm && m["role"] == "system") {
         let text = message["content"]
             .as_str()
             .context("Invalid instructions")?;
+        if text == crate::cua_client::screen_prompt() {
+            continue;
+        }
         parts.push(json!({"type": "text", "text": text}));
     }
     let live = messages.iter().rposition(|m| m["role"] == "user").context("Missing native input")?;
@@ -884,7 +893,7 @@ impl Session {
         if !tools {
             params["dynamicTools"] = json!([]);
             if matches!(self.mode, ToolMode::ScreenOnly) {
-                params["baseInstructions"] = json!(SCREEN_NO_TOOLS);
+                params["baseInstructions"] = json!(ToolMode::instructions(SCREEN_NO_TOOLS));
             }
         }
         let result = self.call("thread/start", params).await?;
@@ -1218,6 +1227,20 @@ mod tests {
         call.args["actions"][1]["button"] = json!("left\nclick left");
         let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
         assert!(commands.is_empty() && !reply.is_batch());
+    }
+
+    #[test]
+    fn screen_instructions_live_on_the_thread_not_each_observation() {
+        let params = ToolMode::ScreenOnly.thread_params();
+        let prompt = crate::cua_client::screen_prompt();
+        assert!(prompt.contains("Establish the intended input target"));
+        assert_eq!(params["baseInstructions"].as_str().unwrap().matches(crate::cua_client::SCREEN_GUIDANCE).count(), 1);
+        let messages = vec![json!({"role":"system","content":prompt}),
+            json!({"role":"user","content":"frame"})];
+        let expected = json!([{"type":"text","text":"Current request:"},
+            {"type":"text","text":"frame"}]);
+        assert_eq!(input(messages.clone(), false).unwrap(), expected);
+        assert_eq!(input(messages, true).unwrap(), expected);
     }
 
     #[test]
