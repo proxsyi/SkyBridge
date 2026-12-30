@@ -23,7 +23,7 @@ static DISCOVERY: LazyLock<reqwest::Client> = LazyLock::new(|| {
 // completing after a switch cannot join the replacement generation.
 pub(crate) struct Generation {
     sessions: Mutex<Option<Vec<Weak<Session>>>>,
-    dispatch: Arc<sky_bridge_protocol::DispatchGate>,
+    pub(crate) dispatch: Arc<sky_bridge_protocol::DispatchGate>,
 }
 
 impl Default for Generation {

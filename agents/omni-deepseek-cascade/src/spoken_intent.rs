@@ -226,6 +226,7 @@ async fn request_label(
         }
         Ok(CuaStreamOutcome::Completed { raw_content, .. }) => Ok(raw_content),
         Ok(CuaStreamOutcome::Cancelled { .. }) => Err("cancelled"),
+        Err(err) if crate::cua_client::is_limit(&err) => Err(sky_bridge_protocol::LIMIT_CODE),
         Err(_) => Err("request_failed"),
     }
 }

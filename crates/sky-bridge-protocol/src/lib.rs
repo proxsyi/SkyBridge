@@ -127,9 +127,18 @@ pub struct SessionHandle {
 
 /// A shared, irreversible admission fence for sessions owned by one profile.
 #[derive(Default)]
-pub struct DispatchGate(std::sync::Mutex<bool>);
+pub struct DispatchGate(std::sync::Mutex<bool>, std::sync::Mutex<Option<std::time::Instant>>);
+
+pub const LIMIT_CODE: &str = "rate_limit_exceeded";
+pub const LIMIT_MESSAGE: &str = "Your limits have been reached. Switch models in SkyBridge Settings.";
 
 impl DispatchGate {
+    /// Short-lived notice for the usage poll, not a dispatch or authorization decision.
+    pub fn limit_reached(&self) -> bool {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+    }
+
     /// Prevent new command admissions. Already admitted writes can still finish.
     pub fn retire(&self) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -480,6 +489,11 @@ impl SessionHandle {
         code: Option<&str>,
         client_event_id: Option<&str>,
     ) -> Result<()> {
+        if code == Some(LIMIT_CODE) {
+            if let Some(gate) = self.inner.dispatch_gate.get() {
+                *gate.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            }
+        }
         self.inner.send_error(message, code, client_event_id).await
     }
 

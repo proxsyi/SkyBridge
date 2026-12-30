@@ -355,6 +355,7 @@ impl DeepSeekCuaClient {
                 });
             };
 
+            crate::cua_client::check_quota(&err_body)?;
             // OpenRouter quirk (from freefall): some models reject `reasoning: {enabled: false}`
             // with HTTP 400 "reasoning is mandatory". Retry once with minimal reasoning + headroom.
             if self.vendor == OpenAiCompatVendor::OpenRouter
@@ -575,6 +576,10 @@ async fn process_payload<S>(
 where
     S: CuaDeltaSink + ?Sized,
 {
+    if crate::cua_client::exhausted(&payload["error"])
+        || crate::cua_client::exhausted(&payload["choices"][0]["error"]) {
+        anyhow::bail!(crate::cua_client::LIMIT);
+    }
     // An error event is a failed turn even when the provider still sends `[DONE]`.
     // Some compatible servers include `"error": null` on healthy chunks.
     if let Some(error) = payload.get("error").filter(|error| !error.is_null()) {

@@ -2352,6 +2352,24 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn model_limit_notice_is_native_and_profile_scoped() {
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner };
+        let gate = Arc::new(crate::DispatchGate::default());
+        handle.bind_dispatch_gate(gate.clone()).unwrap();
+        handle.send_error(crate::LIMIT_MESSAGE, Some(crate::LIMIT_CODE), None).await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert_eq!(packet["type"], "client.error");
+        assert_eq!(packet["error"]["code"], "rate_limit_exceeded");
+        assert!(packet["error"]["message"].as_str().unwrap().contains("SkyBridge Settings"));
+        assert!(gate.limit_reached());
+        assert!(!crate::DispatchGate::default().limit_reached());
+        handle.inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn peer_error_only_spares_a_replacement_for_a_known_prior_command() {
         use crate::guardian::TaskInputPolicy;
 

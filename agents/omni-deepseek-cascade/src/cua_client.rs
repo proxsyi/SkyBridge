@@ -14,6 +14,34 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const LIMIT: &str = "Model usage limit reached";
+
+pub(crate) fn is_limit(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<&'static str>() == Some(&LIMIT)
+}
+
+pub(crate) fn exhausted(error: &Value) -> bool {
+    error["codexErrorInfo"] == "usageLimitExceeded"
+        || ["code", "type"].iter().any(|key| matches!(error[*key].as_str(),
+            Some("usage_limit_reached" | "insufficient_quota" | "usage_limit_exceeded"
+                | "quota_exceeded" | "billing_hard_limit_reached")))
+}
+
+pub(crate) fn check_quota(body: &str) -> Result<()> {
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        anyhow::ensure!(!exhausted(&value["error"]) && !exhausted(&value), LIMIT);
+    }
+    Ok(())
+}
+
+#[test]
+fn quota_requires_a_provider_signal_not_untrusted_prose() {
+    assert!(exhausted(&json!({"codexErrorInfo":"usageLimitExceeded"})));
+    let err = check_quota(r#"{"error":{"code":"insufficient_quota","message":"private"}}"#).unwrap_err();
+    assert!(is_limit(&err));
+    assert!(check_quota(r#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"usage limit"}}"#).is_ok());
+}
+
 /// Unified CUA streaming client supporting both OpenAI-compatible endpoints
 /// (DashScope, OpenAI, Gemini, OpenRouter, DeepSeek Direct, Ollama/Local) and
 /// native Anthropic Messages API (`/v1/messages`).

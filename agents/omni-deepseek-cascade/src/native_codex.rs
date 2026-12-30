@@ -34,6 +34,25 @@ pub struct NativeCodex {
     speech: Arc<Mutex<Option<Session>>>,
 }
 
+/// The login probe alone cannot distinguish a working account from an exhausted one.
+/// Cache only the denial bit, never account details or provider messages.
+pub async fn usage_limited() -> Result<bool> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<bool>)>> = Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if let Some((when, value)) = *cache {
+        if when.elapsed() < Duration::from_secs(30) {
+            return value.context("Usage status unavailable");
+        }
+    }
+    let result = timeout(CONTROL, async {
+        let mut session = Session::connect().await?;
+        let limits = session.call("account/rateLimits/read", json!({})).await?;
+        Ok::<_, anyhow::Error>(!limits["ordinaryUsageAllowed"].as_bool().context(INVALID)?)
+    }).await.ok().and_then(Result::ok);
+    *cache = Some((std::time::Instant::now(), result));
+    result.context("Usage status unavailable")
+}
+
 pub async fn probe() -> Result<()> {
     timeout(STARTUP, Session::connect())
         .await
@@ -388,6 +407,7 @@ impl Session {
             .map_err(|_| anyhow!("Native read failed"))?;
         ensure!(line.last() == Some(&b'\n'), "Incomplete native response");
         let msg: Value = serde_json::from_slice(line).map_err(|_| anyhow!(INVALID))?;
+        ensure!(!crate::cua_client::exhausted(&msg["error"]), crate::cua_client::LIMIT);
         line.clear();
         ensure!(
             msg.is_object() && msg["error"].is_null(),
@@ -469,8 +489,12 @@ impl Session {
                         answer = Some(text.to_owned());
                     }
                 }
-                Some("error") if p["turnId"] == turn => bail!("Native turn failed"),
+                Some("error") if p["turnId"] == turn => {
+                    ensure!(!crate::cua_client::exhausted(&p["error"]), crate::cua_client::LIMIT);
+                    bail!("Native turn failed");
+                }
                 Some("turn/completed") if p["turn"]["id"] == turn => {
+                    ensure!(!crate::cua_client::exhausted(&p["turn"]["error"]), crate::cua_client::LIMIT);
                     ensure!(
                         p["turn"]["status"] == "completed" && p["turn"]["error"].is_null(),
                         "Native turn incomplete"
