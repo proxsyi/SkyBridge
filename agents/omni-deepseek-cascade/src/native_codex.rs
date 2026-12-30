@@ -58,8 +58,10 @@ pub struct CodexModelSettings {
     pub fast: bool,
 }
 
-/// The chosen model and what was last chosen for each model. With no model chosen,
-/// turns carry no overrides at all.
+const BRIDGE_MODEL: &str = "gpt-6-luna";
+const BRIDGE_EFFORT: &str = "low";
+
+/// A default turn ignores remembered overrides until a model is explicitly selected.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexSettings {
@@ -105,7 +107,7 @@ impl CodexSettings {
             .all(|value| is_token(value))
     }
 
-    /// Select a model from the live list. `None` returns to the app server's default.
+    /// Select a model from the live list. `None` restores the bridge default.
     /// Without `controls`, the model gets back what was last chosen for it, less
     /// anything it no longer supports. An error changes nothing.
     pub fn choose(
@@ -147,9 +149,9 @@ impl CodexSettings {
         Ok(())
     }
 
-    /// The selected model, or the name used for the app server's own default.
+    /// The model sent for the next turn.
     pub fn model_id(&self) -> &str {
-        self.model.as_deref().unwrap_or("codex-default")
+        self.model.as_deref().unwrap_or(BRIDGE_MODEL)
     }
 
     /// Only what affects a turn: the selected model and its controls.
@@ -162,7 +164,11 @@ impl CodexSettings {
 
     fn turn(&self) -> TurnSettings {
         let Some(model) = &self.model else {
-            return TurnSettings::default();
+            return TurnSettings {
+                model: Some(BRIDGE_MODEL.into()),
+                effort: Some(BRIDGE_EFFORT.into()),
+                fast: false,
+            };
         };
         let saved = self.per_model.get(model).cloned().unwrap_or_default();
         TurnSettings { model: Some(model.clone()), effort: saved.effort, fast: saved.fast }
@@ -251,7 +257,7 @@ fn read_page(page: &Value, models: &mut Vec<CodexModel>) -> Result<Option<String
         models.push(CodexModel {
             id: id.to_owned(),
             name: item["displayName"].as_str().filter(|name| !name.is_empty()).unwrap_or(id).to_owned(),
-            is_default: item["isDefault"] == true,
+            is_default: id == BRIDGE_MODEL && efforts.iter().any(|effort| effort == BRIDGE_EFFORT),
             default_effort: item["defaultReasoningEffort"].as_str().map(str::to_owned),
             fast: item["serviceTiers"]
                 .as_array()
@@ -824,13 +830,13 @@ mod tests {
     fn model_pages_keep_only_visible_models_that_accept_screenshots() {
         let models = catalog();
         assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["alpha", "beta"]);
-        assert!(models[0].is_default && models[0].fast && !models[1].fast);
+        assert!(!models[0].is_default && models[0].fast && !models[1].fast);
         assert_eq!(models[0].efforts, ["low", "medium"]);
         assert!(read_page(&json!({"data": null}), &mut Vec::new()).is_err());
     }
 
     #[test]
-    fn turn_settings_are_validated_per_model_and_absent_by_default() {
+    fn turn_settings_are_validated_per_model_and_reset_to_luna_low() {
         let models = catalog();
         let params = |settings: &CodexSettings| {
             let mut params = json!({"threadId": "t"});
@@ -841,7 +847,7 @@ mod tests {
             Some(CodexModelSettings { effort: Some(effort.into()), fast })
         };
         let mut settings = CodexSettings::default();
-        assert_eq!(params(&settings), json!({"threadId": "t"}));
+        assert_eq!(params(&settings), json!({"threadId": "t", "model": "gpt-6-luna", "effort": "low"}));
 
         settings.choose(&models, Some("alpha".into()), controls("low", true)).unwrap();
         let alpha = json!({"threadId": "t", "model": "alpha", "effort": "low", "serviceTier": "priority"});
@@ -859,6 +865,6 @@ mod tests {
         settings.choose(&models, Some("alpha".into()), None).unwrap();
         assert_eq!(params(&settings), alpha);
         settings.choose(&[], None, None).unwrap();
-        assert_eq!(params(&settings), json!({"threadId": "t"}));
+        assert_eq!(params(&settings), json!({"threadId": "t", "model": "gpt-6-luna", "effort": "low"}));
     }
 }
