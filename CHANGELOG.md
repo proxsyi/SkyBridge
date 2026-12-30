@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate direct answers from requests for input. Show when a reply is needed and keep listening during the handoff.
+
 - End speech over background noise with quiet dips and prepare the first action before screen capture. Explain when a changing screen prevents dispatch.
 
 - Explain unrecognized speech, recover stalled recognition, show model limits and keep capability checks and traces aligned with the chosen model.
