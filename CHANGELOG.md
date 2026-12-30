@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep spoken requests from waiting on cancelled drafts or thread cleanup, and refresh stale screen input before sending.
+
 - Add an optional native app-server backend using the local ChatGPT sign-in, reusable session threads and turn interruption.
 
 - Show standalone replies once, color them only when specified, and wait for input instead of redrawing. Limit the initial wait for generic chat output to 15 seconds.

@@ -3562,6 +3562,13 @@ impl SessionOrchestrator {
             }
         };
         let decision = std::panic::AssertUnwindSafe(decision).catch_unwind();
+        // Native setup counts against the same hard freshness deadline. Let a
+        // completed label use the remaining time rather than dropping it at 4s.
+        let request_budget = if matches!(self.cua, CuaClient::Codex(..)) {
+            MAX_DECISION_WAIT
+        } else {
+            DECISION_TIMEOUT
+        };
         let deadline = heard.arrived + MAX_DECISION_WAIT;
         let failure = if Instant::now() >= deadline {
             "waited_too_long"
@@ -3570,7 +3577,7 @@ impl SessionOrchestrator {
                 biased;
                 _ = heard.superseded.cancelled() => return None,
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => "waited_too_long",
-                decision = tokio::time::timeout(DECISION_TIMEOUT, decision) => match decision {
+                decision = tokio::time::timeout(request_budget, decision) => match decision {
                     Ok(Ok(Ok(_))) if Instant::now() >= deadline => "waited_too_long",
                     Ok(Ok(Ok(intent))) => return Some((intent, decided, key)),
                     Ok(Ok(Err(failure))) => failure,
@@ -3580,7 +3587,11 @@ impl SessionOrchestrator {
             }
         };
         warn!(session_id = %self.session_id, utterance = heard.utterance, failure, "no spoken decision; utterance dropped");
-        self.report_refusal(SPEECH_NOT_ROUTED).await;
+        if matches!(self.cua, CuaClient::Codex(..)) && matches!(failure, "timed_out" | "waited_too_long") {
+            self.report_refusal(("speech_not_routed", "Codex took too long. Please repeat your request.")).await;
+        } else {
+            self.report_refusal(SPEECH_NOT_ROUTED).await;
+        }
         None
     }
 

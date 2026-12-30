@@ -159,7 +159,20 @@ impl CuaClient {
                 if cancel.is_cancelled() {
                     return Ok(CuaStreamOutcome::Cancelled { partial_content: String::new(), telemetry });
                 }
-                let (raw_content, pending) = result?;
+                let (raw_content, pending) = result.map_err(|err| {
+                    let stage = match err.to_string().as_str() {
+                        "Missing native final answer" => "no_final",
+                        "Unexpected native tool activity" => "tool_rejected",
+                        "Native turn failed" | "Native turn incomplete" => "provider_failure",
+                        "Expected a JPEG frame" => "image_format",
+                        "Native turn setup timed out" => "setup_timeout",
+                        "Native request failed" => "rpc_failure",
+                        _ if err.is::<crate::realtime_socket::RetiredFrame>() => "retired_before_send",
+                        _ => "transport",
+                    };
+                    tracing::warn!(stage, turn_index, "native model request failed");
+                    err
+                })?;
                 admit_http_frame(floor, capture, true)?;
                 anyhow::ensure!(raw_content.len() <= MAX_REPLY_BYTES, "Native reply too long");
                 if !raw_content.is_empty() {
@@ -1558,6 +1571,31 @@ pub fn sanitize_host_session_context(ctx: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires explicit synthetic inference consent"]
+    async fn native_voice_reply() -> Result<()> {
+        anyhow::ensure!(std::env::var("SKY_BRIDGE_NATIVE_SMOKE").as_deref() == Ok("1"));
+        let image = std::env::var("SKY_BRIDGE_TEST_IMAGE")?;
+        let jpeg_bytes = base64::engine::general_purpose::STANDARD.decode(image.split_once(',').unwrap().1)?;
+        let frame = CuaFrameInput { width: 128, height: 128, capture_ntp_ms: 1, jpeg_bytes };
+        let goal = "Tell me the color of this image in a note.";
+        let client = CuaClient::Codex(Default::default(), None);
+        if std::env::var_os("SKY_BRIDGE_TEST_LABEL").is_some() {
+            use crate::spoken_intent::{route_with_primary_model, SpokenIntent, SpokenIntentInput};
+            let input = SpokenIntentInput { transcript: goal, active_goal: None, held: false, queued: 0 };
+            let label = tokio::time::timeout(Duration::from_secs(5),
+                route_with_primary_model(&client, input, CancellationToken::new())).await?;
+            anyhow::ensure!(matches!(label, Ok(SpokenIntent::Instruction)));
+            return Ok(());
+        }
+        let messages = CuaConversationHistory::new(goal, 2).build_once(&frame, None, false).2;
+        let mut reply = String::new();
+        let mut sink = FnDeltaSink(|s: &str| { reply.push_str(s); Ok(()) });
+        client.stream_turn_with_thinking(1,&frame,messages,false,CancellationToken::new(),&mut sink).await?;
+        anyhow::ensure!(reply.contains("note") && reply.to_lowercase().contains("blue"));
+        Ok(())
+    }
 
     /// Explicit opt-in only: consumes at most three turns, never dispatches actions.
     #[tokio::test]

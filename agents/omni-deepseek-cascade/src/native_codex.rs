@@ -48,7 +48,19 @@ pub(crate) struct Pending {
 
 impl Pending {
     pub(crate) fn accept(mut self) {
-        *self.slot = Some(self.session);
+        if self.session.history.is_empty() {
+            // A label is complete. Never keep the caller waiting for housekeeping,
+            // or expose a previous transcript to another classification.
+            tokio::spawn(async move {
+                let params = json!({"threadId": self.session.thread});
+                if matches!(timeout(CONTROL, self.session.call("thread/unsubscribe", params)).await, Ok(Ok(_))) {
+                    self.session.thread.clear();
+                    *self.slot = Some(self.session);
+                }
+            });
+        } else {
+            *self.slot = Some(self.session);
+        }
     }
 }
 
@@ -66,7 +78,16 @@ impl NativeCodex {
         let cancel = cancel.child_token();
         let _on_drop = cancel.clone().drop_guard();
         let prepare = async {
-            let mut slot = lane.clone().lock_owned().await;
+            // A superseded draft can still be draining an interrupt. A final must
+            // not spend its decision window waiting behind that cancelled work.
+            let mut slot = if speech && !messages.last().is_some_and(|m| m["role"] == "system") {
+                match lane.clone().try_lock_owned() {
+                    Ok(slot) => slot,
+                    Err(_) => Arc::new(Mutex::new(None)).lock_owned().await,
+                }
+            } else {
+                lane.clone().lock_owned().await
+            };
             let (_, history) = messages.split_last().context("Missing turn")?;
             // Only reuse a thread if all its inputs and outputs are still in the
             // caller's allowed history, including the original frame and instructions.
@@ -87,7 +108,11 @@ impl NativeCodex {
             let mut params = json!({"threadId": session.thread, "environments": []});
             params["input"] = input(messages, warm)?;
             let request = session.request("turn/start", params)?;
-            ensure!(admit() && !cancel.is_cancelled(), "Native input expired");
+            ensure!(!cancel.is_cancelled(), CANCELLED);
+            if !admit() {
+                // No bytes written: the caller may resample exactly once.
+                return Err(crate::realtime_socket::RetiredFrame.into());
+            }
             session.write(&request).await?;
             Ok::<_, anyhow::Error>((slot, session))
         };
@@ -101,12 +126,7 @@ impl NativeCodex {
         tokio::spawn(async move {
             let answer = session.finish(&cancel).await?;
             ensure!(!cancel.is_cancelled(), CANCELLED);
-            if speech {
-                let params = json!({"threadId": session.thread});
-                timeout(CONTROL, session.call("thread/unsubscribe", params)).await
-                    .context("Native classification cleanup timed out")??;
-                session.thread.clear();
-            } else {
+            if !speech {
                 session.history.push(json!({"role":"assistant", "content":answer.trim()}));
             }
             Ok((answer, Pending { slot, session }))
