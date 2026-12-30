@@ -1685,6 +1685,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_profile_ice_is_per_peer_and_survives_disconnect_window() {
+        use sky_bridge_protocol::proxy::SplitPeer;
+        use sky_bridge_protocol::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
+        use sky_bridge_protocol::ServerWireEvent;
+
+        let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {
+            Json(json!({"data":[{"id":"demo"}]}))
+        }))).await;
+        let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(
+            BridgeRoutingMode::Custom, format!("{relay}/p/demo/v1"),
+        )));
+        // Inspect the HTTP answer before the same-host simulator filters candidates.
+        let (tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        let gateway = serve(crate::upstream_router::build_bridge_gateway_router(target.clone())
+            .layer(axum::Extension(SplitPeer { pid: std::process::id(), addr: ([127, 0, 0, 1], 9876).into() }))
+            .layer(axum::middleware::map_response(move |response: Response| {
+                let tx = tx.clone();
+                async move {
+                    let (parts, body) = response.into_parts();
+                    let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+                    tx.send(answer["transport"]["sdp"].as_str().unwrap().to_owned()).unwrap();
+                    Response::from_parts(parts, axum::body::Body::from(bytes))
+                }
+            }))).await;
+        let connect = || SkyBridgeSimClient::connect(
+            SimConnectOptions { base_url: gateway.clone(), ..Default::default() },
+            Arc::new(RecordingActionExecutor::default()),
+        );
+        let port = |sdp: String| {
+            let mut ports = HashSet::new();
+            for line in sdp.lines().filter(|line| line.starts_with("a=candidate:")) {
+                let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                assert!(fields[2].eq_ignore_ascii_case("udp") && fields[4] == "127.0.0.1"
+                    && fields[7] == "host", "expected only IPv4 loopback UDP host candidates");
+                ports.insert(fields[5].parse::<u16>().unwrap());
+            }
+            assert_eq!(ports.len(), 1);
+            assert!(!ports.contains(&0));
+            ports.into_iter().next().unwrap()
+        };
+        let sim = connect().await.unwrap();
+        let first = port(answers.try_recv().unwrap());
+        let peer = target.read().unwrap().generation.test_handle();
+        assert!(peer.is_connected());
+        let other = connect().await.unwrap();
+        assert_ne!(first, port(answers.try_recv().unwrap()));
+        other.close().await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert!(peer.is_connected());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let epoch = peer.input_epoch();
+            sim.send_input_nack().await.unwrap();
+            while peer.input_epoch() == epoch {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            peer.send_safety_started("ice-check").await.unwrap();
+            let mut events = sim.server_events_rx.lock().await;
+            loop {
+                if matches!(events.recv().await.unwrap(), ServerWireEvent::ComputerSafetyStarted { check_id } if check_id == "ice-check") {
+                    break;
+                }
+            }
+        }).await.expect("bidirectional DataChannel after the ICE disconnect window");
+        sim.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn profile_stop_disconnects_and_blocks_reconnect_until_restart() {
         use sky_bridge_protocol::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
         let relay = serve(Router::new().route("/p/demo/v1/models", get(|| async {

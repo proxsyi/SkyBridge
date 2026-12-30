@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep same-Mac profile sessions on separate loopback UDP ports so WebRTC does not switch between local and VPN interfaces.
+
 - Clear stale status on reconnect and report interrupted tasks without replaying them.
 
 - Pair automatic screen updates with on-demand screen, visible text and execution result tools. Execution Feedback now controls only unsolicited reports.
