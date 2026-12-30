@@ -1136,7 +1136,10 @@ private final class CodexModelsModel: ObservableObject {
     }
 
     var controls: CodexModelControls {
-        settings?.model.flatMap { settings?.per_model[$0] } ?? CodexModelControls(effort: nil, fast: false)
+        guard let model = settings?.model else {
+            return CodexModelControls(effort: "low", fast: false)
+        }
+        return settings?.per_model[model] ?? CodexModelControls(effort: nil, fast: false)
     }
 
     func refresh(adminBaseURL: String) async {
@@ -1221,9 +1224,9 @@ private struct CodexModelRow: View {
                     get: { model ?? "" },
                     set: { codex.choose($0.isEmpty ? nil : $0, adminBaseURL: adminBaseURL) }
                 )) {
-                    Text("Default model").tag("")
+                    Text("Default · GPT-6-Luna · Low").tag("")
                     ForEach(codex.models) { option in
-                        Text(option.is_default ? "\(option.name) (default)" : option.name).tag(option.id)
+                        Text(option.name).tag(option.id)
                     }
                     if let model, selected == nil {
                         Text(codex.models.isEmpty ? model : "\(model) (unavailable)").tag(model)
@@ -1277,6 +1280,10 @@ private struct CodexModelRow: View {
             .controlSize(.small)
             .disabled(codex.isBusy)
 
+            if model == nil, selected == nil, !codex.models.isEmpty {
+                Text("Luna on Low is unavailable. Choose another model.")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
             if let failure = codex.failure ?? codex.listFailure {
                 HStack(spacing: 6) {
                     Text(failure).font(.caption2).foregroundStyle(.orange)

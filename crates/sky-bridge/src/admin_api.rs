@@ -1016,7 +1016,7 @@ const CODEX_LIST_FAILED: &str = "Could not list models. Check the Codex installa
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodexModelUpdate {
-    /// `null` returns to the app server's default model.
+    /// `null` restores the bridge default.
     model: Option<String>,
     /// Absent restores what was last chosen for this model.
     controls: Option<CodexModelSettings>,

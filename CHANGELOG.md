@@ -6,7 +6,7 @@
 
 - Explain unrecognized speech, recover stalled recognition, show model limits and keep capability checks and traces aligned with the chosen model.
 
-- Choose the native backend's model, effort and fast mode from the menu, using the models available to your sign-in. Each model remembers its own settings, and changes apply from the next turn for both speech and actions. Without a choice, the app server's default is used as before.
+- Choose the native backend's model, effort and fast mode from the menu, using the models available to your sign-in. Each model remembers its own settings, and changes apply from the next turn for both speech and actions. The default selection uses GPT-6-Luna with low effort and Fast off. Explicit choices are preserved.
 
 - Report model limits to Skydive and direct users to switch models in SkyBridge Settings.
 

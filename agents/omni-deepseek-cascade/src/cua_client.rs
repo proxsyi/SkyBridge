@@ -1619,8 +1619,8 @@ mod tests {
     fn native_turns_report_the_settings_they_were_pinned_to() {
         let settings = crate::SharedCodexSettings::default();
         let client = CuaClient::Codex(crate::native_codex::NativeCodex::with_settings(settings.clone()), None);
-        let plain = json!({"transport": "codex", "messages": []});
-        assert_eq!(client.model(), "codex-default");
+        let plain = json!({"transport": "codex", "messages": [], "model": "gpt-6-luna", "effort": "low"});
+        assert_eq!(client.model(), "gpt-6-luna");
         assert_eq!(client.build_request_body_with_thinking(vec![], false), plain);
 
         *settings.write().unwrap() = serde_json::from_value(json!({
@@ -1628,7 +1628,7 @@ mod tests {
         })).unwrap();
         let turn = client.for_turn();
         *settings.write().unwrap() = Default::default();
-        assert_eq!(client.model(), "codex-default");
+        assert_eq!(client.model(), "gpt-6-luna");
         // The guarded clone that runs the turn keeps what the trace recorded.
         for pinned in [turn.with_frame_floor(std::sync::Arc::new(|| None)), turn] {
             assert_eq!(pinned.model(), "alpha");
