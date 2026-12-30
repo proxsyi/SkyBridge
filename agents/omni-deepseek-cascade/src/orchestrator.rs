@@ -89,6 +89,15 @@ impl CascadeOrchestratorBackend {
         })
     }
 
+    /// Follow these model settings on the native backend. Other backends ignore them.
+    #[must_use]
+    pub fn with_codex_settings(mut self, settings: crate::SharedCodexSettings) -> Self {
+        if let CuaClient::Codex(native, _) = &mut self.cua {
+            *native = crate::native_codex::NativeCodex::with_settings(settings);
+        }
+        self
+    }
+
     /// Only the embedded same-Mac profile owns a local foreground observer.
     #[must_use]
     pub fn with_frontmost(self, observer: Frontmost) -> Self {
@@ -182,10 +191,10 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             offer,
             handle,
             self.config.clone(),
-            if matches!(self.cua, CuaClient::Realtime(_) | CuaClient::Codex(..)) {
-                CuaClient::new(&self.config)?
-            } else {
-                self.cua.clone()
+            match &self.cua {
+                CuaClient::Realtime(_) => CuaClient::new(&self.config)?,
+                CuaClient::Codex(native, _) => CuaClient::Codex(native.unpooled(), None),
+                _ => self.cua.clone(),
             },
             self.sampler.clone(),
             self.spoken_intent.clone(),
@@ -200,7 +209,7 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             session_id = %session_id,
             provider = self.config.provider.as_str(),
             voice_protocol = self.config.voice_protocol.as_str(),
-            cua_model = %self.config.cua_model,
+            cua_model = %self.cua.model(),
             coord_space = ?self.config.resolved_coord_space(),
             reasoning_effort = %reasoning_effort,
             session_thinking_requested = static_thinking,
@@ -930,6 +939,27 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         }
     }
 
+    async fn on_unheard(&self, epoch: Option<u64>, message: &'static str) {
+        let Some(orch) = self.target.upgrade() else { return };
+        // Queue only fixed feedback; Stop and replacement must win over stale speech.
+        let heard = orch.state.lock().await.generation_epoch;
+        tokio::spawn(async move {
+            let _start = orch.run_start.lock().await;
+            let idle = {
+                let st = orch.state.lock().await;
+                if st.closed || !st.session_ready
+                    || epoch.is_some_and(|e| e != heard || e != st.generation_epoch || e < st.speech_epoch_floor) {
+                    return;
+                }
+                st.active_run.is_none()
+            };
+            if idle {
+                let _ = orch.handle.update_cursor_label(HUD_STATUS_LABEL_ID, Some(message)).await;
+            }
+            orch.report_refusal(("speech_not_heard", message)).await;
+        });
+    }
+
     async fn on_spoken_instruction(
         &self,
         utterance: u32,
@@ -1046,7 +1076,12 @@ impl SessionOrchestrator {
             VoiceProtocol::None => None,
         };
         let guardian = crate::guardian::Reviewer::for_session(&config)?;
-        let tracer = SessionModelTracer::spawn_if_enabled(&config, &session_id, &offer);
+        // Name the model selected at the start. Each turn records its own settings.
+        let trace_config = AgentServerConfig {
+            cua_model: cua.model().into_owned(),
+            ..(*config).clone()
+        };
+        let tracer = SessionModelTracer::spawn_if_enabled(&trace_config, &session_id, &offer);
 
         Ok(Arc::new_cyclic(|target| Self {
             session_id: session_id.clone(),
@@ -1990,12 +2025,13 @@ impl SessionOrchestrator {
                 capture_ntp_ms: cua_frame.capture_ntp_ms,
                 jpeg_bytes: if text_only { Vec::new() } else { cua_frame.jpeg_bytes.clone() },
             };
+            let turn_client = self.cua.for_turn();
             let trace_req_body = self.tracer.as_ref().map(|_| {
                 let mut recorded = messages.clone();
                 if text_context.is_some() {
                     text_context::attach(&mut recorded, text_context::WITHHELD);
                 }
-                self.cua
+                turn_client
                     .build_request_body_with_thinking(recorded, turn_enable_thinking)
             });
             // Added last, so the text reaches the live request but not the trace or the history.
@@ -2010,7 +2046,7 @@ impl SessionOrchestrator {
                 task_id,
                 turn = turn_index,
                 provider = self.config.provider.as_str(),
-                cua_model = self.cua.model(),
+                cua_model = %turn_client.model(),
                 enable_thinking = turn_enable_thinking,
                 is_verification,
                 wait_fresh_ms = round2(sampled.wait_fresh_ms),
@@ -2048,7 +2084,7 @@ impl SessionOrchestrator {
             // RTT, not provider inference) from the model-request critical path
             // without changing what either one does. See `fire_concurrently`.
             let handle = self.handle.clone();
-            let mut client = self.cua.with_observation_floor(
+            let mut client = turn_client.with_observation_floor(
                 observation_epoch,
                 text_context.as_ref().map(|context| context.valid_until()),
                 move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)),
@@ -2056,7 +2092,7 @@ impl SessionOrchestrator {
             // Never pool a thread carrying single-use text observations.
             if text_context.is_some() {
                 if let CuaClient::Codex(native, _) = &mut client {
-                    *native = Default::default();
+                    *native = native.unpooled();
                 }
             }
             // Text-only turns never gain a picture. Guarded drafts and ordered dictation accept
@@ -3520,13 +3556,23 @@ impl SessionOrchestrator {
     /// `None` means the utterance must be dropped. The user is told, unless newer input
     /// overtook it. Running and held work stays as it is. The key is the state that was decided on.
     async fn decide(
-        &self,
+        self: &Arc<Self>,
         heard: &HeardInstruction,
         previous: Option<&PendingSpeech>,
     ) -> Option<(SpokenIntent, DecisionFence, PreviewKey)> {
         use futures_util::FutureExt;
         let (decided, key, pending) = {
-            let st = self.state.lock().await;
+            // Either decision may be parked while the other needs state. Never leave
+            // a parked waiter at the front of the mutex queue.
+            let st = loop {
+                if let Ok(st) = self.state.try_lock() {
+                    break st;
+                }
+                if heard.superseded.is_cancelled() {
+                    return None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            };
             // From here on, the fence taken in this same lock also catches newer input.
             if heard.superseded.is_cancelled() {
                 return None;
@@ -3608,17 +3654,35 @@ impl SessionOrchestrator {
             }
         };
         warn!(session_id = %self.session_id, utterance = heard.utterance, failure, "no spoken decision; utterance dropped");
-        if failure == sky_bridge_protocol::LIMIT_CODE {
-            let _start = self.run_start.lock().await;
-            if !heard.superseded.is_cancelled() && decided.still_applies(&*self.state.lock().await, false) {
-                self.report_refusal((sky_bridge_protocol::LIMIT_CODE, sky_bridge_protocol::LIMIT_MESSAGE)).await;
-                let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, Some(sky_bridge_protocol::LIMIT_MESSAGE)).await;
-            }
+        let refusal = if failure == sky_bridge_protocol::LIMIT_CODE {
+            (sky_bridge_protocol::LIMIT_CODE, sky_bridge_protocol::LIMIT_MESSAGE)
         } else if matches!(self.cua, CuaClient::Codex(..)) && matches!(failure, "timed_out" | "waited_too_long") {
-            self.report_refusal(("speech_not_routed", "Codex took too long. Please repeat your request.")).await;
+            ("speech_not_routed", "Codex took too long. Check for earlier actions or type your request.")
         } else {
-            self.report_refusal(SPEECH_NOT_ROUTED).await;
-        }
+            SPEECH_NOT_ROUTED
+        };
+        // Routing can park one decision while applying another. A parked decision
+        // must not own or queue for the lock used to start or stop a task.
+        let orch = self.clone();
+        let superseded = heard.superseded.clone();
+        tokio::spawn(async move {
+            let _start = orch.run_start.lock().await;
+            let limit = refusal.0 == sky_bridge_protocol::LIMIT_CODE;
+            let show_label = {
+                let st = orch.state.lock().await;
+                let current = decided.still_applies(&st, false);
+                if superseded.is_cancelled() || st.closed || (limit && !current) {
+                    return;
+                }
+                // A queued start can advance the epoch without superseding this
+                // request. Report its failure without overwriting the new task.
+                current && (st.active_run.is_none() || limit)
+            };
+            orch.report_refusal(refusal).await;
+            if show_label {
+                let _ = orch.handle.update_cursor_label(HUD_STATUS_LABEL_ID, Some(refusal.1)).await;
+            }
+        });
         None
     }
 
@@ -3803,7 +3867,15 @@ impl SessionOrchestrator {
             }
             ClientEvent::AudioPcm16kMono { samples } => {
                 if let Some(speech) = self.speech.as_ref() {
-                    let epoch = self.state.lock().await.generation_epoch;
+                    let epoch = {
+                        let mut st = self.state.lock().await;
+                        if st.session_ready && !st.closed && st.preconnect.is_none() && self.spoken_intent.is_none() {
+                            if let CuaClient::Codex(native, _) = &self.cua {
+                                st.preconnect = Some(PreconnectJob(native.prepare_speech()));
+                            }
+                        }
+                        st.generation_epoch
+                    };
                     speech.push_audio_pcm16k_mono(samples, epoch);
                 }
             }

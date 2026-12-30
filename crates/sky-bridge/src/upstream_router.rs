@@ -33,11 +33,13 @@ pub struct DynamicUpstreamTarget {
     pub mode: BridgeRoutingMode,
     pub upstream_url: String,
     pub(crate) generation: Arc<crate::profile_adapter::Generation>,
+    /// Model settings for the native backend. Changing them never switches or restarts a session.
+    pub(crate) codex: sky_bridge_agent_server::SharedCodexSettings,
 }
 
 impl DynamicUpstreamTarget {
     pub fn new(mode: BridgeRoutingMode, upstream_url: String) -> Self {
-        Self { mode, upstream_url, generation: Default::default() }
+        Self { mode, upstream_url, generation: Default::default(), codex: Default::default() }
     }
 
     pub fn switch(&mut self, mode: BridgeRoutingMode, upstream_url: String) {
@@ -164,9 +166,9 @@ async fn handle_dynamic_signaling(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (upstream_url, generation) = {
+    let (upstream_url, generation, codex) = {
         let target = state.target.read().unwrap();
-        (target.upstream_url.trim().to_owned(), target.generation.clone())
+        (target.upstream_url.trim().to_owned(), target.generation.clone(), target.codex.clone())
     };
 
     if let Some(profile) = crate::profile_adapter::Profile::parse(&upstream_url) {
@@ -177,7 +179,7 @@ async fn handle_dynamic_signaling(
         if profile.verify().await.is_err() {
             return (StatusCode::SERVICE_UNAVAILABLE, "Profile model unavailable").into_response();
         }
-        let Ok(router) = profile.router(generation.clone(), peer.map(|p| p.0)).await else {
+        let Ok(router) = profile.router(generation.clone(), peer.map(|p| p.0), codex).await else {
             return (StatusCode::SERVICE_UNAVAILABLE, "Profile adapter unavailable").into_response();
         };
         {

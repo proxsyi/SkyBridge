@@ -292,8 +292,8 @@ func run() async throws {
     if frame.blocked {
       await current?.discard()
       current = nil
-      // Rust retires the matching speculative preview on an empty final.
-      if frame.tag == UInt8(ascii: "e") { reply(["id": Int(frame.id), "text": ""]) }
+      // Not an empty final: nothing was recognized on purpose, so the helper is not at fault.
+      if frame.tag == UInt8(ascii: "e") { reply(["id": Int(frame.id), "blocked": true]) }
       continue
     }
     switch frame.tag {

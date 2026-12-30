@@ -53,6 +53,15 @@ struct BridgeStatusResponse: Codable {
         }
     }
 
+    /// Matches the bridge's fixed limit message, which is never shown as is.
+    var usageLimited: Bool {
+        upstream_error == "Your limits have been reached. Switch models in SkyBridge Settings."
+    }
+
+    var unhealthyLabel: String {
+        usageLimited ? "Limit reached" : (keyError ?? "Waiting")
+    }
+
     var customRouteReady: Bool {
         mode == "custom" && system_route_installed && cert_trusted != false && route_watchdog_ready != false
     }
@@ -1078,6 +1087,210 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private struct CodexModelOption: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let is_default: Bool
+    let efforts: [String]
+    let default_effort: String?
+    let fast: Bool
+}
+
+private struct CodexModelControls: Codable {
+    var effort: String?
+    var fast: Bool
+}
+
+private struct CodexModelSettings: Decodable {
+    let model: String?
+    let per_model: [String: CodexModelControls]
+}
+
+private struct CodexModelsResponse: Decodable {
+    /// Only a listing reports models. A confirmed change reports settings alone.
+    let models: [CodexModelOption]?
+    let settings: CodexModelSettings?
+    let error: String?
+}
+
+private struct CodexModelUpdate: Encodable {
+    let model: String?
+    let controls: CodexModelControls?
+}
+
+/// Shows the models and settings the bridge reports. A change counts only once it is saved.
+@MainActor
+private final class CodexModelsModel: ObservableObject {
+    @Published private(set) var models: [CodexModelOption] = []
+    @Published private(set) var settings: CodexModelSettings?
+    @Published private(set) var isBusy = false
+    @Published private(set) var failure: String?
+    /// Only a successful listing clears this, so saving a choice keeps Retry available.
+    @Published private(set) var listFailure: String?
+
+    /// The chosen model, or the reported default when none is chosen.
+    var selected: CodexModelOption? {
+        guard let settings else { return nil }
+        guard let model = settings.model else { return models.first { $0.is_default } }
+        return models.first { $0.id == model }
+    }
+
+    var controls: CodexModelControls {
+        settings?.model.flatMap { settings?.per_model[$0] } ?? CodexModelControls(effort: nil, fast: false)
+    }
+
+    func refresh(adminBaseURL: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+        apply(await Self.request(adminBaseURL: adminBaseURL), fallback: "Could not load models.")
+        listFailure = failure
+    }
+
+    /// Pass no controls to restore what was last chosen for the model.
+    func choose(_ model: String?, controls: CodexModelControls? = nil, adminBaseURL: String) {
+        guard !isBusy else { return }
+        isBusy = true
+        Task {
+            let update = CodexModelUpdate(model: model, controls: controls)
+            let response = await Self.request(adminBaseURL: adminBaseURL, update: update)
+            apply(response, fallback: "Model change not confirmed.")
+            isBusy = false
+        }
+    }
+
+    private func apply(_ response: CodexModelsResponse?, fallback: String) {
+        guard let response else {
+            failure = fallback
+            return
+        }
+        failure = response.error
+        if let listed = response.models, response.error == nil { models = listed }
+        if let saved = response.settings { settings = saved }
+    }
+
+    private static func request(
+        adminBaseURL: String,
+        update: CodexModelUpdate? = nil
+    ) async -> CodexModelsResponse? {
+        guard let url = URL(string: "\(adminBaseURL)/admin/v1/codex-models"),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              ["127.0.0.1", "::1", "[::1]", "localhost"].contains(url.host?.lowercased() ?? "")
+        else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        // Listing starts the local app server, which can take several seconds.
+        req.timeoutInterval = 15
+        do {
+            if let update {
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONEncoder().encode(update)
+            }
+            let (data, resp) = try await URLSession.shared.data(for: req, delegate: RejectRedirects())
+            guard let http = resp as? HTTPURLResponse, http.url == url else { return nil }
+            // A refusal carries a fixed message in the same shape.
+            return try JSONDecoder().decode(CodexModelsResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// Model, effort and fast mode for the native backend.
+private struct CodexModelRow: View {
+    let adminBaseURL: String
+    @StateObject private var codex = CodexModelsModel()
+
+    private var fastHelp: String {
+        guard let selected = codex.selected else { return "Fast mode needs an available model" }
+        guard selected.fast else { return "This model has no fast mode" }
+        return codex.controls.fast ? "Fast mode is on" : "Fast mode is off"
+    }
+
+    var body: some View {
+        let selected = codex.selected
+        let controls = codex.controls
+        let model = codex.settings?.model
+        let isFast = selected != nil && controls.fast
+
+        VStack(alignment: .leading, spacing: 4) {
+            // Model names can fill the panel, so effort and fast mode get their own line.
+            VStack(alignment: .leading, spacing: 4) {
+                Picker("Model", selection: Binding(
+                    get: { model ?? "" },
+                    set: { codex.choose($0.isEmpty ? nil : $0, adminBaseURL: adminBaseURL) }
+                )) {
+                    Text("Default model").tag("")
+                    ForEach(codex.models) { option in
+                        Text(option.is_default ? "\(option.name) (default)" : option.name).tag(option.id)
+                    }
+                    if let model, selected == nil {
+                        Text(codex.models.isEmpty ? model : "\(model) (unavailable)").tag(model)
+                    }
+                }
+                .help("Models available to your ChatGPT sign-in")
+
+                HStack(spacing: 6) {
+                    if let selected, !selected.efforts.isEmpty {
+                        Picker("Effort", selection: Binding(
+                            get: { controls.effort ?? "" },
+                            set: { effort in
+                                // Picking the current value again must not select the default model.
+                                guard effort != controls.effort ?? "" else { return }
+                                codex.choose(
+                                    selected.id,
+                                    controls: CodexModelControls(effort: effort.isEmpty ? nil : effort, fast: isFast),
+                                    adminBaseURL: adminBaseURL
+                                )
+                            }
+                        )) {
+                            Text(selected.default_effort.map { "Default (\($0))" } ?? "Default effort").tag("")
+                            ForEach(selected.efforts, id: \.self) { Text($0.capitalized).tag($0) }
+                        }
+                        .fixedSize()
+                        .help("Reasoning effort for this model. Higher effort can delay spoken requests.")
+                    }
+
+                    Button {
+                        guard let selected else { return }
+                        codex.choose(
+                            selected.id,
+                            controls: CodexModelControls(effort: controls.effort, fast: !isFast),
+                            adminBaseURL: adminBaseURL
+                        )
+                    } label: {
+                        Image(systemName: isFast ? "bolt.fill" : "bolt")
+                            .foregroundStyle(isFast ? Color.yellow : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selected?.fast != true)
+                    .help(fastHelp)
+                    .accessibilityLabel("Fast mode")
+                    .accessibilityValue(isFast ? "On" : "Off")
+
+                    if codex.isBusy { ProgressView().controlSize(.mini) }
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            .disabled(codex.isBusy)
+
+            if let failure = codex.failure ?? codex.listFailure {
+                HStack(spacing: 6) {
+                    Text(failure).font(.caption2).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Retry") { Task { await codex.refresh(adminBaseURL: adminBaseURL) } }
+                        .controlSize(.mini)
+                        .disabled(codex.isBusy)
+                }
+            }
+        }
+        .task { await codex.refresh(adminBaseURL: adminBaseURL) }
+    }
+}
+
 private struct ChannelCaptureStatus: Decodable {
     let available: Bool
     let recording: Bool
@@ -1441,7 +1654,7 @@ struct BridgePopoverView: View {
             if st.upstream_healthy {
                 return st.upstream_rtt_ms.map { String(format: "%.1f ms", $0) } ?? "ON"
             }
-            return st.keyError ?? "Waiting"
+            return st.unhealthyLabel
         }()
         let pillColor: Color = {
             if st.profile_stopped == true { return .red }
@@ -1643,7 +1856,7 @@ struct BridgePopoverView: View {
                                 .frame(width: 6, height: 6)
                             Text(st.upstream_healthy
                                  ? "Server reachable"
-                                 : (st.keyError ?? "Waiting"))
+                                 : st.unhealthyLabel)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(st.upstream_healthy ? .green : .orange)
                         }
@@ -1667,6 +1880,15 @@ struct BridgePopoverView: View {
                     .controlSize(.small)
                     .disabled(vm.isSwitching || (isCustomOn && st.upstream_scheme == "codex"))
                     .help("Uses your signed-in Codex model for speech and shared screen input, without a relay.")
+                }
+                if isCustomOn && st.usageLimited {
+                    Text("Your limits have been reached. Switch models in SkyBridge Settings or wait for the limit to reset.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if isCustomOn && st.upstream_scheme == "codex" {
+                    CodexModelRow(adminBaseURL: vm.adminBaseURL)
                 }
 
                 HStack(spacing: 6) {

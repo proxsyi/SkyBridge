@@ -17,7 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sky_bridge_agent_server::model_check;
+use sky_bridge_agent_server::{model_check, CodexModel, CodexModelSettings, CodexSettings};
 use sky_bridge_protocol::webrtc_peer::{channel_capture_status, set_channel_capture};
 use sky_bridge_protocol::RunningSplitProxy;
 use sky_bridge_server_kit::{unix_now_ms, ResourceSample, ResourceSampler};
@@ -110,6 +110,28 @@ pub struct PersistedBridgeConfig {
     pub mode: BridgeRoutingMode,
     pub upstream_url: String,
     pub presets: Vec<AgentServerPreset>,
+    /// Model settings for the native backend. Absent means its own defaults.
+    #[serde(
+        default,
+        deserialize_with = "codex_settings_or_default",
+        skip_serializing_if = "is_default_codex_settings"
+    )]
+    pub codex: CodexSettings,
+}
+
+/// Unusable model settings must not discard the saved mode, server and presets.
+fn codex_settings_or_default<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<CodexSettings, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<CodexSettings>(value)
+        .ok()
+        .filter(CodexSettings::is_well_formed)
+        .unwrap_or_default())
+}
+
+fn is_default_codex_settings(settings: &CodexSettings) -> bool {
+    *settings == CodexSettings::default()
 }
 
 impl Default for PersistedBridgeConfig {
@@ -118,6 +140,7 @@ impl Default for PersistedBridgeConfig {
             mode: BridgeRoutingMode::Official,
             upstream_url: String::new(),
             presets: Vec::new(),
+            codex: CodexSettings::default(),
         }
     }
 }
@@ -240,6 +263,24 @@ pub struct CapabilityCheckRecord {
     pub capabilities: model_check::ProviderCapabilities,
     #[serde(skip)]
     generation: std::sync::Weak<crate::profile_adapter::Generation>,
+    /// The native settings the check ran with. `None` on other backends.
+    #[serde(skip)]
+    codex: Option<CodexSettings>,
+}
+
+impl CapabilityCheckRecord {
+    /// URL equality alone misses A -> B -> A, and native settings change without a switch.
+    fn is_current(&self, target: &DynamicUpstreamTarget) -> bool {
+        self.upstream_url == target.upstream_url
+            && self.generation.ptr_eq(&Arc::downgrade(&target.generation))
+            && self.codex == selected_codex(target)
+    }
+}
+
+/// The selected native model and its controls. `None` on other backends, which ignore them.
+fn selected_codex(target: &DynamicUpstreamTarget) -> Option<CodexSettings> {
+    (target.upstream_url == sky_bridge_agent_server::CODEX_LOCAL)
+        .then(|| target.codex.read().unwrap().active())
 }
 
 /// The configured custom model profile to check, or a plain reason there is none:
@@ -286,6 +327,10 @@ pub fn build_admin_router(state: Arc<BridgeControlState>) -> Router {
         .route(
             "/admin/v1/channel-capture",
             get(handle_get_channel_capture).post(handle_set_channel_capture),
+        )
+        .route(
+            "/admin/v1/codex-models",
+            get(handle_get_codex_models).post(handle_set_codex_model),
         )
         .route("/admin/v1/capabilities", get(handle_capabilities_status))
         .route("/admin/v1/capabilities/check", post(handle_capabilities_check))
@@ -947,19 +992,110 @@ async fn handle_set_ai_check(
     Json(preferences).into_response()
 }
 
+/// The native model list. Each fetch starts a process, so concurrent requests share one.
+async fn codex_catalog(max_age: Duration) -> Option<Vec<CodexModel>> {
+    static CATALOG: Mutex<Option<(Instant, Vec<CodexModel>)>> = Mutex::const_new(None);
+    let mut catalog = CATALOG.lock().await;
+    if let Some((_, models)) = catalog.as_ref().filter(|(when, _)| when.elapsed() < max_age) {
+        return Some(models.clone());
+    }
+    match sky_bridge_agent_server::codex_models().await {
+        Ok(models) => {
+            *catalog = Some((Instant::now(), models.clone()));
+            Some(models)
+        }
+        Err(_) => {
+            warn!("could not list native models");
+            None
+        }
+    }
+}
+
+const CODEX_LIST_FAILED: &str = "Could not list models. Check the Codex installation and ChatGPT sign-in.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexModelUpdate {
+    /// `null` returns to the app server's default model.
+    model: Option<String>,
+    /// Absent restores what was last chosen for this model.
+    controls: Option<CodexModelSettings>,
+}
+
+/// A failed listing still returns the saved settings, so the default stays selectable.
+async fn handle_get_codex_models(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    State(state): State<Arc<BridgeControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !peer.ip().is_loopback() || headers.contains_key(header::ORIGIN) {
+        return settings_error(StatusCode::FORBIDDEN, "Local app requests only.");
+    }
+    let models = codex_catalog(Duration::from_secs(30)).await;
+    let error = models.is_none().then_some(CODEX_LIST_FAILED);
+    let settings = state.persisted.lock().await.codex.clone();
+    Json(json!({
+        "ok": error.is_none(),
+        "models": models.unwrap_or_default(),
+        "settings": settings,
+        "error": error,
+    }))
+    .into_response()
+}
+
+async fn handle_set_codex_model(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    State(state): State<Arc<BridgeControlState>>,
+    headers: HeaderMap,
+    body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let update: CodexModelUpdate =
+        match parse_local_update(peer, &headers, body, "Invalid model request.") {
+            Ok(update) => update,
+            Err((status, message)) => return settings_error(status, message),
+        };
+    // List before locking the settings. Returning to the default needs no list.
+    let models = if update.model.is_none() {
+        Vec::new()
+    } else {
+        match codex_catalog(Duration::from_secs(300)).await {
+            Some(models) => models,
+            None => return settings_error(StatusCode::SERVICE_UNAVAILABLE, CODEX_LIST_FAILED),
+        }
+    };
+    let mut cfg = state.persisted.lock().await;
+    let mut next = cfg.clone();
+    if let Err(message) = next.codex.choose(&models, update.model, update.controls) {
+        return settings_error(StatusCode::BAD_REQUEST, message);
+    }
+    if let Err(err) = next.save(&state.config_path) {
+        warn!(kind = ?err.kind(), "could not save native model settings");
+        return settings_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Model settings could not be saved.",
+        );
+    }
+    *cfg = next;
+    // Running sessions read this at their next turn.
+    let live = state.target.read().unwrap().codex.clone();
+    *live.write().unwrap() = cfg.codex.clone();
+    Json(json!({ "ok": true, "settings": cfg.codex })).into_response()
+}
+
 /// Status poll: whether a capability check could be run right now (and for which
 /// model), plus the last cached result. Never runs a check itself — no network cost.
 async fn handle_capabilities_status(
     State(state): State<Arc<BridgeControlState>>,
 ) -> impl IntoResponse {
-    // Snapshot cache and route together. URL equality alone misses A -> B -> A.
+    // Snapshot cache and route together.
     let cache = state.capability_check.lock().await;
     let target = state.target.read().unwrap();
+    let codex = selected_codex(&target);
     let subject = configured_capability_subject(target.mode, &target.upstream_url);
     let (model, reason, configured) = match subject {
         Ok(profile) => match profile.agent_config(None, None) {
             Ok(cfg) => (
-                Some(cfg.cua_model.clone()),
+                Some(codex.as_ref().map_or(cfg.cua_model.as_str(), |c| c.model_id()).to_owned()),
                 None,
                 Some(model_check::ProviderCapabilities::for_config(&cfg)),
             ),
@@ -968,9 +1104,7 @@ async fn handle_capabilities_status(
         Err(reason) => (None, Some(reason.to_owned()), None),
     };
     let last_check = cache.as_ref().filter(|record| {
-        model.as_ref() == Some(&record.model)
-            && record.upstream_url == target.upstream_url
-            && record.generation.ptr_eq(&Arc::downgrade(&target.generation))
+        model.as_ref() == Some(&record.model) && record.is_current(&target)
     });
     let capabilities = last_check.map(|record| record.capabilities).or(configured);
     Json(json!({
@@ -988,9 +1122,9 @@ async fn handle_capabilities_status(
 /// `model_check::check_model_with_capabilities`. Fails closed with a clear
 /// reason for official passthrough or a custom upstream with no known model.
 async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>) -> Response {
-    let (mode, upstream_url, generation) = {
+    let (mode, upstream_url, generation, codex) = {
         let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone(), g.generation.clone())
+        (g.mode, g.upstream_url.clone(), g.generation.clone(), selected_codex(&g))
     };
     let profile = match configured_capability_subject(mode, &upstream_url) {
         Ok(profile) => profile,
@@ -1015,8 +1149,9 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
                 .into_response();
         }
     };
-    let model = config.cua_model.clone();
-    let check = match model_check::check_model_with_capabilities(&config).await {
+    let model = codex.as_ref().map_or(config.cua_model.as_str(), |c| c.model_id()).to_owned();
+    let settings = codex.clone().unwrap_or_default();
+    let check = match model_check::check_model_with_capabilities(&config, settings).await {
         Ok(result) => result,
         Err(err) => {
             return (
@@ -1034,10 +1169,11 @@ async fn handle_capabilities_check(State(state): State<Arc<BridgeControlState>>)
         report: check.report,
         capabilities: check.capabilities,
         generation: Arc::downgrade(&generation),
+        codex,
     };
     let mut cache = state.capability_check.lock().await;
     let target = state.target.read().unwrap();
-    if !Arc::ptr_eq(&generation, &target.generation) {
+    if !record.is_current(&target) {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "error": "Profile changed during the model check." })),
@@ -1367,6 +1503,79 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn capability_verdicts_belong_to_the_selected_native_settings() {
+        let settings = |value: Value| serde_json::from_value::<CodexSettings>(value).unwrap();
+        let record = |target: &DynamicUpstreamTarget| CapabilityCheckRecord {
+            checked_at_unix_ms: 0,
+            model: String::new(),
+            upstream_url: target.upstream_url.clone(),
+            passed: true,
+            report: String::new(),
+            capabilities: model_check::ProviderCapabilities::configured(
+                sky_bridge_agent_server::providers::ProviderId::OpenAiCompatible,
+            ),
+            generation: Arc::downgrade(&target.generation),
+            codex: selected_codex(target),
+        };
+        let native = DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, "codex://local".into());
+        let default = record(&native);
+        assert!(default.is_current(&native));
+
+        *native.codex.write().unwrap() = settings(json!({"model": "alpha"}));
+        assert!(!default.is_current(&native));
+        let alpha = record(&native);
+        assert_eq!(alpha.codex.as_ref().unwrap().model_id(), "alpha");
+
+        // Saved controls for another model do not matter. The selected model's do.
+        *native.codex.write().unwrap() =
+            settings(json!({"model": "alpha", "per_model": {"alpha": {}, "beta": {"fast": true}}}));
+        assert!(alpha.is_current(&native));
+        for changed in [
+            json!({"model": "alpha", "per_model": {"alpha": {"effort": "low"}}}),
+            json!({"model": "alpha", "per_model": {"alpha": {"fast": true}}}),
+            json!({"model": "beta"}),
+            json!({}),
+        ] {
+            *native.codex.write().unwrap() = settings(changed);
+            assert!(!alpha.is_current(&native));
+        }
+
+        // Other backends ignore these settings.
+        let http = DynamicUpstreamTarget::new(BridgeRoutingMode::Custom, "http://127.0.0.1:9/p/demo/v1".into());
+        let demo = record(&http);
+        *http.codex.write().unwrap() = settings(json!({"model": "alpha"}));
+        assert!(demo.codex.is_none() && demo.is_current(&http));
+    }
+
+    #[test]
+    fn model_controls_persist_without_risking_the_saved_backend() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut saved = json!({"mode": "custom", "upstream_url": "http://127.0.0.1:9", "presets": []});
+        let load = |value: &Value| {
+            fs::write(&path, value.to_string()).unwrap();
+            PersistedBridgeConfig::load_or_default(&path)
+        };
+        // Older files have no controls, and saving them again adds none.
+        let config = load(&saved);
+        assert_eq!(config.codex, CodexSettings::default());
+        assert_eq!(serde_json::to_value(&config).unwrap(), saved);
+
+        saved["codex"] = json!({"model": "alpha", "per_model": {"alpha": {"effort": "low", "fast": true}}});
+        let config = load(&saved);
+        assert_eq!(serde_json::to_value(&config).unwrap(), saved);
+
+        // Unusable controls fall back to the default model, not to a different backend.
+        for bad in [json!("alpha"), json!({"model": "a b"}), json!({"per_model": {"alpha": {"effort": 3}}})] {
+            saved["codex"] = bad;
+            let config = load(&saved);
+            assert_eq!(config.codex, CodexSettings::default());
+            assert_eq!(config.mode, BridgeRoutingMode::Custom);
+            assert_eq!(config.upstream_url, "http://127.0.0.1:9");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
     async fn serve(router: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1460,7 +1669,7 @@ mod tests {
         let mut config = PersistedBridgeConfig {
             mode: BridgeRoutingMode::Custom,
             upstream_url: url.clone(),
-            presets: Vec::new(),
+            ..Default::default()
         };
         config.refresh_preset(&client, &url, Some("Realtime".into())).await;
         let path = std::env::temp_dir().join(format!("skybridge-realtime-{}.json", uuid::Uuid::new_v4()));
