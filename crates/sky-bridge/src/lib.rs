@@ -200,7 +200,9 @@ pub async fn start_bridge_daemon(cli: BridgeCli) -> Result<RunningBridgeDaemon> 
         warn!(kind = ?err.kind(), "could not save bridge settings at startup");
     }
 
-    let target = Arc::new(RwLock::new(DynamicUpstreamTarget::new(persisted.mode, persisted.upstream_url.clone())));
+    let mut initial = DynamicUpstreamTarget::new(persisted.mode, persisted.upstream_url.clone());
+    initial.codex = Arc::new(RwLock::new(persisted.codex.clone()));
+    let target = Arc::new(RwLock::new(initial));
 
     let trace_dir_abs = crate::trajectories::resolve_trace_root(&cli.trace_dir);
     let gateway_router = build_bridge_gateway_router(Arc::clone(&target));

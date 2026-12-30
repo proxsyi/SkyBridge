@@ -3,7 +3,10 @@ pub mod config;
 pub mod cua_client;
 mod native_codex;
 pub const CODEX_LOCAL: &str = "codex://local";
-pub use native_codex::{probe as probe_codex, usage_limited as codex_usage_limited};
+pub use native_codex::{
+    models as codex_models, probe as probe_codex, CodexModel, CodexModelSettings, CodexSettings,
+    usage_limited as codex_usage_limited, SharedCodexSettings,
+};
 pub mod deepseek_client;
 mod guardian;
 pub mod local_speech;

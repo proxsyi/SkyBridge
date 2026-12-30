@@ -89,6 +89,15 @@ impl CascadeOrchestratorBackend {
         })
     }
 
+    /// Follow these model settings on the native backend. Other backends ignore them.
+    #[must_use]
+    pub fn with_codex_settings(mut self, settings: crate::SharedCodexSettings) -> Self {
+        if let CuaClient::Codex(native, _) = &mut self.cua {
+            *native = crate::native_codex::NativeCodex::with_settings(settings);
+        }
+        self
+    }
+
     /// Only the embedded same-Mac profile owns a local foreground observer.
     #[must_use]
     pub fn with_frontmost(self, observer: Frontmost) -> Self {
@@ -182,10 +191,10 @@ impl SkyBridgeAgentBackend for CascadeOrchestratorBackend {
             offer,
             handle,
             self.config.clone(),
-            if matches!(self.cua, CuaClient::Realtime(_) | CuaClient::Codex(..)) {
-                CuaClient::new(&self.config)?
-            } else {
-                self.cua.clone()
+            match &self.cua {
+                CuaClient::Realtime(_) => CuaClient::new(&self.config)?,
+                CuaClient::Codex(native, _) => CuaClient::Codex(native.unpooled(), None),
+                _ => self.cua.clone(),
             },
             self.sampler.clone(),
             self.spoken_intent.clone(),
@@ -2056,7 +2065,7 @@ impl SessionOrchestrator {
             // Never pool a thread carrying single-use text observations.
             if text_context.is_some() {
                 if let CuaClient::Codex(native, _) = &mut client {
-                    *native = Default::default();
+                    *native = native.unpooled();
                 }
             }
             // Text-only turns never gain a picture. Guarded drafts and ordered dictation accept

@@ -1,7 +1,14 @@
 //! One serialized stdio session per lane. Only clean, completed sessions return to the pool.
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -28,10 +35,132 @@ const FRAME_LIMIT: usize = 16 * 1024 * 1024;
 const INVALID: &str = "Invalid native protocol response";
 const CANCELLED: &str = "Native turn cancelled";
 
+/// The service tier the app server lists as "Fast".
+const FAST_TIER: &str = "priority";
+const MAX_MODEL_PAGES: usize = 20;
+
+/// One selectable model, as reported by the local app server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CodexModel {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub fast: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexModelSettings {
+    /// `None` keeps the model's own default.
+    pub effort: Option<String>,
+    pub fast: bool,
+}
+
+/// The chosen model and what was last chosen for each model. With no model chosen,
+/// turns carry no overrides at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexSettings {
+    pub model: Option<String>,
+    pub per_model: BTreeMap<String, CodexModelSettings>,
+}
+
+/// Shared with running sessions, so a change applies from their next turn.
+pub type SharedCodexSettings = Arc<RwLock<CodexSettings>>;
+
+/// The overrides for one turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TurnSettings {
+    model: Option<String>,
+    effort: Option<String>,
+    fast: bool,
+}
+
+impl TurnSettings {
+    fn apply(&self, params: &mut Value) {
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.effort {
+            params["effort"] = json!(effort);
+        }
+        if self.fast {
+            params["serviceTier"] = json!(FAST_TIER);
+        }
+    }
+}
+
+fn is_token(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+}
+
+impl CodexSettings {
+    /// Checks form only, for settings read back from disk. `choose` checks availability.
+    pub fn is_well_formed(&self) -> bool {
+        self.model.iter().chain(self.per_model.keys())
+            .chain(self.per_model.values().filter_map(|saved| saved.effort.as_ref()))
+            .all(|value| is_token(value))
+    }
+
+    /// Select a model from the live list. `None` returns to the app server's default.
+    /// Without `controls`, the model gets back what was last chosen for it, less
+    /// anything it no longer supports. An error changes nothing.
+    pub fn choose(
+        &mut self,
+        available: &[CodexModel],
+        model: Option<String>,
+        controls: Option<CodexModelSettings>,
+    ) -> Result<(), &'static str> {
+        let Some(id) = model else {
+            if controls.is_some() {
+                return Err("Choose a model before changing its settings.");
+            }
+            self.model = None;
+            return Ok(());
+        };
+        let Some(entry) = available.iter().find(|entry| entry.id == id) else {
+            return Err("That model is not available.");
+        };
+        let supported = |effort: &String| entry.efforts.contains(effort);
+        let controls = match controls {
+            Some(controls) => {
+                if !controls.effort.as_ref().is_none_or(supported) {
+                    return Err("That model does not support this effort.");
+                }
+                if controls.fast && !entry.fast {
+                    return Err("That model does not support fast mode.");
+                }
+                controls
+            }
+            None => {
+                let mut saved = self.per_model.get(&id).cloned().unwrap_or_default();
+                saved.effort = saved.effort.filter(|effort| supported(effort));
+                saved.fast &= entry.fast;
+                saved
+            }
+        };
+        self.per_model.insert(id.clone(), controls);
+        self.model = Some(id);
+        Ok(())
+    }
+
+    fn turn(&self) -> TurnSettings {
+        let Some(model) = &self.model else {
+            return TurnSettings::default();
+        };
+        let saved = self.per_model.get(model).cloned().unwrap_or_default();
+        TurnSettings { model: Some(model.clone()), effort: saved.effort, fast: saved.fast }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct NativeCodex {
     action: Arc<Mutex<Option<Session>>>,
     speech: Arc<Mutex<Option<Session>>>,
+    settings: SharedCodexSettings,
 }
 
 /// The login probe alone cannot distinguish a working account from an exhausted one.
@@ -60,6 +189,66 @@ pub async fn probe() -> Result<()> {
     Ok(())
 }
 
+/// Ask the local app server which models this login can use. Starts no thread or turn.
+pub async fn models() -> Result<Vec<CodexModel>> {
+    let list = async {
+        let mut session = Session::connect().await?;
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_MODEL_PAGES {
+            let mut params = json!({});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page = session.call("model/list", params).await?;
+            let next = read_page(&page, &mut models)?;
+            if next.is_none() {
+                return Ok(models);
+            }
+            ensure!(next != cursor, INVALID);
+            cursor = next;
+        }
+        bail!("Native model list too long")
+    };
+    timeout(STARTUP, list).await.context("Native model list timed out")?
+}
+
+/// Adds one page of usable models and returns the cursor for the next page.
+fn read_page(page: &Value, models: &mut Vec<CodexModel>) -> Result<Option<String>> {
+    for item in page["data"].as_array().context(INVALID)? {
+        // Every action turn carries a screenshot. An absent list means no restriction.
+        let sees = item["inputModalities"]
+            .as_array()
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image"));
+        if item["hidden"] == true || !sees {
+            continue;
+        }
+        let id = item["model"].as_str().filter(|id| is_token(id)).context(INVALID)?;
+        if models.iter().any(|known| known.id == id) {
+            continue;
+        }
+        let efforts: Vec<String> = item["supportedReasoningEfforts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| option["reasoningEffort"].as_str())
+            .filter(|effort| is_token(effort))
+            .map(str::to_owned)
+            .collect();
+        models.push(CodexModel {
+            id: id.to_owned(),
+            name: item["displayName"].as_str().filter(|name| !name.is_empty()).unwrap_or(id).to_owned(),
+            is_default: item["isDefault"] == true,
+            default_effort: item["defaultReasoningEffort"].as_str().map(str::to_owned),
+            fast: item["serviceTiers"]
+                .as_array()
+                .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == FAST_TIER)),
+            efforts,
+        });
+    }
+    Ok(page["nextCursor"].as_str().filter(|cursor| !cursor.is_empty()).map(str::to_owned))
+}
+
 pub(crate) struct Pending {
     slot: tokio::sync::OwnedMutexGuard<Option<Session>>,
     session: Session,
@@ -84,6 +273,15 @@ impl Pending {
 }
 
 impl NativeCodex {
+    pub(crate) fn with_settings(settings: SharedCodexSettings) -> Self {
+        Self { settings, ..Self::default() }
+    }
+
+    /// The same settings with none of this client's processes or threads.
+    pub(crate) fn unpooled(&self) -> Self {
+        Self::with_settings(self.settings.clone())
+    }
+
     pub(crate) async fn run(
         &self,
         messages: Vec<Value>,
@@ -113,6 +311,11 @@ impl NativeCodex {
             if slot.as_ref().is_some_and(|s| !s.history.is_empty() && s.history != history) {
                 slot.take();
             }
+            // Overrides stick to a thread, so omitting one later would not undo it.
+            let settings = self.settings.read().unwrap().turn();
+            if slot.as_ref().is_some_and(|s| !s.thread.is_empty() && s.settings != settings) {
+                slot.take();
+            }
             let mut session = match slot.take() {
                 Some(session) => session,
                 None => Session::connect().await?,
@@ -125,6 +328,8 @@ impl NativeCodex {
                 session.history = messages.clone();
             }
             let mut params = json!({"threadId": session.thread, "environments": []});
+            settings.apply(&mut params);
+            session.settings = settings;
             params["input"] = input(messages, warm)?;
             let request = session.request("turn/start", params)?;
             ensure!(!cancel.is_cancelled(), CANCELLED);
@@ -259,6 +464,8 @@ struct Session {
     _home: PrivateHome,
     id: u64,
     thread: String,
+    /// What the current thread's turns were started with.
+    settings: TurnSettings,
     history: Vec<Value>,
 }
 
@@ -334,6 +541,7 @@ impl Session {
             _home: home,
             id: 0,
             thread: String::new(),
+            settings: TurnSettings::default(),
             history: Vec::new(),
         };
         let init = json!({
@@ -513,4 +721,70 @@ fn identifier(value: &Value) -> Result<String> {
         .filter(|s| !s.is_empty())
         .context(INVALID)?
         .to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> Vec<CodexModel> {
+        let mut models = Vec::new();
+        let first = json!({"nextCursor": "page-2", "data": [
+            {"model": "alpha", "displayName": "Alpha", "isDefault": true, "hidden": false,
+             "inputModalities": ["text", "image"], "defaultReasoningEffort": "medium",
+             "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}],
+             "serviceTiers": [{"id": "priority", "name": "Fast", "description": "Faster"}]},
+            {"model": "internal", "displayName": "Internal", "hidden": true},
+        ]});
+        assert_eq!(read_page(&first, &mut models).unwrap().as_deref(), Some("page-2"));
+        let last = json!({"nextCursor": null, "data": [
+            {"model": "words", "displayName": "Words", "hidden": false, "inputModalities": ["text"]},
+            {"model": "beta", "displayName": "Beta", "hidden": false, "serviceTiers": [],
+             "supportedReasoningEfforts": [{"reasoningEffort": "high"}], "defaultReasoningEffort": "high"},
+        ]});
+        assert_eq!(read_page(&last, &mut models).unwrap(), None);
+        models
+    }
+
+    #[test]
+    fn model_pages_keep_only_visible_models_that_accept_screenshots() {
+        let models = catalog();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["alpha", "beta"]);
+        assert!(models[0].is_default && models[0].fast && !models[1].fast);
+        assert_eq!(models[0].efforts, ["low", "medium"]);
+        assert!(read_page(&json!({"data": null}), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn turn_settings_are_validated_per_model_and_absent_by_default() {
+        let models = catalog();
+        let params = |settings: &CodexSettings| {
+            let mut params = json!({"threadId": "t"});
+            settings.turn().apply(&mut params);
+            params
+        };
+        let controls = |effort: &str, fast| {
+            Some(CodexModelSettings { effort: Some(effort.into()), fast })
+        };
+        let mut settings = CodexSettings::default();
+        assert_eq!(params(&settings), json!({"threadId": "t"}));
+
+        settings.choose(&models, Some("alpha".into()), controls("low", true)).unwrap();
+        let alpha = json!({"threadId": "t", "model": "alpha", "effort": "low", "serviceTier": "priority"});
+        assert_eq!(params(&settings), alpha);
+
+        // A refused change leaves the saved choice alone.
+        for (model, choice) in [("beta", controls("low", false)), ("beta", controls("high", true)),
+            ("internal", None)] {
+            assert!(settings.choose(&models, Some(model.into()), choice).is_err());
+            assert_eq!(params(&settings), alpha);
+        }
+
+        settings.choose(&models, Some("beta".into()), None).unwrap();
+        assert_eq!(params(&settings), json!({"threadId": "t", "model": "beta"}));
+        settings.choose(&models, Some("alpha".into()), None).unwrap();
+        assert_eq!(params(&settings), alpha);
+        settings.choose(&[], None, None).unwrap();
+        assert_eq!(params(&settings), json!({"threadId": "t"}));
+    }
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Choose the native backend's model, effort and fast mode from the menu, using the models available to your sign-in. Each model remembers its own settings, and changes apply from the next turn for both speech and actions. Without a choice, the app server's default is used as before.
+
 - Report model limits to Skydive and direct users to switch models in SkyBridge Settings.
 
 - Hand browser navigation back to the user for Return instead of silently stopping at the address bar.

@@ -674,6 +674,7 @@ impl<'a> Profile<'a> {
         &self,
         generation: Arc<Generation>,
         _peer: Option<sky_bridge_protocol::proxy::SplitPeer>,
+        codex: sky_bridge_agent_server::SharedCodexSettings,
     ) -> anyhow::Result<axum::Router> {
         let setting = std::env::var_os("SKY_BRIDGE_SPEECH_PROFILE_URL");
         let bundled = std::env::var_os("SKY_BRIDGE_BUNDLED_SPEECH").as_deref()
@@ -685,7 +686,7 @@ impl<'a> Profile<'a> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let gateway = sky_bridge_agent_server::build_gateway_config(&config);
-        let agent = CascadeOrchestratorBackend::new(config)?;
+        let agent = CascadeOrchestratorBackend::new(config)?.with_codex_settings(codex);
         // Only the packaged daemon shares the native client's desktop. This
         // boundary is independent of voice availability and Guardian opt-in.
         #[cfg(target_os = "macos")]
