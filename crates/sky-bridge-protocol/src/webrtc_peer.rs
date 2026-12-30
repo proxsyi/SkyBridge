@@ -690,6 +690,21 @@ impl SessionInner {
         Ok(rev)
     }
 
+    pub(crate) async fn replace_task(
+        &self,
+        task: TaskRecord,
+        origin_event_id: Option<String>,
+    ) -> Result<u64> {
+        let (rev, events) = {
+            let mut store = self.tasks.lock().await;
+            store.replace_task(task, origin_event_id)?
+        };
+        for ev in &events {
+            self.send_wire_event(ev).await?;
+        }
+        Ok(rev)
+    }
+
     pub(crate) async fn finish_task(
         &self,
         task_id: u64,
@@ -2330,6 +2345,54 @@ mod session_end_tests {
             closed: AtomicBool::new(false),
         });
         inner
+    }
+
+    #[tokio::test]
+    async fn replacing_a_task_is_one_wire_mutation() {
+        use crate::{TaskSource, TaskState};
+
+        let mut inner = open_test_session().await;
+        let (tx, mut writes) = mpsc::unbounded_channel();
+        Arc::get_mut(&mut inner).unwrap().capture_writes = Some(tx);
+        let handle = SessionHandle { inner };
+        let task = |id| TaskRecord::new_active(id, "Task", "request", TaskSource::SpokenSummary, None);
+        let first = handle.allocate_task_id().await;
+        let base = handle.upsert_task(task(first), None).await.unwrap();
+        writes.try_recv().unwrap();
+
+        let next = handle.allocate_task_id().await;
+        let revision = handle.replace_task(task(next), Some("evt".into())).await.unwrap();
+        assert_eq!(revision, base + 1);
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        assert!(writes.try_recv().is_err(), "replacement must be a single packet");
+        assert_eq!(packet["type"], "memory.update");
+        let update = &packet["update"];
+        assert_eq!(update["base_revision"], base);
+        assert_eq!(update["origin_event_id"], "evt");
+        let tasks = update["upsert_tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["id"], first);
+        assert_eq!(tasks[0]["state"], "done");
+        assert_eq!(tasks[0]["reason"], "Superseded by a new instruction");
+        assert!(tasks[0]["deactivated"].is_number());
+        assert_eq!(tasks[1]["id"], next);
+        assert_eq!(tasks[1]["state"], "active");
+        {
+            let store = handle.inner.tasks.lock().await;
+            assert_eq!(store.revision(), revision);
+            assert_eq!(store.tasks()[&first].state, TaskState::Done);
+            assert_eq!(store.active_task().map(|t| t.id), Some(next));
+        }
+
+        // An ordinary upsert still queues the task it displaces.
+        let last = handle.allocate_task_id().await;
+        handle.upsert_task(task(last), None).await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let displaced = &packet["update"]["upsert_tasks"][0];
+        assert_eq!(displaced["id"], next);
+        assert_eq!(displaced["state"], "queued");
+        assert!(displaced["reason"].is_null());
+        handle.inner.close_connection().await;
     }
 
     #[tokio::test]

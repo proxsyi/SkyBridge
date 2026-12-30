@@ -11,6 +11,7 @@ use crate::events::{
 };
 
 const CHUNK_RAW_BYTES: usize = 36_000; // Base64 expands 36 KB -> 48 KB (< 64 KiB DataChannel cap)
+pub(crate) const SUPERSEDED_REASON: &str = "Superseded by a new instruction";
 
 /// Monotonic server-side task, note-file, and history-item store enforcing Skydive `TaskStateMutation` wire invariants:
 /// 1. `base_revision` increments strictly by `+1` on every mutation.
@@ -124,8 +125,28 @@ impl TaskStateStore {
     /// and return `(new_revision, wire_events_to_send)`.
     pub fn upsert_task(
         &mut self,
+        task: TaskRecord,
+        origin_event_id: Option<String>,
+    ) -> Result<(u64, Vec<ServerWireEvent>)> {
+        self.install_task(task, origin_event_id, TaskState::Queued, None)
+    }
+
+    /// Like `upsert_task`, but an `Active` `task` closes the one it displaces as superseded.
+    /// Both changes share one revision, so clients never see a queued or idle state between them.
+    pub(crate) fn replace_task(
+        &mut self,
+        task: TaskRecord,
+        origin_event_id: Option<String>,
+    ) -> Result<(u64, Vec<ServerWireEvent>)> {
+        self.install_task(task, origin_event_id, TaskState::Done, Some(SUPERSEDED_REASON))
+    }
+
+    fn install_task(
+        &mut self,
         mut task: TaskRecord,
         origin_event_id: Option<String>,
+        displaced_state: TaskState,
+        displaced_reason: Option<&str>,
     ) -> Result<(u64, Vec<ServerWireEvent>)> {
         sanitize_task(&mut task);
         if task.id >= self.next_task_id {
@@ -138,7 +159,10 @@ impl TaskStateStore {
         if task.state == TaskState::Active {
             for existing in self.tasks.values_mut() {
                 if existing.id != task.id && existing.state == TaskState::Active {
-                    existing.state = TaskState::Queued;
+                    existing.state = displaced_state;
+                    if let Some(reason) = displaced_reason {
+                        existing.reason = Some(reason.to_owned());
+                    }
                     existing.changed = Some(now);
                     existing.deactivated = Some(now);
                     upserts.push(existing.clone());

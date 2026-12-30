@@ -960,18 +960,39 @@ impl SessionOrchestrator {
         proposal: Option<Proposal>,
     ) -> Result<()> {
         let trimmed_goal = goal.trim().to_owned();
-        // Retire before publishing: the generic task store otherwise queues the
-        // previous active ID. Stop may have claimed cancellation while we waited.
-        if !source.may_start(&*self.state.lock().await) {
-            return Ok(());
-        }
-        self.retire_active_task(!trimmed_goal.is_empty()).await;
-        if trimmed_goal.is_empty() {
-            let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
-            return Ok(());
-        }
-        if !source.may_start(&*self.state.lock().await) {
-            return Ok(());
+        // With a successor, claim the active task here but publish its end together with
+        // the new task: avoid publishing an intermediate idle state to the client.
+        let active = if trimmed_goal.is_empty() { None } else { self.handle.active_task_id().await };
+        let (ended, replacing) = {
+            let mut st = self.state.lock().await;
+            if !source.may_start(&st) {
+                return Ok(());
+            }
+            match (active, st.current_task.as_mut().filter(|task| Some(task.task_id) == active)) {
+                (None, _) => (None, false),
+                // Restored from a snapshot, so there is no local run to claim.
+                (Some(_), None) => (None, true),
+                (Some(_), Some(task)) => {
+                    // Stop may have claimed cancellation while we waited.
+                    let ended = task.claim_end();
+                    if ended.is_some() {
+                        task.lifecycle = TrackedTaskLifecycle::Superseded;
+                    }
+                    (ended, ended.is_some())
+                }
+            }
+        };
+        if replacing {
+            self.log_task_end(ended, "cua_task_replaced", "new_instruction");
+        } else {
+            self.retire_active_task(false).await;
+            if trimmed_goal.is_empty() {
+                let _ = self.handle.update_cursor_label(HUD_STATUS_LABEL_ID, None).await;
+                return Ok(());
+            }
+            if !source.may_start(&*self.state.lock().await) {
+                return Ok(());
+            }
         }
 
         let title = derive_task_title(&trimmed_goal);
@@ -993,13 +1014,16 @@ impl SessionOrchestrator {
             if source.utterance().is_some() { TaskSource::SpokenSummary } else { TaskSource::Typed },
             submission_id,
         );
-        if let Err(err) = self
-            .handle
-            .upsert_task(record, origin_event_id.clone())
-            .await
-        {
+        let published = if replacing {
+            self.handle.replace_task(record, origin_event_id.clone()).await
+        } else {
+            self.handle.upsert_task(record, origin_event_id.clone()).await
+        };
+        if let Err(err) = published {
             // Store mutation precedes the wire send, even when that send fails.
             let _ = self.handle.cancel_task(task_id, origin_event_id, false).await;
+            // If the store itself rejected the replacement, the claimed task is still active.
+            self.retire_active_task(false).await;
             self.log_task_end(Some((task_id, None)), "cua_task_failed", "start_failed");
             return Err(err);
         }
@@ -1541,6 +1565,7 @@ impl SessionOrchestrator {
                     && text_context::live_epoch(&self.handle) == Some(observation_epoch)
                     && capture >= self.handle.min_fresh_ntp_ms()
             });
+            let mut tool_rejected = false;
             let stream_outcome = fire_concurrently(self.handle.send_inspect_started(capture), async {
                 if let Some(prepared) = prepared {
                     if let CuaStreamOutcome::Completed { raw_content, .. } = &prepared.outcome {
@@ -1554,12 +1579,19 @@ impl SessionOrchestrator {
                     crate::cua_client::admit_http_frame(floor, capture, false)?;
                     let resumed = native_turn.is_some();
                     if let Some(turn) = &mut native_turn {
-                        let output = reply.as_ref().context("Missing tool response")?.native(
-                            &messages,
-                            visible,
-                            (cua_frame.width, cua_frame.height),
-                        )?;
-                        turn.resume(output, floor.clone(), capture, observation_epoch)?;
+                        let output = reply
+                            .as_ref()
+                            .context("Missing tool response")
+                            .and_then(|reply| {
+                                reply.native(
+                                    &messages,
+                                    visible,
+                                    (cua_frame.width, cua_frame.height),
+                                )
+                            })
+                            .inspect_err(|_| log_native_handoff_failure("native_tool_output"))?;
+                        turn.resume(output, floor.clone(), capture, observation_epoch)
+                            .inspect_err(|_| log_native_handoff_failure("native_tool_resume"))?;
                     } else {
                         native_turn = Some(crate::native_codex::ToolTurn::start(
                             native.clone(),
@@ -1586,6 +1618,11 @@ impl SessionOrchestrator {
                         });
                     }
                     if event.is_err() {
+                        log_native_handoff_failure(if resumed {
+                            "native_turn_after_tool"
+                        } else {
+                            "native_turn_first_event"
+                        });
                         native_turn = None;
                     }
                     let event = event?;
@@ -1593,11 +1630,12 @@ impl SessionOrchestrator {
                     telemetry.chunk_count = 1;
                     // The text TTL applies at submission. After inference, recheck the
                     // session and its video cutoff rather than expiring an admitted view.
-                    anyhow::ensure!(
-                        text_context::live_epoch(&self.handle) == Some(observation_epoch)
-                            && capture >= self.handle.min_fresh_ntp_ms(),
-                        "Retired native observation"
-                    );
+                    if text_context::live_epoch(&self.handle) != Some(observation_epoch)
+                        || capture < self.handle.min_fresh_ntp_ms()
+                    {
+                        log_native_handoff_failure("native_observation_retired");
+                        anyhow::bail!("Retired native observation");
+                    }
                     let (raw_content, call) = match event {
                         crate::native_codex::ToolEvent::Answer(answer, pending) => {
                             native_turn = None;
@@ -1653,8 +1691,19 @@ impl SessionOrchestrator {
                             "Retired tool request"
                         );
                         let history = state.cua_history.as_ref().context("Missing conversation")?;
-                        history.tools.dispatch(&call, history.has_unrecorded_dispatch())?
+                        if native_turn.is_some() {
+                            history
+                                .tools
+                                .dispatch_native(&call, history.has_unrecorded_dispatch())
+                                .inspect_err(|_| log_native_handoff_failure("native_tool_dispatch"))?
+                        } else {
+                            history.tools.dispatch(&call, history.has_unrecorded_dispatch())?
+                        }
                     };
+                    tool_rejected = pending.accepted().is_none();
+                    if tool_rejected {
+                        log_native_handoff_failure("native_tool_arguments");
+                    }
                     reply = Some(pending);
                     if commands.is_empty() {
                         *raw_content = format!("# tool {}", call.name);
@@ -2053,7 +2102,9 @@ impl SessionOrchestrator {
                 && summary.results.len() == summary.emitted_commands
                 && summary.results.iter().all(|item| item.confirms_execution());
             let finished = clean && summary.model_signaled_finish;
-            let mut outcome_desc = if !is_action && reply.is_some() {
+            let mut outcome_desc = if tool_rejected {
+                "tool request rejected: invalid arguments, nothing executed".to_owned()
+            } else if !is_action && reply.is_some() {
                 "observation requested".to_owned()
             } else if summary.emitted_commands == 0 && !finished {
                 EMPTY_REPLY_NOTICE.to_owned()
@@ -2805,6 +2856,33 @@ fn is_live_typing_candidate(line: &str) -> bool {
     !rest.is_empty() && !rest.starts_with('"')
 }
 
+/// Fixed text only, so rejected model output is never repeated back.
+const MALFORMED_OG_NOTICE: &str = "Invalid command and following lines discarded. \
+    If tools are available, invoke them as tool calls, never as text. In text, write one og command per line, no prose. \
+    To reply: answer X,Y:TEXT. To ask the user: ask X,Y:TEXT.";
+
+/// Fixed log label for a line's form. Never includes the line itself.
+fn malformed_category(line: &str) -> &'static str {
+    let line = line.trim_start();
+    if line.starts_with(['{', '[', '<']) {
+        return "structured_text";
+    }
+    let word = line
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    match word {
+        "computer_actions" | "look" | "text_vision" | "execution_result" => "tool_as_text",
+        "answer" | "ask" => "reply_syntax",
+        _ => "og_syntax",
+    }
+}
+
+/// `stage` is a fixed label. The error is left out because it may carry provider or model text.
+fn log_native_handoff_failure(stage: &'static str) {
+    warn!(stage, "native tool handoff failed");
+}
+
 /// Agent-server-side streaming `og` sanitizer + coordinate rescaler + per-line parse fault-tolerance filter:
 /// - Streams unquoted `text ...` payloads incrementally with zero added buffering for 3-phase `LiveTyping`.
 /// - Rescales `0..1000` normalized coordinates to `frame_width x frame_height` when `Norm1000` is active.
@@ -2917,6 +2995,7 @@ impl ResilientOgDeltaFilter {
                         raw_line.pop();
                     }
                     // Keep explicit lifecycle commands in history; draw via the note primitive.
+                    let category = malformed_category(&raw_line);
                     if let Some(op @ ("answer" | "ask")) = raw_line.split_whitespace().next() {
                         let args = raw_line.trim_start()[op.len()..].trim_start();
                         raw_line = format!("note {args}");
@@ -2958,6 +3037,8 @@ impl ResilientOgDeltaFilter {
                         Err(_) => {
                             let trimmed = raw_line.trim();
                             warn!(
+                                stage = "og_malformed",
+                                category,
                                 line_bytes = trimmed.len(),
                                 "dropping malformed og line in agent server and recording feedback for next turn"
                             );
@@ -2967,9 +3048,7 @@ impl ResilientOgDeltaFilter {
                             let start = self.model_prefix[..end].rfind('\n').map_or(0, |i| i + 1);
                             self.model_prefix.truncate(start);
                             // Do not feed rejected prose back as part of the next instruction.
-                            self.parse_errors.push(
-                        "Invalid command and following lines discarded.".to_owned()
-                            );
+                            self.parse_errors.push(MALFORMED_OG_NOTICE.to_owned());
                             self.held_modifier_open = false;
                             if std::mem::take(&mut self.press_open) {
                                 out.push_str("release\n");

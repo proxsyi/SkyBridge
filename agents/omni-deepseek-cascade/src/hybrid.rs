@@ -6,29 +6,32 @@ use serde_json::{json, Value};
 
 const INVALID: &str = "Invalid computer tool request";
 const UNKNOWN: &str = "Execution uncertain: no matching receipt available";
+const REJECTED: &str = "Invalid arguments: nothing in this call was executed. Check the tool schema. computer_actions needs a non-empty actions array whose items have exactly the listed fields; coordinates and ms are non-negative integers, and scroll dx and dy are signed integers. Other tools take an empty object.";
 
 pub(crate) fn specs(native: bool) -> Value {
-    let integer = json!({"type":"integer"});
+    // The command compiler parses coordinates as i32, so larger u32 values never compile.
+    let coordinate = json!({"type":"integer","minimum":0,"maximum":i32::MAX});
+    let delta = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
+    let duration = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
     let string = json!({"type":"string"});
+    let button = json!({"type":"string","enum":["left","right","middle","b4","b5"]});
     let mut variants = Vec::new();
     for (kind, mut properties) in [
-        ("move", json!({"x":integer,"y":integer})),
-        (
-            "click",
-            json!({"button":{"type":"string","enum":["left","right","middle","b4","b5"]}}),
-        ),
+        ("move", json!({"x":coordinate,"y":coordinate})),
+        ("click_at", json!({"x":coordinate,"y":coordinate,"button":button})),
+        ("click", json!({"button":button})),
         ("double_click", json!({})),
         (
             "drag",
-            json!({"x1":integer,"y1":integer,"x2":integer,"y2":integer}),
+            json!({"x1":coordinate,"y1":coordinate,"x2":coordinate,"y2":coordinate}),
         ),
-        ("scroll", json!({"dx":integer,"dy":integer})),
+        ("scroll", json!({"dx":delta,"dy":delta})),
         ("press", json!({"key":string})),
         ("hold", json!({"key":string})),
         ("release", json!({})),
         ("text", json!({"text":string})),
         ("hotkey", json!({"name":string})),
-        ("sleep", json!({"ms":integer})),
+        ("sleep", json!({"ms":duration})),
     ] {
         properties["type"] = json!({"type":"string","enum":[kind]});
         let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
@@ -36,7 +39,7 @@ pub(crate) fn specs(native: bool) -> Value {
     }
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     Value::Array([
-        ("computer_actions", "Ordered Skydive input batch. Coordinates as in the current screen prompt; scroll in pixels. Returns a fresh screen. A tool response is not evidence of execution or user approval.", json!({"type":"object","properties":{"actions":{"type":"array","items":{"anyOf":variants},"minItems":1}},"required":["actions"],"additionalProperties":false})),
+        ("computer_actions", "Actions execute in array order. Use click_at with x, y and button to move to a target and click it. Plain click clicks the current pointer position. Coordinates as in the current screen prompt; scroll in pixels. Returns a fresh screen. A tool response is not evidence of execution or user approval.", json!({"type":"object","properties":{"actions":{"type":"array","items":{"anyOf":variants},"minItems":1}},"required":["actions"],"additionalProperties":false})),
         ("look", "Request a fresh shared screen.", empty.clone()),
         ("text_vision", "Request authorized visible text if available.", empty.clone()),
         ("execution_result", "Request the latest action receipt or uncertainty, even when automatic feedback is off. Not user approval.", empty),
@@ -58,6 +61,7 @@ struct Batch {
 enum Action {
     Move { x: u32, y: u32 },
     Click { button: String },
+    ClickAt { x: u32, y: u32, button: String },
     DoubleClick {},
     Drag { x1: u32, y1: u32, x2: u32, y2: u32 },
     Scroll { dx: i32, dy: i32 },
@@ -73,8 +77,13 @@ impl Batch {
     fn commands(self) -> Result<String> {
         ensure!(!self.actions.is_empty(), INVALID);
         let mut commands = String::new();
-        for action in self.actions {
+        // Expand explicit coordinate clicks into ordinary validated wire operations.
+        for action in self.actions.into_iter().flat_map(|action| match action {
+            Action::ClickAt { x, y, button } => [Some(Action::Move { x, y }), Some(Action::Click { button })],
+            other => [Some(other), None],
+        }).flatten() {
             let line = match action {
+                Action::ClickAt { .. } => unreachable!("expanded above"),
                 Action::Move { x, y } => format!("move{x},{y}"),
                 Action::Click { button } => {
                     ensure!(
@@ -191,10 +200,43 @@ impl Dispatcher {
         self.receipt = Some(outcome);
     }
     pub(crate) fn dispatch(&self, call: &Call, uncertain: bool) -> Result<(String, Reply)> {
+        let (commands, text) = self.prepare(call, uncertain)?;
+        self.admit(call)?;
+        Ok((commands, Reply::new(call, text, false)))
+    }
+    /// Like `dispatch`, but returns malformed arguments to the model as a failed tool result.
+    /// The rejected ID is consumed, so a correction must arrive as a new call.
+    pub(crate) fn dispatch_native(&self, call: &Call, uncertain: bool) -> Result<(String, Reply)> {
         ensure!(
-            call.args.is_object() && !call.id.trim().is_empty() && call.id.len() <= 256,
+            matches!(
+                call.name.as_str(),
+                "computer_actions" | "look" | "text_vision" | "execution_result"
+            ),
             INVALID
         );
+        let prepared = self.prepare(call, uncertain);
+        self.admit(call)?;
+        Ok(match prepared {
+            Ok((commands, text)) => (commands, Reply::new(call, text, false)),
+            Err(_) => (
+                String::new(),
+                Reply::new(call, Some(REJECTED.to_owned()), true),
+            ),
+        })
+    }
+    /// Checks the call ID and claims it for this session.
+    fn admit(&self, call: &Call) -> Result<()> {
+        ensure!(!call.id.trim().is_empty() && call.id.len() <= 256, INVALID);
+        let mut seen = self.seen.lock().unwrap();
+        ensure!(
+            seen.try_reserve(1).is_ok() && seen.insert(call.id.clone()),
+            INVALID
+        );
+        Ok(())
+    }
+    /// Validates the whole call without claiming its ID or running anything.
+    fn prepare(&self, call: &Call, uncertain: bool) -> Result<(String, Option<String>)> {
+        ensure!(call.args.is_object(), INVALID);
         let mut commands = String::new();
         let mut text = None;
         match call.name.as_str() {
@@ -215,45 +257,45 @@ impl Dispatcher {
             }
             _ => anyhow::bail!(INVALID),
         }
-        let mut seen = self.seen.lock().unwrap();
-        ensure!(
-            seen.try_reserve(1).is_ok() && seen.insert(call.id.clone()),
-            INVALID
-        );
-        Ok((
-            commands,
-            Reply {
-                wire: json!({"type":"function","id":call.id,"function":{"name":call.name,"arguments":call.args.to_string()}}),
-                text,
-            },
-        ))
+        Ok((commands, text))
     }
 }
 
 pub(crate) struct Reply {
     wire: Value,
     text: Option<String>,
+    rejected: bool,
 }
 impl Reply {
+    fn new(call: &Call, text: Option<String>, rejected: bool) -> Self {
+        Self {
+            wire: json!({"type":"function","id":call.id,"function":{"name":call.name,"arguments":call.args.to_string()}}),
+            text,
+            rejected,
+        }
+    }
+    /// The tool this reply answers, or `None` when its arguments were rejected.
+    pub(crate) fn accepted(&self) -> Option<&str> {
+        self.wire["function"]["name"]
+            .as_str()
+            .filter(|_| !self.rejected)
+    }
     pub(crate) fn requests_text(&self) -> bool {
-        self.wire["function"]["name"] == "text_vision"
+        self.accepted() == Some("text_vision")
     }
     pub(crate) fn is_batch(&self) -> bool {
-        self.wire["function"]["name"] == "computer_actions"
+        self.accepted() == Some("computer_actions")
     }
     pub(crate) fn needs_frame(&self) -> bool {
-        matches!(
-            self.wire["function"]["name"].as_str(),
-            Some("look" | "computer_actions")
-        )
+        matches!(self.accepted(), Some("look" | "computer_actions"))
     }
     pub(crate) fn feedback(&mut self, outcome: &str) {
-        if self.wire["function"]["name"] == "computer_actions" {
+        if self.is_batch() {
             self.text = Some(outcome.to_owned());
         }
     }
     fn content(&self, visible: Option<&str>) -> &str {
-        if self.wire["function"]["name"] == "text_vision" && visible.is_none() {
+        if self.requests_text() && visible.is_none() {
             "Visible text unavailable"
         } else {
             self.text
@@ -262,7 +304,7 @@ impl Reply {
         }
     }
     pub(crate) fn http(&self, messages: &mut Vec<Value>, visible: Option<&str>) {
-        let text = if self.wire["function"]["name"] == "text_vision" {
+        let text = if self.requests_text() {
             visible.unwrap_or("Visible text unavailable")
         } else {
             self.content(visible)
@@ -278,6 +320,7 @@ impl Reply {
         visible: Option<&str>,
         size: (u32, u32),
     ) -> Result<Value> {
+        // Even a correction must see the observation used to stamp its input.
         let parts = &messages.last().context(INVALID)?["content"];
         let url = parts[1]["image_url"]["url"].as_str().context(INVALID)?;
         ensure!(url.starts_with("data:image/jpeg;base64,/9j/"), INVALID);
@@ -288,6 +331,6 @@ impl Reply {
             items.push(json!({"type":"inputText","text":text}));
         }
         items.push(json!({"type":"inputImage","imageUrl":url}));
-        Ok(json!({"success":true,"contentItems":items}))
+        Ok(json!({"success":!self.rejected,"contentItems":items}))
     }
 }
