@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hand browser navigation back to the user for Return instead of silently stopping at the address bar.
+
 - Keep spoken requests from waiting on cancelled drafts or thread cleanup, and refresh stale screen input before sending.
 
 - Add an optional native app-server backend using the local ChatGPT sign-in, reusable session threads and turn interruption.

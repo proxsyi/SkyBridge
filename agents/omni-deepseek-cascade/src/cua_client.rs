@@ -895,6 +895,8 @@ impl CuaConversationHistory {
         "For actions, use app controls, not overlays. Take the next safe step now. ",
         "For a website, if an ordinary browser window is confirmed focused and navigation is safe, ",
         "prefer its address bar (press cmd+l). Verify focus before typing. Otherwise use visible controls. ",
+        "After typing a web address, use one note asking the user to check the address and press Return. ",
+        "Never submit the address yourself or claim it loaded. ",
         "Use note for answers or necessary clarification. Never repeat uncertain actions."
     );
 
@@ -2244,6 +2246,7 @@ mod tests {
         assert!(after_method.contains("Do not echo"));
         assert!(after_method.contains("website"));
         assert!(after_method.contains("press cmd+l"));
+        assert!(after_method.contains("check the address and press Return"));
         assert!(after_method.contains("Never stay silent"));
     }
 

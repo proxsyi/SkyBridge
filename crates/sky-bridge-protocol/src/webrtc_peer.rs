@@ -2911,6 +2911,21 @@ mod session_end_tests {
     }
 
     #[tokio::test]
+    async fn navigation_return_hands_control_back_without_a_key_event() {
+        let (inner, mut writes, turn) = local_task("Open the project website").await;
+        let mut edit = turn(10);
+        edit.push_delta("text https://example.org/\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        text_result(&inner, &packet, packet["updates"][0]["command_id"].as_str().unwrap()).await;
+        assert!(edit.finish().await.unwrap().ran_action);
+        let err = turn(20).push_delta("press return\n").await.unwrap_err();
+        assert!(err.is::<crate::named_app::InputBlocked>());
+        assert!(err.is::<crate::named_app::ManualReturn>());
+        assert!(writes.try_recv().is_err());
+        inner.close_connection().await;
+    }
+
+    #[tokio::test]
     async fn explicit_send_instruction_allows_return_press() {
         let (inner, mut writes, turn) = local_task("send the message hello").await;
         let mut first = turn(10);

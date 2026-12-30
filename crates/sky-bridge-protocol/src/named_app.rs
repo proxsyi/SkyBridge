@@ -13,10 +13,15 @@ pub type Frontmost = fn() -> Option<(String, String)>;
 #[error("Named app input blocked.")]
 pub struct InputBlocked;
 
+#[derive(Debug, thiserror::Error)]
+#[error("Return requires user input")]
+pub struct ManualReturn;
+
 #[derive(Default)]
 pub(crate) struct LocalInput {
     pub(crate) dictation: Option<Dictation>,
     drafted: AtomicBool,
+    address_hint: AtomicBool,
     submitted: AtomicBool,
     revoked: AtomicBool,
     // Serialize acceptance of the first sample with physical-input fences.
@@ -426,6 +431,13 @@ impl Target {
         }
     }
 
+    pub(crate) fn manual_return(&self, payloads: &[CommandPayload], input: &LocalInput) -> bool {
+        is_bare_return(payloads) && self.fresh_after_execution
+            && !self.request.draft_request && !self.request.activation_prohibited
+            && !self.submitting() && input.dictation.is_none() && !input.revoked()
+            && input.address_hint.load(Ordering::Acquire)
+    }
+
     pub(crate) fn needs_free_input(payloads: &[CommandPayload]) -> bool {
         is_bare_return(payloads) || matches!(payloads, [CommandPayload::Text { .. }])
     }
@@ -481,7 +493,17 @@ impl Target {
                         return false;
                     }
                 }
-                Submission::Blocked => input.drafted.store(true, Ordering::Relaxed),
+                Submission::Blocked => {
+                    input.drafted.store(true, Ordering::Relaxed);
+                    // A display hint only, never evidence of focus or authorization.
+                    let host = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://"))
+                        .unwrap_or(text).split('/').next().unwrap_or_default();
+                    input.address_hint.store(
+                        !text.chars().any(char::is_whitespace) && host.contains('.')
+                            && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)),
+                        Ordering::Release,
+                    );
+                }
             }
             return true;
         }

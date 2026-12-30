@@ -1512,6 +1512,14 @@ impl SessionOrchestrator {
                 }
             }
             if let Err((code, err)) = result {
+                // A blocked trailing key can surface during streaming, flush or finish.
+                if err.is::<sky_bridge_protocol::named_app::ManualReturn>() && code != "model_turn_uncertain" {
+                    // Recheck the epoch and publish under the same lock as Stop and replacement.
+                    let _start = orch.run_start.lock().await;
+                    orch.fail_task_if_current(epoch, "manual_return",
+                        "Check the address and focus. Press Return yourself only if correct.").await;
+                    return;
+                }
                 // Provider and parser errors may include private content. Only send fixed text.
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
@@ -3044,7 +3052,8 @@ impl SessionOrchestrator {
 
         let _ = self
             .handle
-            .update_cursor_label(HUD_STATUS_LABEL_ID, None)
+            .update_cursor_label(HUD_STATUS_LABEL_ID,
+                (code == "manual_return").then_some("Check address & focus · Return if correct"))
             .await;
         if self.handle.fail_task(task_id, origin, code, reason).await.is_err() {
             warn!(session_id = %self.session_id, task_id, "could not deliver task failure");

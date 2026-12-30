@@ -545,10 +545,13 @@ impl OgTurnStreamer {
             anyhow::ensure!(held.is_empty() && !self.has_open_press(), "input still held");
         }
         if let Some(target) = &mut self.target {
-            anyhow::ensure!(
-                target.admit(&payloads, &self.policy.local_input),
-                crate::named_app::InputBlocked
-            );
+            if !target.admit(&payloads, &self.policy.local_input) {
+                let blocked = anyhow::Error::new(crate::named_app::InputBlocked);
+                if self.emitted_commands == 0 && target.manual_return(&payloads, &self.policy.local_input) {
+                    return Err(blocked.context(crate::named_app::ManualReturn));
+                }
+                return Err(blocked);
+            }
         }
         if let Some(interval) = pace {
             return self.dispatch_paced_scroll(payloads, interval).await;
