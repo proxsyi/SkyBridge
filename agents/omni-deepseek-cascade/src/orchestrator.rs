@@ -1555,6 +1555,12 @@ impl SessionOrchestrator {
                     orch.fail_task_if_current(epoch, sky_bridge_protocol::LIMIT_CODE, message).await;
                     return;
                 }
+                if code == "model_turn_failed" && err.is::<crate::realtime_socket::RetiredFrame>() {
+                    let _start = orch.run_start.lock().await;
+                    orch.fail_task_if_current(epoch, "screen_changed",
+                        "Screen changed before the request. Try again when it settles.").await;
+                    return;
+                }
                 // A blocked trailing key can surface during streaming, flush or finish.
                 if err.is::<sky_bridge_protocol::named_app::ManualReturn>() && code != "model_turn_uncertain" {
                     // Recheck the epoch and publish under the same lock as Stop and replacement.
@@ -1797,6 +1803,17 @@ impl SessionOrchestrator {
                     },
                 )
             };
+            // Cold startup can outlast both frame admissions. Prepare before
+            // the first capture, without relaxing the cutoff or retry budget.
+            if turn_index == 1 && text_turns.is_none() {
+                if let CuaClient::Codex(native, _) = &self.cua {
+                    let ready = native.prepare_action(&cancel).await;
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    ready.map_err(|err| ("model_turn_failed", err))?;
+                }
+            }
             let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
 
             // A release can retire a frame while the sampler encodes it. Take
@@ -3099,6 +3116,7 @@ impl SessionOrchestrator {
             .update_cursor_label(HUD_STATUS_LABEL_ID,
                 match code {
                     "manual_return" => Some("Check address & focus · Return if correct"),
+                    "screen_changed" => Some(reason),
                     sky_bridge_protocol::LIMIT_CODE => Some(sky_bridge_protocol::LIMIT_MESSAGE),
                     _ => None,
                 })
