@@ -13,6 +13,7 @@ struct BridgePreset: Codable, Identifiable, Equatable {
     /// preset saved before auto-detection existed doesn't show a false claim.
     var kindLabel: String {
         switch kind {
+        case "codex": return "ChatGPT"
         case "native": return "Native"
         case "openai-compatible": return "OpenAI-Compatible"
         default: return ""
@@ -524,6 +525,8 @@ final class BridgeViewModel: ObservableObject {
                    (st.route_watchdog_ready == false) && !st.system_route_installed && st.watchdog_update_required != true {
                     bannerMessage = "Click \"Authorize\" above to install the on-demand route watchdog and local root CA."
                 }
+            } else if customURL == "codex://local", (resp as? HTTPURLResponse)?.statusCode == 503 {
+                bannerMessage = "Check the local Codex installation, ChatGPT sign-in and Guardian settings."
             } else if (resp as? HTTPURLResponse)?.statusCode == 409 {
                 bannerMessage = "Custom mode requires a ready Route Watchdog. Check setup and try again."
             } else {
@@ -1348,7 +1351,7 @@ struct BridgePopoverView: View {
             if st.profile_stopped == true { return "Model Sessions Blocked" }
             if !isCustomOn { return "Official OpenAI Direct" }
             if !st.customRouteReady { return "Routing inactive" }
-            return "Custom Server Active"
+            return st.upstream_scheme == "codex" ? "Codex Active" : "Custom Server Active"
         }()
         let pillText: String = {
             if st.profile_stopped == true { return "Stopped" }
@@ -1553,7 +1556,7 @@ struct BridgePopoverView: View {
         return MenuControlCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Custom Connection (Auto-Detected)")
+                    Text("Backend model")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1573,6 +1576,21 @@ struct BridgePopoverView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Codex · Local app-server").font(.caption.weight(.medium))
+                        Text("ChatGPT login · Warm threads · Native interruption")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(isCustomOn && st.upstream_scheme == "codex" ? "Selected" : "Use Codex") {
+                        Task { await vm.switchMode(to: "custom", customURL: "codex://local", presetName: "Codex") }
+                    }
+                    .controlSize(.small)
+                    .disabled(vm.isSwitching || (isCustomOn && st.upstream_scheme == "codex"))
+                    .help("Uses your signed-in Codex model for speech and shared screen input, without a relay.")
                 }
 
                 HStack(spacing: 6) {

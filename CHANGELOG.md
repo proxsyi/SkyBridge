@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add an optional native app-server backend using the local ChatGPT sign-in, reusable session threads and turn interruption.
+
 - Start with an empty custom server field and no preset. Custom routing requires an explicit or saved server.
 
 - Keep a short record of completed steps during context rollover without carrying their arguments, images or typed text into that record.

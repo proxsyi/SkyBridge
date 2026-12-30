@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 /// native Anthropic Messages API (`/v1/messages`).
 #[derive(Clone)]
 pub enum CuaClient {
+    Codex(crate::native_codex::NativeCodex, Option<crate::realtime_socket::FrameFloor>),
     OpenAiCompat(DeepSeekCuaClient),
     Anthropic(AnthropicCuaClient),
     Realtime(crate::realtime::RealtimeClient),
@@ -26,6 +27,12 @@ pub enum CuaClient {
 
 impl CuaClient {
     pub fn new(config: &AgentServerConfig) -> Result<Self> {
+        if config.cua_http_url() == crate::CODEX_LOCAL {
+            anyhow::ensure!(config.provider == crate::providers::ProviderId::OpenAiCompatible
+                && config.guardian.is_none() && config.api_key().is_empty(),
+                "Native Codex requires local ChatGPT authentication and no external reviewer");
+            return Ok(Self::Codex(Default::default(), None));
+        }
         match config.wire_protocol() {
             CuaWireProtocol::Realtime => {
                 config.validate()?;
@@ -55,6 +62,7 @@ impl CuaClient {
     pub(crate) fn with_frame_floor(&self, floor: crate::realtime_socket::FrameFloor) -> Self {
         let mut guarded = self.clone();
         match &mut guarded {
+            Self::Codex(_, current) => *current = Some(floor),
             Self::OpenAiCompat(client) => client.frame_floor = Some(floor),
             Self::Anthropic(client) => client.frame_floor = Some(floor),
             Self::Realtime(client) => client.frame_floor = Some(floor),
@@ -76,6 +84,7 @@ impl CuaClient {
 
     pub fn model(&self) -> &str {
         match self {
+            Self::Codex(..) => "codex-default",
             Self::OpenAiCompat(c) => c.model(),
             Self::Anthropic(c) => c.model(),
             Self::Realtime(c) => c.model(),
@@ -84,6 +93,7 @@ impl CuaClient {
 
     pub fn endpoint_url(&self) -> &str {
         match self {
+            Self::Codex(..) => crate::CODEX_LOCAL,
             Self::OpenAiCompat(c) => c.endpoint_url(),
             Self::Anthropic(c) => c.endpoint_url(),
             Self::Realtime(c) => c.endpoint_url(),
@@ -95,6 +105,7 @@ impl CuaClient {
     pub fn retry_wait(&self, failed_requests: usize) -> Option<Duration> {
         let waits_ms: &[u64] = match self {
             Self::OpenAiCompat(_) => &[400, 800, 1400, 2000, 2800, 3600, 4500],
+            Self::Codex(..) => return None,
             Self::Realtime(_) => return None,
             Self::Anthropic(_) => &[400, 900, 1600, 2600, 4000],
         };
@@ -109,6 +120,7 @@ impl CuaClient {
     ) -> Value {
         match self {
             Self::OpenAiCompat(c) => c.build_request_body_with_thinking(messages, enable_thinking),
+            Self::Codex(..) => json!({"transport":"codex", "messages":messages}),
             Self::Anthropic(c) => c.build_request_body(messages),
             Self::Realtime(_) => crate::realtime_wire::request(messages, "trace").unwrap_or(Value::Null),
         }
@@ -129,6 +141,37 @@ impl CuaClient {
         S: CuaDeltaSink + ?Sized,
     {
         match self {
+            Self::Codex(client, floor) => {
+                let start = std::time::Instant::now();
+                let capture = frame.capture_ntp_ms;
+                let guard = floor.clone();
+                admit_http_frame(floor, capture, false)?;
+                let child = cancel.child_token();
+                let _on_drop = child.clone().drop_guard();
+                let result = client.run(messages, child, move || {
+                    admit_http_frame(&guard, capture, false).is_ok()
+                }).await;
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                let mut telemetry = CuaTurnTelemetry {
+                    turn_index, width: frame.width, height: frame.height,
+                    capture_ntp_ms: capture, total_ms: elapsed, ..Default::default()
+                };
+                if cancel.is_cancelled() {
+                    return Ok(CuaStreamOutcome::Cancelled { partial_content: String::new(), telemetry });
+                }
+                let (raw_content, pending) = result?;
+                admit_http_frame(floor, capture, true)?;
+                anyhow::ensure!(raw_content.len() <= MAX_REPLY_BYTES, "Native reply too long");
+                if !raw_content.is_empty() {
+                    telemetry.first_line_ms = Some(elapsed);
+                    telemetry.chunk_count = 1;
+                    sink.on_delta(&raw_content).await?;
+                }
+                if !cancel.is_cancelled() && admit_http_frame(floor, capture, true).is_ok() {
+                    sink.on_delivery(Box::new(move || pending.accept()));
+                }
+                Ok(CuaStreamOutcome::Completed { raw_content, telemetry })
+            }
             Self::Realtime(c) => c.stream_turn_with_thinking(
                 turn_index, frame, messages, enable_thinking, cancel, sink,
             ).await,
@@ -209,6 +252,8 @@ Multi-Display Composite Frame & Thumbnail Switching: left view; right thumbnails
 #[async_trait]
 pub trait CuaDeltaSink: Send {
     async fn on_delta(&mut self, delta: &str) -> Result<()>;
+    /// Buffered consumers defer acceptance until their final write is acknowledged.
+    fn on_delivery(&mut self, accept: Box<dyn FnOnce() + Send>) { accept(); }
 }
 
 /// Adapter wrapping a synchronous `FnMut(&str) -> Result<()>` closure into a `CuaDeltaSink`.
@@ -1497,6 +1542,53 @@ pub fn sanitize_host_session_context(ctx: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Explicit opt-in only: consumes at most three turns, never dispatches actions.
+    #[tokio::test]
+    #[ignore = "requires a local ChatGPT login and explicit inference consent"]
+    async fn native_session_smoke() -> Result<()> {
+        use crate::native_codex::{THREADS, STARTS, INTERRUPTS};
+        use std::sync::atomic::Ordering::SeqCst;
+        anyhow::ensure!(std::env::var("SKY_BRIDGE_NATIVE_SMOKE").as_deref() == Ok("3"));
+        crate::probe_codex().await?;
+        let client = CuaClient::Codex(Default::default(), None);
+        let frame = CuaFrameInput { width: 128, height: 128, capture_ntp_ms: 1, jpeg_bytes: vec![] };
+        let image = std::env::var("SKY_BRIDGE_TEST_IMAGE")?;
+        let mut history = vec![json!({"role":"system","content":"Answer the current synthetic exercise only. No tools."})];
+        let mut valid = true;
+        for (n, prompt) in ["Name the solid color in this image in one word.",
+            "Repeat that color in one word.", "Count from 1 to 200 in separate lines."].iter().enumerate() {
+            let mut input = vec![json!({"type":"text","text":prompt})];
+            if n == 0 { input.push(json!({"type":"image_url","image_url":{"url":image}})); }
+            history.push(json!({"role":"user","content":input}));
+            let messages = history.clone();
+            let cancel = CancellationToken::new();
+            let start = std::time::Instant::now();
+            let mut delivered = String::new();
+            let mut sink = FnDeltaSink(|s: &str| { delivered.push_str(s); Ok(()) });
+            let reply = client.stream_turn_with_thinking(n + 1, &frame, messages, false, cancel.clone(), &mut sink);
+            tokio::pin!(reply);
+            let output = if n == 2 {
+                tokio::select! {
+                    _ = async { while STARTS.load(SeqCst) < 3 { tokio::time::sleep(Duration::from_millis(5)).await; } } => cancel.cancel(),
+                    _ = &mut reply => anyhow::bail!("turn ended before interrupt"),
+                }
+                reply.await?
+            } else { reply.await? };
+            eprintln!("turn={} elapsed_ms={} threads={} starts={} interrupts={}", n+1,
+                start.elapsed().as_millis(), THREADS.load(SeqCst), STARTS.load(SeqCst), INTERRUPTS.load(SeqCst));
+            valid &= match output {
+                CuaStreamOutcome::Completed { raw_content, .. } if n < 2 => {
+                    history.push(json!({"role":"assistant","content":raw_content.trim()}));
+                    raw_content.trim().trim_end_matches('.').eq_ignore_ascii_case("blue")
+                },
+                CuaStreamOutcome::Cancelled { partial_content, .. } if n == 2 => partial_content.is_empty(),
+                _ => false,
+            };
+        }
+        anyhow::ensure!(valid && THREADS.load(SeqCst) == 1 && STARTS.load(SeqCst) == 3 && INTERRUPTS.load(SeqCst) == 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn inference_stall_before_headers_is_not_retryable() {

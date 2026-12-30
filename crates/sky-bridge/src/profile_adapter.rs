@@ -1,5 +1,6 @@
 //! In-process native signaling for dedicated, keyless loopback model profiles.
 use sky_bridge_agent_server::config::*;
+use sky_bridge_agent_server::CODEX_LOCAL;
 use sky_bridge_agent_server::orchestrator::CascadeOrchestratorBackend;
 use sky_bridge_agent_server::providers::{CoordinateSpace, ProviderId, VoiceProtocol};
 use sky_bridge_protocol::{
@@ -158,7 +159,9 @@ fn frontmost() -> Option<(String, String)> {
 
 impl<'a> Profile<'a> {
     pub(crate) fn parse(url: &'a str) -> Option<Self> {
-        let (base, model) = if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
+        let (base, model) = if url == CODEX_LOCAL {
+            (url, "codex-default")
+        } else if let Some(rest) = url.strip_prefix("ws://127.0.0.1:") {
             // The socket is a consent identity, so accept exactly one spelling.
             let (port, path) = rest.split_once("/p/")?;
             let number = port.parse::<u16>().ok()?;
@@ -200,6 +203,9 @@ impl<'a> Profile<'a> {
 
     // Pin the full path and model; never retry at the origin or follow redirects.
     pub(crate) async fn verify(&self) -> anyhow::Result<()> {
+        if self.base == CODEX_LOCAL {
+            return sky_bridge_agent_server::probe_codex().await;
+        }
         let mut response = DISCOVERY
             .get(self.models_url())
             .timeout(Duration::from_millis(1200))
@@ -237,7 +243,7 @@ impl<'a> Profile<'a> {
     pub(crate) fn guardian_target(&self) -> anyhow::Result<Option<&str>> {
         match std::env::var_os("SKY_BRIDGE_GUARDIAN_PROFILE_URL") {
             None => Ok(None),
-            Some(url) if url == self.base => Ok(Some(self.base)),
+            Some(url) if url == self.base && self.base != CODEX_LOCAL => Ok(Some(self.base)),
             Some(_) => anyhow::bail!("Guardian URL must exactly match the saved profile"),
         }
     }
@@ -257,7 +263,9 @@ impl<'a> Profile<'a> {
         } else {
             (VoiceProtocol::None, None)
         };
-        let chat_url = if self.is_socket() {
+        anyhow::ensure!(self.base != CODEX_LOCAL || guardian_url.is_none(),
+            "Native Codex does not support a separate Guardian");
+        let chat_url = if self.base == CODEX_LOCAL || self.is_socket() {
             self.base.to_owned()
         } else {
             format!("{}/chat/completions", self.base)
