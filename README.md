@@ -75,7 +75,8 @@ A timeout ends the task without replaying it or completing an unfinished command
 The selected model interprets requests and chooses how to act. A request to draft does not authorize sending; an explicit request to send does. These are distinctions for the model, not a grammar enforced by the bridge. The model may use a background window when the available controls support it.
 
 - **Native Interaction** defaults on. The intended controls are the shared screen, keyboard and Skydive pointer. Turning it off allows provider tools within the permissions you granted. SkyBridge cannot enforce restrictions on undisclosed tools inside a remote service.
-- **Execution Feedback** controls whether the model receives bridge results. Turning it off does not disable receipt tracking or change what the app reports.
+- **Hybrid vision** supplies the shared screen automatically at the start and after action batches. `look` requests a fresh view. `text_vision` requests visible text when an authorized text source is available. Neither is required to act.
+- **Execution Feedback** controls automatic action reports only. The model can still request a receipt with feedback off. A receipt reports what happened to a command, not whether the goal was achieved or the user granted permission.
 - **Tell model to stop** applies only with Native Interaction off and defaults on. The frontend handles Esc Esc. A local provider with turn steering can receive “stop”. Standard HTTP streams are cancelled instead; this is not proof that work outside SkyBridge has stopped. With Native Interaction off, only final speech is sent. Restart SkyBridge to apply changes to saved profiles.
 
 ### Recording and diagnostics

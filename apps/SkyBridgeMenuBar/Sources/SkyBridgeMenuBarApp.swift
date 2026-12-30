@@ -1435,7 +1435,7 @@ private struct BridgeSettingsView: View {
             } header: {
                 Text("Model interaction")
             } footer: {
-                Text("Restart SkyBridge to apply changes to saved model profiles. Feedback sends action results to the model. Native Interaction limits bridge tools to the screen, keyboard and pointer. Turn it off to allow supported provider tools under existing permissions. Remote servers control their own tools. With Native Interaction off, speech uses final transcripts. Tell model to stop sends “stop” to an active local provider turn. Standard HTTP streams cannot be steered and are cancelled.")
+                Text("Restart SkyBridge to apply changes to saved model profiles. Feedback sends action results automatically. The model can still request results when it’s off. Native Interaction limits bridge tools to the screen, keyboard and pointer. Turn it off to allow supported provider tools under existing permissions. Remote servers control their own tools. With Native Interaction off, speech uses final transcripts. Tell model to stop sends “stop” to an active local provider turn. Standard HTTP streams cannot be steered and are cancelled.")
                     .fixedSize(horizontal: false, vertical: true)
             }
             Section {

@@ -243,18 +243,19 @@ impl ToolMode {
     fn thread_params(self) -> Value {
         if matches!(self, Self::Provider) {
             return json!({"ephemeral": true, "modelProvider": "openai",
+                "dynamicTools":crate::hybrid::specs(true),
                 "developerInstructions": "Follow the supplied response contract. Use only granted tools."});
         }
         let instructions = "Follow the supplied response contract. Never use independent tools.";
         json!({
             "cwd": CWD, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
-            "modelProvider": "openai", "environments": [], "dynamicTools": [],
+            "modelProvider": "openai", "environments": [], "dynamicTools": crate::hybrid::specs(true),
             "baseInstructions": instructions
         })
     }
 
     fn allows_item(self, kind: &str) -> bool {
-        matches!(kind, "agentMessage" | "userMessage" | "reasoning" | "contextCompaction")
+        matches!(kind, "agentMessage" | "userMessage" | "reasoning" | "contextCompaction" | "dynamicToolCall")
             || matches!(self, Self::Provider)
     }
 }
@@ -383,6 +384,79 @@ fn read_page(page: &Value, models: &mut Vec<CodexModel>) -> Result<Option<String
     Ok(page["nextCursor"].as_str().filter(|cursor| !cursor.is_empty()).map(str::to_owned))
 }
 
+type ToolOutput = (Value, Option<crate::realtime_socket::FrameFloor>, i64);
+type ToolRequest = (crate::hybrid::Call, tokio::sync::oneshot::Sender<ToolOutput>);
+pub(crate) type ToolSender = tokio::sync::mpsc::Sender<ToolRequest>;
+
+/// One provider turn can span several bridge batches. Yield to the normal
+/// receipt and capture loop without relinquishing the stdio worker or Stop lane.
+pub(crate) struct ToolTurn {
+    worker: futures_util::future::BoxFuture<'static, Result<(String, Pending)>>,
+    calls: tokio::sync::mpsc::Receiver<ToolRequest>,
+    response: Option<tokio::sync::oneshot::Sender<ToolOutput>>,
+    epoch: u64,
+}
+
+pub(crate) enum ToolEvent {
+    Answer(String, Box<Pending>),
+    Call(crate::hybrid::Call),
+}
+
+impl ToolTurn {
+    pub(crate) fn start(
+        client: NativeCodex,
+        messages: Vec<Value>,
+        cancel: CancellationToken,
+        floor: Option<crate::realtime_socket::FrameFloor>,
+        capture: i64,
+        epoch: u64,
+    ) -> Self {
+        let (sender, calls) = tokio::sync::mpsc::channel(1);
+        let worker = Box::pin(async move {
+            client
+                .run(messages, cancel, Some(sender), move || {
+                    crate::cua_client::admit_http_frame(&floor, capture, false).is_ok()
+                })
+                .await
+        });
+        Self {
+            worker,
+            calls,
+            response: None,
+            epoch,
+        }
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        output: Value,
+        floor: Option<crate::realtime_socket::FrameFloor>,
+        capture: i64,
+        epoch: u64,
+    ) -> Result<()> {
+        ensure!(self.epoch == epoch, CANCELLED);
+        self.response
+            .take()
+            .context(INVALID)?
+            .send((output, floor, capture))
+            .map_err(|_| anyhow!(CANCELLED))
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<ToolEvent> {
+        tokio::select! {
+            biased;
+            result = &mut self.worker => {
+                let (answer, pending) = result?;
+                Ok(ToolEvent::Answer(answer, Box::new(pending)))
+            },
+            Some((call,response))=self.calls.recv()=> {
+                self.response=Some(response);
+                Ok(ToolEvent::Call(call))
+            }
+        }
+    }
+}
+
 pub(crate) struct Pending {
     slot: tokio::sync::OwnedMutexGuard<Option<Session>>,
     session: Session,
@@ -464,7 +538,7 @@ impl NativeCodex {
             }
             slot.take();
             let mut session = Session::connect_mode(self.mode).await?;
-            session.start_thread().await?;
+            session.start_thread(true).await?;
             session.settings = settings;
             *slot = Some(session);
             Ok::<_, anyhow::Error>(())
@@ -507,6 +581,7 @@ impl NativeCodex {
         &self,
         messages: Vec<Value>,
         cancel: CancellationToken,
+        tools: Option<ToolSender>,
         admit: impl Fn() -> bool + Send + Sync,
     ) -> Result<(String, Pending)> {
         let cancel = cancel.child_token();
@@ -523,7 +598,7 @@ impl NativeCodex {
             }
             // Overrides stick to a thread, so omitting one later would not undo it.
             let settings = self.settings.read().unwrap().turn();
-            if slot.as_ref().is_some_and(|s| !s.thread.is_empty() && s.settings != settings) {
+            if slot.as_ref().is_some_and(|s| !s.thread.is_empty() && (s.settings != settings || s.tools_enabled != tools.is_some())) {
                 slot.take();
             }
             let mut session = match slot.take() {
@@ -531,7 +606,7 @@ impl NativeCodex {
                 None => Session::connect_mode(self.mode).await?,
             };
             if session.thread.is_empty() {
-                session.start_thread().await?;
+                session.start_thread(tools.is_some()).await?;
             }
             let warm = !session.history.is_empty();
             session.history = messages.clone();
@@ -572,7 +647,7 @@ impl NativeCodex {
                             result = &mut write => result,
                         }.context("Native start write timed out")??;
                     }
-                    session.finish(&cancel, stops).await
+                    session.finish(&cancel, stops, tools).await
                 };
                 tokio::pin!(work);
                 loop {
@@ -701,6 +776,7 @@ struct Session {
     /// What the current thread's turns were started with.
     settings: TurnSettings,
     history: Vec<Value>,
+    tools_enabled: bool,
 }
 
 impl Session {
@@ -742,6 +818,7 @@ impl Session {
             thread: String::new(),
             settings: TurnSettings::default(),
             history: Vec::new(),
+            tools_enabled: false,
         };
         let init = json!({
             "clientInfo": {"name": "skybridge", "version": env!("CARGO_PKG_VERSION")},
@@ -760,8 +837,10 @@ impl Session {
         Ok(session)
     }
 
-    async fn start_thread(&mut self) -> Result<()> {
-        let params = self.mode.thread_params();
+    async fn start_thread(&mut self, tools: bool) -> Result<()> {
+        let mut params = self.mode.thread_params();
+        self.tools_enabled = tools;
+        if !tools { params["dynamicTools"] = json!([]); }
         let result = self.call("thread/start", params).await?;
         ensure!(
             (matches!(self.mode, ToolMode::Provider) || (result["approvalPolicy"] == "never"
@@ -859,7 +938,7 @@ impl Session {
         }
     }
 
-    async fn finish(&mut self, cancel: &CancellationToken, mut stops: StopReceiver) -> Result<String> {
+    async fn finish(&mut self, cancel: &CancellationToken, mut stops: StopReceiver, tools: Option<ToolSender>) -> Result<String> {
         let start = timeout(CONTROL, self.response())
             .await
             .context("Native start timed out")??;
@@ -867,7 +946,7 @@ impl Session {
         #[cfg(test)]
         STARTS.fetch_add(1, Ordering::SeqCst);
         let mut detached = false;
-        let result = self.answer(&turn, &mut stops, &mut detached, cancel).await;
+        let result = self.answer(&turn, &mut stops, &mut detached, cancel, tools).await;
         // Linearize completion against a Stop racing the last notification.
         stops.close();
         detached |= stops.try_recv().is_ok();
@@ -891,8 +970,10 @@ impl Session {
         stops: &mut StopReceiver,
         detached: &mut bool,
         cancel: &CancellationToken,
+        tools: Option<ToolSender>,
     ) -> Result<String> {
         let mut answer = None;
+        let mut requests = std::collections::HashSet::new();
         let mut pending: Option<StopAck> = None;
         loop {
             // Read notifications and the steer response on the same stream.
@@ -923,6 +1004,57 @@ impl Session {
                 continue;
             }
             Self::check_error(&msg)?;
+            if msg["method"] == "item/tool/call" && !*detached {
+                let params = &msg["params"];
+                let id = &msg["id"];
+                ensure!(
+                    answer.is_none()
+                        && (id.is_i64() || id.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+                        && msg.get("result").is_none()
+                        && params["threadId"] == self.thread
+                        && params["turnId"] == turn
+                        && params["namespace"].is_null()
+                        && params["error"].is_null()
+                        && params["refusal"].is_null()
+                        && msg["refusal"].is_null()
+                        && requests.insert(id.to_string()),
+                    INVALID
+                );
+                let call = crate::hybrid::Call {
+                    id: params["callId"].as_str().context(INVALID)?.to_owned(),
+                    name: params["tool"].as_str().context(INVALID)?.to_owned(),
+                    args: params["arguments"].clone(),
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tools
+                    .as_ref()
+                    .context(INVALID)?
+                    .try_send((call, tx))
+                    .map_err(|_| anyhow!(CANCELLED))?;
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    result = rx => Some(result.context(CANCELLED)?),
+                };
+                let mut bytes = if let Some((output, floor, capture)) = reply {
+                    let bytes = serde_json::to_vec(&json!({"id":id,"result":output}))?;
+                    if cancel.is_cancelled() {
+                        // Return to the Stop select without publishing a retired observation.
+                        serde_json::to_vec(&json!({"id":id,"error":{"code":-32800,"message":"Cancelled"}}))?
+                    } else {
+                        crate::cua_client::admit_http_frame(&floor, capture, true)?;
+                        bytes
+                    }
+                } else {
+                    serde_json::to_vec(&json!({"id":id,"error":{"code":-32800,"message":"Cancelled"}}))?
+                };
+                ensure!(bytes.len() < FRAME_LIMIT, INVALID);
+                bytes.push(b'\n');
+                timeout(CONTROL, self.write(&bytes))
+                    .await
+                    .context("Tool response timed out")??;
+                continue;
+            }
             if self.decline_request(&msg).await? {
                 continue;
             }
@@ -995,7 +1127,9 @@ mod tests {
         let mode = ToolMode::default();
         let params = mode.thread_params();
         assert_eq!(params["environments"], json!([]));
-        assert_eq!(params["dynamicTools"], json!([]));
+        assert_eq!(params["dynamicTools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["computer_actions", "look", "text_vision", "execution_result"]);
+        assert!(mode.allows_item("dynamicToolCall"));
         assert_eq!(params["sandbox"], "read-only");
         assert!(!mode.allows_item("commandExecution"));
         assert!(!mode.allows_item("webSearch"));

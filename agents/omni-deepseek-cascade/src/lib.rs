@@ -9,6 +9,7 @@ pub use native_codex::{
 };
 pub mod deepseek_client;
 mod guardian;
+mod hybrid;
 pub mod local_speech;
 pub mod model_check;
 pub mod model_trace;
@@ -1082,7 +1083,7 @@ mod tests {
                         .unwrap()
                 }
             }),
-        );
+        ).layer(axum::middleware::from_fn(text_only_peer));
         tokio::spawn(async move {
             let _ = axum::serve(mock_llm, llm_app).await;
         });
@@ -1284,6 +1285,22 @@ mod tests {
         server_task.abort();
     }
 
+    // These peers exercise live partial delivery, which is only valid when the
+    // provider rejects function calling. Keep the actual HTTP fallback in path.
+    async fn text_only_peer(
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if request.get("tools").is_some() {
+            return (axum::http::StatusCode::BAD_REQUEST, "tools not supported").into_response();
+        }
+        next.run(axum::http::Request::from_parts(parts, Body::from(bytes))).await
+    }
+
     fn async_stream_chunks(
         items: Vec<(u64, &'static str)>,
     ) -> impl futures_util::Stream<Item = std::result::Result<bytes::Bytes, Infallible>> {
@@ -1333,7 +1350,7 @@ mod tests {
                         .unwrap()
                 }
             }),
-        );
+        ).layer(axum::middleware::from_fn(text_only_peer));
         tokio::spawn(async move {
             let _ = axum::serve(mock_llm, llm_app).await;
         });
@@ -2401,7 +2418,7 @@ mod tests {
                         .unwrap()
                 }
             }),
-        );
+        ).layer(axum::middleware::from_fn(text_only_peer));
         tokio::spawn(async move {
             let _ = axum::serve(mock, app).await;
         });
@@ -2586,7 +2603,7 @@ mod tests {
                         format!("data: {event}\n\ndata: [DONE]\n\n")
                     }
                 }),
-            );
+            ).layer(axum::middleware::from_fn(text_only_peer));
             tokio::spawn(async move {
                 let _ = axum::serve(mock, app).await;
             });
@@ -3535,20 +3552,35 @@ while (read(STDIN, my $head, 9) == 9) {
         let local_turns_srv = local_turns.clone();
         let local_app = Router::new().route(
             "/v1/chat/completions",
-            post(move |_body: axum::body::Bytes| {
+            post(move |body: axum::body::Bytes| {
                 let local_turns_srv = local_turns_srv.clone();
                 async move {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let turn = local_turns_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let items = if turn == 1 {
-                        vec![
-                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"move500,500\\nclick left\\n\"}}]}\n\n"),
-                            (0, "data: [DONE]\n\n"),
-                        ]
-                    } else {
-                        vec![
-                            (0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"),
-                            (0, "data: [DONE]\n\n"),
-                        ]
+                    let messages = request["messages"].as_array().unwrap();
+                    let image = &messages.last().unwrap()["content"][1]["image_url"]["url"];
+                    assert!(image.as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+                    let items = match turn {
+                        1 => {
+                            assert_eq!(request["tools"][0]["function"]["name"], "computer_actions");
+                            vec![
+                                (0, concat!(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"computer_actions","arguments":"{\"actions\":["}}]}}]}"#, "\n\n")),
+                                (0, concat!(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"type\":\"move\",\"x\":500,\"y\":500},{\"type\":\"click\",\"button\":\"left\"}]}"}}]},"finish_reason":"tool_calls"}]}"#, "\n\n")),
+                                (0, "data: [DONE]\n\n"),
+                            ]
+                        }
+                        2 => {
+                            let result = &messages[messages.len()-2];
+                            assert_eq!(result["tool_call_id"], "a");
+                            assert!(!request.to_string().contains("/2 succeeded"));
+                            vec![(0, concat!(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r","type":"function","function":{"name":"execution_result","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#, "\n\n")), (0, "data: [DONE]\n\n")]
+                        }
+                        _ => {
+                            let result = &messages[messages.len()-2];
+                            assert_eq!(result["tool_call_id"], "r");
+                            assert!(result["content"].as_str().unwrap().contains("succeeded"));
+                            vec![(0, "data: {\"choices\":[{\"delta\":{\"content\":\"finish\\n\"}}]}\n\n"), (0, "data: [DONE]\n\n")]
+                        }
                     };
                     Response::builder()
                         .header("content-type", "text/event-stream")
@@ -3563,7 +3595,7 @@ while (read(STDIN, my $head, 9) == 9) {
 
         let local_cfg = AgentServerConfig {
             native_interaction: true,
-            execution_feedback: true,
+            execution_feedback: false,
             tell_model_to_stop: true,
             host: "127.0.0.1".parse().unwrap(),
             port: 0,
@@ -3615,6 +3647,7 @@ while (read(STDIN, my $head, 9) == 9) {
             let _ = sim2.send_video_frame_rgb24(640, 360, &rgb_next, None).await;
             let mut rx = sim2.server_events_rx.lock().await;
             while let Ok(ev) = rx.try_recv() {
+                assert!(!matches!(&ev, ServerWireEvent::Error { .. }));
                 if let ServerWireEvent::MemoryUpdate {
                     update: Some(m), ..
                 } = ev
@@ -3629,9 +3662,10 @@ while (read(STDIN, my $head, 9) == 9) {
             }
         }
         assert!(local_done, "Keyless local qwen3-vl task must complete cleanly");
+        assert_eq!(local_turns.load(Ordering::SeqCst), 3);
         assert_eq!(
-            executor2.clicks.lock().unwrap()[0].1,
-            Point { x: 320, y: 180 },
+            executor2.clicks.lock().unwrap().iter().map(|click| click.1).collect::<Vec<_>>(),
+            vec![Point { x: 320, y: 180 }],
             "norm1000 (500,500) must auto-rescale to (320,180) on 640x360"
         );
         let _ = sim2.close().await;
