@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh provider health in the background so slow checks do not stall bridge status.
+
 - Prepare an empty native screen thread while listening and reuse pending speech previews for identical revisions.
 
 - Validate symbolic hotkeys and screen coordinates before sending any part of a computer action batch.

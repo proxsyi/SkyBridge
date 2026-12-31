@@ -24,11 +24,12 @@ static DISCOVERY: LazyLock<reqwest::Client> = LazyLock::new(|| {
 pub(crate) struct Generation {
     sessions: Mutex<Option<Vec<Weak<Session>>>>,
     pub(crate) dispatch: Arc<sky_bridge_protocol::DispatchGate>,
+    pub(crate) health: crate::admin_api::StatusHealth,
 }
 
 impl Default for Generation {
     fn default() -> Self {
-        Self { sessions: Mutex::new(Some(Vec::new())), dispatch: Default::default() }
+        Self { sessions: Mutex::new(Some(Vec::new())), dispatch: Default::default(), health: Default::default() }
     }
 }
 

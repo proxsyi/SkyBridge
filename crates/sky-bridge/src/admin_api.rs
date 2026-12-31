@@ -450,10 +450,49 @@ fn is_system_hosts_route_installed() -> bool {
         .unwrap_or(false)
 }
 
+type Health = (bool, Option<f64>, Option<String>);
+
+/// One in-flight probe per route generation. Dropping an HTTP request must not
+/// cancel the probe or let its answer reach a replacement route.
+#[derive(Default)]
+pub(crate) struct StatusHealth(Mutex<Option<tokio::sync::watch::Receiver<Option<(Instant, Health)>>>>);
+
+impl StatusHealth {
+    async fn read(&self, client: &reqwest::Client, url: &str) -> Health {
+        let mut slot = self.0.lock().await;
+        let refresh = slot.as_ref().is_none_or(|rx| rx.has_changed().is_err());
+        let mut previous = None;
+        if let Some(rx) = slot.as_ref() {
+            if let Some((at, value)) = rx.borrow().as_ref() {
+                if at.elapsed() < Duration::from_secs(1) { return value.clone(); }
+                if at.elapsed() < Duration::from_secs(5) { previous = Some((*at, value.clone())); }
+            }
+        }
+        if refresh {
+            let (tx, rx) = tokio::sync::watch::channel(previous);
+            *slot = Some(rx);
+            let client = client.clone();
+            let url = url.to_owned();
+            tokio::spawn(async move {
+                let value = probe_upstream_health(&client, &url).await;
+                tx.send_replace(Some((Instant::now(), value)));
+            });
+        }
+        let mut rx = slot.as_ref().unwrap().clone();
+        drop(slot);
+        let _ = tokio::time::timeout(Duration::from_millis(150), rx.wait_for(|sample| {
+            sample.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1))
+        })).await;
+        let current = rx.borrow().clone();
+        current.filter(|(at, _)| at.elapsed() < Duration::from_secs(5)).map(|(_, value)| value)
+            .unwrap_or_else(|| (false, None, Some("Checking provider…".into())))
+    }
+}
+
 async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl IntoResponse {
-    let (mode, upstream_url, retired) = {
+    let (mode, upstream_url, retired, generation) = {
         let g = state.target.read().unwrap();
-        (g.mode, g.upstream_url.clone(), g.generation.retired())
+        (g.mode, g.upstream_url.clone(), g.generation.retired(), g.generation.clone())
     };
     let profile = configured_capability_subject(mode, upstream_url.trim()).ok();
     let profile_stopped = profile.as_ref().map(|_| retired);
@@ -463,7 +502,7 @@ async fn handle_status(State(state): State<Arc<BridgeControlState>>) -> impl Int
         Err(_) => "invalid",
     });
     let (healthy, rtt_ms, err_msg) = if mode == BridgeRoutingMode::Custom {
-        probe_upstream_health(&state.probe_client, &upstream_url).await
+        generation.health.read(&state.probe_client, &upstream_url).await
     } else {
         (true, None, None)
     };
@@ -1633,6 +1672,21 @@ mod tests {
         let response = profile_signaling_response().await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.text().await.unwrap().contains("invalid_dcid"));
+    }
+
+    #[tokio::test]
+    async fn slow_status_probe_finishes_in_background() {
+        let relay = serve(Router::new().route("/healthz", get(|| async {
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            "ok"
+        }))).await;
+        let client = reqwest::Client::new();
+        let generation = crate::profile_adapter::Generation::default();
+        let first = tokio::time::timeout(Duration::from_millis(350),
+            generation.health.read(&client, &relay)).await.expect("status waited for provider");
+        assert!(!first.0);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(generation.health.read(&client, &relay).await.0);
     }
 
     #[tokio::test]
