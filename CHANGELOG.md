@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep a sibling command's receipt from being abandoned when another command in the same batch reports a clean skip or failure.
+
 - Deliver refreshed screens as current image input on native tool continuations.
 
 - Report native tool rejections when a task ends without sending any commands.
