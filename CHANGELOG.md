@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Validate symbolic hotkeys and screen coordinates before sending any part of a computer action batch.
+
 - Ground keyboard input in the focused target and keep native instructions on the thread rather than repeating them with each screen.
 
 - Publish direct task replacements in one update without an idle gap.
