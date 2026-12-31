@@ -1246,6 +1246,7 @@ mod tests {
         assert_eq!(result["success"], false);
         let items = &result["contentItems"];
         assert!(items[0]["text"].as_str().unwrap().contains("640x480"));
+        assert!(items[0]["text"].as_str().unwrap().contains("actions[0]"));
         assert_eq!(items[1]["text"], "updated");
         assert_eq!(items[2]["imageUrl"], jpeg);
         call.args["actions"][0]["x"] = json!(50);
