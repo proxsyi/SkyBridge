@@ -1357,6 +1357,25 @@ mod tests {
     }
 
     #[test]
+    fn action_numbers_accept_whole_values_without_rounding_fractions() {
+        let tools = crate::hybrid::Dispatcher::default();
+        let mut call = crate::hybrid::Call {
+            id: "whole".into(), name: "computer_actions".into(),
+            args: json!({"actions":[
+                {"type":"click_at","x":512.0,"y":599,"button":"left"},
+                {"type":"scroll","dx":-3.0,"dy":0.0},
+                {"type":"sleep","ms":20.0}
+            ]}),
+        };
+        let (commands, _) = tools.dispatch_native(&call, false, screen_context()).unwrap();
+        assert_eq!(commands, "move512,599\nclick left\nscroll -3,0\nsleep 20\n");
+        call.id = "fraction".into();
+        call.args["actions"][1]["dx"] = json!(-3.5);
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
+        assert!(commands.is_empty() && reply.accepted().is_none());
+    }
+
+    #[test]
     fn screen_instructions_live_on_the_thread_not_each_observation() {
         let params = ToolMode::ScreenOnly.thread_params();
         let prompt = crate::cua_client::screen_prompt();
