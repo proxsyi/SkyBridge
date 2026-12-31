@@ -580,9 +580,10 @@ impl NativeCodex {
             return None;
         }
         let mut slot = self.action.clone().try_lock_owned().ok()?;
-        if slot.is_some() {
+        if slot.as_mut().is_some_and(Session::live) {
             return None;
         }
+        slot.take();
         let client = self.clone();
         Some(tokio::spawn(async move {
             let settings = client.settings.read().unwrap().turn();
@@ -615,7 +616,7 @@ impl NativeCodex {
             let mut slot = self.action.lock().await;
             let settings = self.settings.read().unwrap().turn();
             if slot.as_mut().is_some_and(|s| s.history.is_empty() && s.tools_enabled
-                && s.settings == settings && matches!(s._child.try_wait(), Ok(None))) {
+                && s.settings == settings && s.live()) {
                 return Ok(());
             }
             slot.take();
@@ -680,7 +681,7 @@ impl NativeCodex {
             if slot.as_ref().is_some_and(|s| !s.thread.is_empty() && (s.settings != settings || s.tools_enabled != tools.is_some())) {
                 slot.take();
             }
-            let mut session = match slot.take() {
+            let mut session = match Session::take_live(&mut slot) {
                 Some(session) => session,
                 None => Session::connect_mode(self.mode).await?,
             };
@@ -863,6 +864,16 @@ struct Session {
 }
 
 impl Session {
+    fn live(&mut self) -> bool {
+        matches!(self._child.try_wait(), Ok(None))
+    }
+
+    // Only reconnect before dispatch. Replaying a failed write could duplicate input.
+    fn take_live(slot: &mut Option<Self>) -> Option<Self> {
+        let mut session = slot.take()?;
+        session.live().then_some(session)
+    }
+
     async fn connect() -> Result<Self> {
         Self::connect_mode(ToolMode::ScreenOnly).await
     }
@@ -1336,6 +1347,24 @@ mod tests {
         assert_eq!(STARTS.load(Ordering::SeqCst), 0);
         client.shutdown();
         assert!(client.action.lock().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exited_thread_is_not_reused_for_the_next_turn() -> Result<()> {
+        let mut child = Command::new("/usr/bin/true").env_clear()
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        child.wait().await?;
+        let mut slot = Some(Session {
+            mode: ToolMode::ScreenOnly, _child: child, stdin, stdout,
+            line: Vec::new(), _home: None, id: 1, thread: "old".into(),
+            settings: TurnSettings::default(), history: vec![json!({"role":"user"})],
+            tools_enabled: true,
+        });
+        assert!(Session::take_live(&mut slot).is_none());
+        assert!(slot.is_none());
         Ok(())
     }
 
