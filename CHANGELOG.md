@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report a storage error if a saved profile key cannot be read back unchanged.
+
 - Guide on-screen replies toward clear space near the top center without fixing their coordinates.
 
 - Keep a sibling command's receipt from being abandoned when another command in the same batch reports a clean skip or failure.
