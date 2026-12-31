@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep active tasks during partial speech and use matching confirmed previews without waiting on native startup.
+
 - Refresh provider health in the background so slow checks do not stall bridge status.
 
 - Prepare an empty native screen thread while listening and reuse pending speech previews for identical revisions.

@@ -438,8 +438,15 @@ pub struct SessionOrchestrator {
 struct Proposal {
     messages: Vec<serde_json::Value>,
     input_epoch: u64,
-    model: String,
+    settings: serde_json::Value,
     outcome: CuaStreamOutcome,
+}
+
+/// The model and every override a turn of this client would send.
+fn turn_settings(client: &CuaClient) -> serde_json::Value {
+    let mut settings = serde_json::json!({"model": client.model()});
+    if let CuaClient::Codex(native, _) = client { native.describe(&mut settings); }
+    settings
 }
 
 struct PreviewJob {
@@ -482,22 +489,11 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
         // A tentative transcript must never authorize independent execution.
         if text.trim().is_empty() || !orch.config.native_interaction { return; }
         let _start = orch.run_start.lock().await;
-        let running = {
-            let st = orch.state.lock().await;
-            if !st.accepts_speech(utterance, epoch) { return; }
-            st.active_run.is_some()
-        };
-        if running {
-            let stopped = orch.preempt_immediately(
-                PreemptReason::SpokenInstruction(epoch), false, None,
-            ).await;
-            if stopped.epoch.is_none() { return; }
-            orch.retire_active_task(true).await;
-        }
         let cancel = {
-            let mut st = orch.state.lock().await;
-            if !st.accepts_speech(utterance, epoch) { return; }
-            st.handoff.invalidate();
+            let st = orch.state.lock().await;
+            // Only a confirmed final replaces a running task. It also retires the current
+            // screen, so a proposal made while the task runs could never be delivered.
+            if !st.accepts_speech(utterance, epoch) || st.active_run.is_some() { return; }
             st.speech_scope.child_token()
         };
         let (send, ready) = tokio::sync::oneshot::channel();
@@ -547,7 +543,7 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             let mut slot = slot.lock().await;
             if slot.as_ref().is_some_and(|job| job.utterance == utterance) {
                 slot.take().and_then(|mut job| {
-                    if job.cancel.is_cancelled() { None } else { job.ready.try_recv().ok() }
+                    if job.cancel.is_cancelled() || job.revision != text.trim() { None } else { job.ready.try_recv().ok() }
                 })
             } else { None }
         } else { None };
@@ -598,13 +594,13 @@ impl SessionOrchestrator {
             move || (handle.min_fresh_ntp_ms(), text_context::live_epoch(&handle)));
         if let CuaClient::Codex(native, _) = &mut client { *native = native.unpooled(); }
         let thinking = DeepSeekCuaClient::reasoning_effort_enables_thinking(&self.reasoning_effort);
-        let model = client.model().into_owned();
+        let settings = turn_settings(&client);
         let mut sink = crate::cua_client::FnDeltaSink(|_: &str| Ok(()));
         if let Ok(outcome @ CuaStreamOutcome::Completed { .. }) = client.stream_turn_with_thinking(
             turn, &frame, messages.clone(), thinking, cancel.clone(), &mut sink,
         ).await {
             if !cancel.is_cancelled() {
-                let _ = send.send(Proposal { messages, input_epoch: epoch, model, outcome });
+                let _ = send.send(Proposal { messages, input_epoch: epoch, settings, outcome });
             }
         }
     }
@@ -1224,6 +1220,9 @@ impl SessionOrchestrator {
         let mut restarting = false;
         let mut previous_cleanup = None;
         let mut native_turn: Option<crate::native_codex::ToolTurn> = None;
+        // A ready proposal postponed the native preparation. It is still owed before the
+        // first capture that a native turn will use.
+        let mut native_unprepared = false;
         let mut reply: Option<crate::hybrid::Reply> = None;
         // Reads the desktop from here until this run ends, and never between tasks.
         let mut text_turns = self
@@ -1276,13 +1275,26 @@ impl SessionOrchestrator {
             };
             // Cold startup can outlast both frame admissions. Prepare before
             // the first capture, without relaxing the cutoff or retry budget.
-            if turn_index == 1 && text_turns.is_none() {
+            // A ready proposal needs no thread, so check it against the screen first.
+            if (turn_index == 1 || native_unprepared) && text_turns.is_none() {
                 if let CuaClient::Codex(native, _) = &self.cua {
-                    let ready = native.prepare_action(&cancel).await;
-                    if cancel.is_cancelled() {
-                        return Ok(());
+                    proposal = proposal.take().filter(|p| {
+                        p.input_epoch == self.handle.input_epoch() && p.settings == turn_settings(&self.cua)
+                    });
+                    native_unprepared = proposal.is_some();
+                    if !native_unprepared {
+                        let ready = native.prepare_action(&cancel).await;
+                        if cancel.is_cancelled() {
+                            return Ok(());
+                        }
+                        if let Err(err) = ready {
+                            // A delivered preview may have started a drag across turns.
+                            if let Some(cleanup) = previous_cleanup.take() {
+                                self.clean_up_failed_turn(cleanup).await;
+                            }
+                            return Err(("model_turn_failed", err));
+                        }
                     }
-                    ready.map_err(|err| ("model_turn_failed", err))?;
                 }
             }
             let mut turn_log = TurnLog::start(&self.session_id, task_id, turn_index);
@@ -1504,6 +1516,18 @@ impl SessionOrchestrator {
                 text_context::attach(&mut messages, &text_context::live_text(context, text_only));
             }
 
+            let prepared = proposal.take().filter(|p| {
+                p.input_epoch == observation_epoch && p.settings == turn_settings(&turn_client)
+                    && p.messages == messages && !cancel.is_cancelled()
+                    && text_context::live_epoch(&self.handle) == Some(observation_epoch)
+                    && capture >= self.handle.min_fresh_ntp_ms()
+            });
+            if prepared.is_none() && native_unprepared {
+                // Nothing was sent. Prepare the thread, then sample again for this turn.
+                turn_log.outcome = "retried";
+                continue;
+            }
+
             info!(
                 stage = "cua_turn_start",
                 unix_ms = turn_started_unix_ms,
@@ -1564,12 +1588,6 @@ impl SessionOrchestrator {
                     cancel.clone(),
                 ));
             }
-            let prepared = proposal.take().filter(|p| {
-                p.input_epoch == observation_epoch && p.model == client.model()
-                    && p.messages == messages && !cancel.is_cancelled()
-                    && text_context::live_epoch(&self.handle) == Some(observation_epoch)
-                    && capture >= self.handle.min_fresh_ntp_ms()
-            });
             let mut tool_rejected = false;
             let stream_outcome = fire_concurrently(self.handle.send_inspect_started(capture), async {
                 if let Some(prepared) = prepared {
@@ -3432,6 +3450,156 @@ mod tests {
         assert_eq!(slot.lock().await.as_ref().map(|job| job.utterance), Some(7));
         handler.on_partial_preview(7, 3, "").await;
         assert!(slot.lock().await.is_none());
+    }
+
+    /// Native sessions whose lane is already shut down: preparing or starting a native turn
+    /// fails at once, so nothing here can launch the provider.
+    struct ClosedLaneBackend {
+        settings: crate::SharedCodexSettings,
+        session: std::sync::Mutex<Option<Arc<SessionOrchestrator>>>,
+    }
+
+    #[async_trait]
+    impl SkyBridgeAgentBackend for ClosedLaneBackend {
+        async fn on_session_started(
+            &self,
+            session_id: String,
+            offer: BootstrapSessionOffer,
+            handle: SessionHandle,
+        ) -> Result<Arc<dyn SkyBridgeSessionHandler>> {
+            let native = crate::native_codex::NativeCodex::with_settings(self.settings.clone());
+            native.shutdown();
+            let session = SessionOrchestrator::new(
+                session_id,
+                offer,
+                handle,
+                Arc::new(minimal_cascade_config()),
+                CuaClient::Codex(native, None),
+                AdaptiveFrameSampler::default(),
+            )?;
+            *self.session.lock().unwrap() = Some(session.clone());
+            Ok(Arc::new(ArcSessionHandler(session)))
+        }
+    }
+
+    async fn ready_proposal(orch: &SessionOrchestrator, goal: &str, raw_content: &str) -> Proposal {
+        let sample = orch.sampler
+            .sample_with_encoder(&orch.handle, None, &CancellationToken::new(), &orch.encoder)
+            .await.unwrap().unwrap();
+        let frame = CuaFrameInput {
+            width: sample.frame.width,
+            height: sample.frame.height,
+            capture_ntp_ms: sample.frame.capture_ntp_ms,
+            jpeg_bytes: sample.jpeg_bytes,
+        };
+        let client = orch.cua.for_turn();
+        Proposal {
+            messages: orch.new_history(goal.to_owned()).build_once(&frame, None, false).2,
+            input_epoch: orch.handle.input_epoch(),
+            settings: turn_settings(&client),
+            outcome: CuaStreamOutcome::Completed {
+                raw_content: raw_content.to_owned(),
+                telemetry: DeepSeekTurnTelemetry::default(),
+            },
+        }
+    }
+
+    /// Shows one still picture newer than `after` and returns its capture time.
+    async fn show_screen(
+        sim: &sky_bridge_protocol::sim_client::SkyBridgeSimClient,
+        orch: &SessionOrchestrator,
+        level: u8,
+        after: i64,
+    ) -> i64 {
+        let rgb = vec![level; 640 * 360 * 3];
+        for _ in 0..200 {
+            let _ = sim.send_video_frame_rgb24(640, 360, &rgb, None).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let ready = orch.state.lock().await.session_ready;
+            if ready && orch.handle.latest_frame().is_some_and(|f| f.capture_ntp_ms > after) {
+                // Let frames still in flight arrive, so the picture stays put.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                return orch.handle.latest_frame().unwrap().capture_ntp_ms;
+            }
+        }
+        panic!("no picture");
+    }
+
+    /// A ready proposal for the exact request must not wait for the native lane. Any other
+    /// proposal must be dropped, and the lane prepared before a screen is offered to the model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_regression_ready_proposal_is_checked_before_native_preparation() {
+        use sky_bridge_protocol::sim_client::{RecordingActionExecutor, SimConnectOptions, SkyBridgeSimClient};
+        use sky_bridge_protocol::{CommandPayload, CommandUpdate, ServerWireEvent};
+        const GOAL: &str = "What color is it?";
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        for case in ["ready", "transcript", "settings", "screen"] {
+            let settings = crate::SharedCodexSettings::default();
+            let backend = Arc::new(ClosedLaneBackend { settings: settings.clone(), session: Default::default() });
+            let router = sky_bridge_protocol::axum_router(
+                backend.clone(), crate::build_gateway_config(&minimal_cascade_config()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let executor = Arc::new(RecordingActionExecutor::default());
+            let sim = SkyBridgeSimClient::connect(
+                SimConnectOptions { base_url: format!("http://{addr}"), ..Default::default() },
+                executor.clone(),
+            ).await.unwrap();
+            let orch = backend.session.lock().unwrap().clone().unwrap();
+            let shown = show_screen(&sim, &orch, 60, 0).await;
+
+            let proposal = ready_proposal(&orch, GOAL, "answer 18 100,100:Blue.\n").await;
+            let (send, ready) = tokio::sync::oneshot::channel();
+            assert!(send.send(proposal).is_ok());
+            let handler = WeakSpeechHandler {
+                target: Arc::downgrade(&orch),
+                preview: Some(Mutex::new(Some(PreviewJob {
+                    utterance: 1, epoch: 0, revision: GOAL.into(), ready, cancel: CancellationToken::new(),
+                }))),
+            };
+            match case {
+                // Same model, different effort.
+                "settings" => {
+                    let mut settings = settings.write().unwrap();
+                    let model = settings.model_id().to_owned();
+                    settings.per_model.insert(model.clone(), crate::CodexModelSettings {
+                        effort: Some("high".into()), fast: false,
+                    });
+                    settings.model = Some(model);
+                }
+                "screen" => { show_screen(&sim, &orch, 200, shown).await; }
+                _ => {}
+            }
+            let heard = if case == "transcript" { "What size is it?" } else { GOAL };
+            handler.on_spoken_instruction(1, 0, tokio::time::Instant::now(), heard.into()).await;
+
+            let mut end = None;
+            for _ in 0..300 {
+                end = orch.state.lock().await.current_task.as_ref().map(|task| task.lifecycle);
+                if end.is_some_and(|end| end != TrackedTaskLifecycle::Executing) { break; }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let answers = executor.updates.lock().await.iter().filter(|(_, update)| matches!(update,
+                CommandUpdate::Ready { command: CommandPayload::Ink { tool, .. }, .. } if tool == "text1"
+            )).count();
+            let mut offered = 0;
+            while let Ok(event) = sim.server_events_rx.lock().await.try_recv() {
+                offered += usize::from(matches!(event, ServerWireEvent::ComputerInspectStarted { .. }));
+            }
+            let expected = if case == "ready" {
+                (Some(TrackedTaskLifecycle::Completed), 1, 1)
+            } else {
+                // The cold route stops at preparation, before any screen is offered.
+                (Some(TrackedTaskLifecycle::Failed), 0, 0)
+            };
+            assert_eq!((end, answers, offered), expected, "{case}");
+            let _ = sim.close().await;
+            server.abort();
+        }
     }
 
     #[test]

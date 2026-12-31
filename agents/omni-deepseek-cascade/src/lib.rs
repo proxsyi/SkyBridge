@@ -3462,6 +3462,45 @@ while (read(STDIN, my $head, 9) == 9) {
         assert!(!session.prompts.lock().unwrap()[1].contains("tentative"));
         session.close().await;
     }
+
+    /// Words that vanish by the end of the speech are not an instruction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_regression_empty_final_keeps_the_active_task() {
+        let session = Conversation::start(&[], true, |_, _| None).await;
+        session.sim.send_text_prompt("Original").await.unwrap();
+        session.wait_for("initial request", |s| !s.goals().is_empty()).await;
+        play_speech(&session.sim, &speech_sample()).await;
+        session.wait_for("empty final", |s| {
+            s.events().iter().any(|event| event["stage"] == "local_speech_empty")
+        }).await;
+        assert_eq!(task_ends(&session.events(), 1), [""; 0]);
+        assert_eq!(session.goals(), ["Original"]);
+        // Still the running task, and Stop still ends it.
+        session.sim.send_audio_clear().await.unwrap();
+        session.wait_for("stop", |s| !task_ends(&s.events(), 1).is_empty()).await;
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_cancelled audio_clear"]);
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admission_regression_only_the_confirmed_final_replaces_the_active_task() {
+        let session = Conversation::start(&["final"], true, |goal, _| match goal {
+            "final" => Some("finish\n"),
+            "tentative" => Some("move320,180\nclick left\n"),
+            _ => None,
+        }).await;
+        session.sim.send_text_prompt("Original").await.unwrap();
+        session.wait_for("initial request", |s| !s.goals().is_empty()).await;
+        play_speech(&session.sim, &speech_sample()).await;
+        session.wait_for("confirmed task", |s| !task_ends(&s.events(), 2).is_empty()).await;
+        assert_eq!(session.goals(), ["Original", "final"]);
+        assert_eq!(task_ends(&session.events(), 1), ["cua_task_replaced new_instruction"]);
+        assert_eq!(task_ends(&session.events(), 2), ["cua_task_completed model_finished"]);
+        assert!(session.executor.clicks.lock().unwrap().is_empty());
+        assert!(!session.prompts.lock().unwrap()[1].contains("tentative"));
+        session.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_e2e_multi_provider_anthropic_and_norm1000_local_typed_only() {
         // 1. Native Anthropic Messages SSE backend in typed-only mode (`VoiceProtocol::None`)
