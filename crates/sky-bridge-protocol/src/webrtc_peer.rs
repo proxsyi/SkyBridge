@@ -1558,11 +1558,17 @@ async fn handle_datachannel_message(
                             let _ = times.result.set(Instant::now());
                         }
 
+                        // A clean "skipped"/"failed" item is already a known, non-ambiguous
+                        // outcome (see `has_uncertain_effects`); it must not cut off collection
+                        // for a still-outstanding sibling in the same batch. Only a genuinely
+                        // unrecognized status justifies releasing the batch early.
                         let has_abort_status = waiter.collected_results.iter().any(|r| {
                             !r.status.is_empty()
                                 && r.status != "succeeded"
                                 && r.status != "completed"
                                 && r.status != "ok"
+                                && r.status != "skipped"
+                                && r.status != "failed"
                         });
                         let all_expected_received = waiter.expected_ids.iter().all(|exp| {
                             waiter
@@ -2802,6 +2808,41 @@ mod session_end_tests {
         (inner, writes, move |capture| {
             crate::OgTurnStreamer::for_task(handle.clone(), capture, policy.clone(), None)
         })
+    }
+
+    #[tokio::test]
+    async fn early_skip_in_batch_does_not_abandon_sibling_command() {
+        // A note renders as two sibling commands (bg + text1) in one batch.
+        let (inner, mut writes, turn) = local_task("Show a note").await;
+        let mut step = turn(10);
+        step.push_delta("note 312,38:Hi\n").await.unwrap();
+        let packet: serde_json::Value = serde_json::from_str(&writes.try_recv().unwrap()).unwrap();
+        let updates = packet["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 2, "note must dispatch bg and text1 together");
+        let bg_id = updates[0]["command_id"].as_str().unwrap();
+        let text1_id = updates[1]["command_id"].as_str().unwrap();
+
+        let handler: Arc<dyn SkyBridgeSessionHandler> = Arc::new(Handler(
+            mpsc::unbounded_channel().0,
+            SessionHandle { inner: inner.clone() },
+        ));
+        // Only the bg toggle reports back, and it is a clean no-op skip, not an error.
+        let result = serde_json::json!({
+            "type": "computer.command.results",
+            "batch_seq": packet["batch_seq"],
+            "results": [{"command_id": bg_id, "status": "skipped"}]
+        });
+        handle_datachannel_message(&inner, &handler, DataChannelMessage {
+            is_string: true, data: result.to_string().into_bytes().into(),
+        }).await.unwrap();
+
+        // The sibling text1 command's result arrives shortly after.
+        text_result(&inner, &packet, text1_id).await;
+
+        let summary = step.finish_with_timeout(Duration::from_millis(200)).await.unwrap();
+        assert_eq!(summary.results.len(), 2, "both sibling results must be collected");
+        assert!(!summary.uncertain_action, "a clean skip must not abandon its sibling's receipt");
+        inner.close_connection().await;
     }
 
     async fn text_result(inner: &Arc<SessionInner>, packet: &serde_json::Value, id: &str) {
