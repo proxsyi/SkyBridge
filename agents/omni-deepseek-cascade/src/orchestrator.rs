@@ -1453,7 +1453,7 @@ impl SessionOrchestrator {
                 && matches!((&text_turns, &text_context), (Some(turns), Some(context))
                     if turns.may_skip_screenshot(context));
             let capture = sampled.frame.capture_ntp_ms;
-            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, mut messages, request_build_elapsed, mut streamer) = {
+            let (current_subgoal, turn_enable_thinking, user_prompt, data_url, mut messages, request_build_elapsed, mut streamer, pending_feedback) = {
                 let mut st = self.state.lock().await;
                 if st.generation_epoch != epoch {
                     return Ok(());
@@ -1508,8 +1508,10 @@ impl SessionOrchestrator {
                 }
                 // Register before dispatch under the epoch check. A replacement can
                 // then see a prior write without letting a cancelled run edit history.
+                let pending_feedback = native_turn.as_ref()
+                    .and_then(|_| history.pending_feedback()).map(str::to_owned);
                 st.cua_history.as_mut().unwrap().track_dispatch(streamer.dispatch_attempt());
-                (subgoal, enable_thinking, p, u, m, request_build_elapsed, streamer)
+                (subgoal, enable_thinking, p, u, m, request_build_elapsed, streamer, pending_feedback)
             };
             turn_log.request_build = Some(request_build_elapsed);
 
@@ -1629,6 +1631,7 @@ impl SessionOrchestrator {
                                     &messages,
                                     visible,
                                     (cua_frame.width, cua_frame.height),
+                                    pending_feedback.as_deref(),
                                 )
                             })
                             .inspect_err(|_| log_native_handoff_failure("native_tool_output"))?;
