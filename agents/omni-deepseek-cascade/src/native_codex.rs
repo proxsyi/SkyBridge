@@ -573,20 +573,53 @@ impl NativeCodex {
         }
     }
 
+    /// Reserve only an unused screen lane. A late background job must never
+    /// evict history, queue behind a turn, or launch provider integrations.
+    pub(crate) fn preconnect(&self) -> Option<tokio::task::JoinHandle<()>> {
+        if !matches!(self.mode, ToolMode::ScreenOnly) || self.shutdown.is_cancelled() {
+            return None;
+        }
+        let mut slot = self.action.clone().try_lock_owned().ok()?;
+        if slot.is_some() {
+            return None;
+        }
+        let client = self.clone();
+        Some(tokio::spawn(async move {
+            let settings = client.settings.read().unwrap().turn();
+            tokio::select! {
+                biased;
+                _ = client.shutdown.cancelled() => {}
+                result = timeout(STARTUP, client.empty_thread(settings)) => {
+                    if let Ok(Ok(session)) = result {
+                        *slot = Some(session);
+                        if client.shutdown.is_cancelled() {
+                            slot.take();
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    async fn empty_thread(&self, settings: TurnSettings) -> Result<Session> {
+        let mut session = Session::connect_mode(self.mode).await?;
+        session.start_thread(true).await?;
+        session.settings = settings;
+        Ok(session)
+    }
+
     /// Open an empty action thread before sampling. No picture, goal or turn
     /// is sent here. The normal send path still checks history and admission.
     pub(crate) async fn prepare_action(&self, cancel: &CancellationToken) -> Result<()> {
         let prepare = async {
             let mut slot = self.action.lock().await;
             let settings = self.settings.read().unwrap().turn();
-            if slot.as_ref().is_some_and(|s| s.history.is_empty() && s.settings == settings) {
+            if slot.as_mut().is_some_and(|s| s.history.is_empty() && s.tools_enabled
+                && s.settings == settings && matches!(s._child.try_wait(), Ok(None))) {
                 return Ok(());
             }
             slot.take();
-            let mut session = Session::connect_mode(self.mode).await?;
-            session.start_thread(true).await?;
-            session.settings = settings;
-            *slot = Some(session);
+            *slot = Some(self.empty_thread(settings).await?);
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
@@ -1283,6 +1316,27 @@ mod tests {
 
     fn screen_context() -> crate::hybrid::ActionContext<'static> {
         crate::hybrid::ActionContext { extent: (1024, 664), hotkeys: None }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a signed-in local app server; no inference"]
+    async fn empty_thread_is_reused_before_the_first_capture() -> Result<()> {
+        let client = NativeCodex::default();
+        let started = std::time::Instant::now();
+        let cancel = CancellationToken::new();
+        let setup = client.preconnect().expect("unused screen lane");
+        assert!(client.preconnect().is_none());
+        setup.await?;
+        assert_eq!(THREADS.load(Ordering::SeqCst), 1);
+        let cold = started.elapsed();
+        let ready = std::time::Instant::now();
+        client.prepare_action(&cancel).await?;
+        eprintln!("empty setup: {:?}; first-task wait: {:?}", cold, ready.elapsed());
+        assert_eq!(THREADS.load(Ordering::SeqCst), 1);
+        assert_eq!(STARTS.load(Ordering::SeqCst), 0);
+        client.shutdown();
+        assert!(client.action.lock().await.is_none());
+        Ok(())
     }
 
     #[test]

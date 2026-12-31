@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Prepare an empty native screen thread while listening and reuse pending speech previews for identical revisions.
+
 - Validate symbolic hotkeys and screen coordinates before sending any part of a computer action batch.
 
 - Ground keyboard input in the focused target and keep native instructions on the thread rather than repeating them with each screen.

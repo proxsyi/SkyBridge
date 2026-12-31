@@ -285,7 +285,7 @@ impl StartSource {
         !st.closed && st.generation_epoch == epoch
     }
 }
-/// Opening the Realtime connection ahead of the first turn. Dropping it stops the attempt.
+/// Opening the model connection ahead of the first turn. Dropping it stops the attempt.
 struct PreconnectJob(tokio::task::JoinHandle<()>);
 
 impl Drop for PreconnectJob {
@@ -443,6 +443,8 @@ struct Proposal {
 }
 
 struct PreviewJob {
+    epoch: u64,
+    revision: String,
     ready: tokio::sync::oneshot::Receiver<Proposal>,
     utterance: u32,
     cancel: CancellationToken,
@@ -471,7 +473,10 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
     async fn on_partial_preview(&self, utterance: u32, epoch: u64, text: &str) {
         let Some(slot) = &self.preview else { return };
         let mut slot = slot.lock().await;
-        if slot.as_ref().is_some_and(|job| job.utterance > utterance) { return; }
+        if slot.as_ref().is_some_and(|job| {
+            job.utterance > utterance || (job.utterance == utterance && job.epoch == epoch
+                && job.revision == text.trim() && !job.cancel.is_cancelled())
+        }) { return; }
         *slot = None;
         let Some(orch) = self.target.upgrade() else { return };
         // A tentative transcript must never authorize independent execution.
@@ -496,8 +501,8 @@ impl SpokenInstructionHandler for WeakSpeechHandler {
             st.speech_scope.child_token()
         };
         let (send, ready) = tokio::sync::oneshot::channel();
-        *slot = Some(PreviewJob { utterance, ready, cancel: cancel.clone() });
         let text = text.trim().to_owned();
+        *slot = Some(PreviewJob { utterance, epoch, revision: text.clone(), ready, cancel: cancel.clone() });
         let session = orch.clone();
         tokio::spawn(async move { session.preview_revision(text, cancel, send).await });
     }
@@ -2435,6 +2440,11 @@ impl SessionOrchestrator {
                         return Ok(());
                     }
                     st.session_ready = true;
+                    if self.text_vision.is_none() && st.active_run.is_none() {
+                        if let CuaClient::Codex(native, _) = &self.cua {
+                            st.preconnect = native.preconnect().map(PreconnectJob);
+                        }
+                    }
                     if let CuaClient::Realtime(client) = &self.cua {
                         if std::env::var("SKY_BRIDGE_REALTIME_PRECONNECT")
                             .is_ok_and(|value| value == "1")
@@ -3392,9 +3402,18 @@ mod tests {
     fn handler_with_preview() -> WeakSpeechHandler {
         WeakSpeechHandler {
             target: Weak::new(),
-            preview: Some(Mutex::new(Some(PreviewJob { utterance: 7, ready: tokio::sync::oneshot::channel().1, cancel: CancellationToken::new() }))),
+            preview: Some(Mutex::new(Some(PreviewJob { utterance: 7, epoch: 3, revision: "pending".into(), ready: tokio::sync::oneshot::channel().1, cancel: CancellationToken::new() }))),
         }
     }
+    #[tokio::test]
+    async fn identical_partial_keeps_the_pending_preview() {
+        let handler = handler_with_preview();
+        let cancel = handler.preview.as_ref().unwrap().lock().await
+            .as_ref().unwrap().cancel.clone();
+        handler.on_partial_preview(7, 3, " pending ").await;
+        assert!(!cancel.is_cancelled());
+    }
+
     #[tokio::test]
     async fn ignored_final_discards_only_its_own_preview() {
         let handler = handler_with_preview();
