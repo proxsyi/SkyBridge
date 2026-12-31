@@ -450,7 +450,13 @@ async fn update_key(input: &[u8], keys: &dyn KeyStore) -> i32 {
     } else {
         let key = SecretApiKey::new(request.key);
         match profile.discover(&key).await {
-            Ok(()) => keys.save(profile.base, &key),
+            Ok(()) => keys.save(profile.base, &key).and_then(|()| {
+                // A successful Keychain update need not grant this build read access.
+                match keys.load(profile.base) {
+                    Ok(saved) if saved.expose() == key.expose() => Ok(()),
+                    _ => Err(ProfileError::KeyStorage),
+                }
+            }),
             Err(err) => Err(err),
         }
     };
@@ -741,11 +747,13 @@ mod key_tests {
 
     #[derive(Default)]
     struct MemoryKeys {
+        deny_read: bool,
         saved: Mutex<HashMap<String, SecretApiKey>>,
     }
 
     impl KeyStore for MemoryKeys {
         fn load(&self, profile: &str) -> Result<SecretApiKey, ProfileError> {
+            if self.deny_read { return Err(ProfileError::KeyStorage); }
             Ok(self.saved.lock().unwrap().get(profile).cloned().unwrap_or_default())
         }
         fn save(&self, profile: &str, key: &SecretApiKey) -> Result<(), ProfileError> {
@@ -794,6 +802,15 @@ mod key_tests {
         config.validate().unwrap();
         assert_eq!(config.api_key().expose(), KEY);
         assert!(!format!("{config:?}").contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn unreadable_save_reports_storage_failure() {
+        let addr = serve(axum::Router::new().route("/p/demo/v1/models", get(protected_models))).await;
+        let url = format!("http://{addr}/p/demo/v1");
+        let keys = MemoryKeys { deny_read: true, ..Default::default() };
+        assert_eq!(update(&keys, &url, KEY).await, 4);
+        assert!(keys.saved.lock().unwrap().contains_key(&url));
     }
 
     #[tokio::test]
