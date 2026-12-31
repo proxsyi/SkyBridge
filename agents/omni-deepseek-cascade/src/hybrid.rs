@@ -372,7 +372,7 @@ impl Reply {
         messages: &[Value],
         visible: Option<&str>,
         size: (u32, u32),
-    ) -> Result<Value> {
+    ) -> Result<(Value, Value)> {
         // Even a correction must see the observation used to stamp its input.
         let parts = &messages.last().context(INVALID)?["content"];
         let url = parts[1]["image_url"]["url"].as_str().context(INVALID)?;
@@ -383,7 +383,12 @@ impl Reply {
         if let Some(text) = visible {
             items.push(json!({"type":"inputText","text":text}));
         }
-        items.push(json!({"type":"inputImage","imageUrl":url}));
-        Ok(json!({"success":!self.rejected,"contentItems":items}))
+        // Keep receipts and visible text in the tool result. Deliver pixels through
+        // the same image input channel as the initial screen, not nested in a tool.
+        let input = json!([
+            {"type":"text","text":"Current screen observation:"},
+            {"type":"image","url":url}
+        ]);
+        Ok((json!({"success":!self.rejected,"contentItems":items}), input))
     }
 }

@@ -400,7 +400,7 @@ fn read_page(page: &Value, models: &mut Vec<CodexModel>) -> Result<Option<String
     Ok(page["nextCursor"].as_str().filter(|cursor| !cursor.is_empty()).map(str::to_owned))
 }
 
-type ToolOutput = (Value, Option<crate::realtime_socket::FrameFloor>, i64);
+type ToolOutput = ((Value, Value), Option<crate::realtime_socket::FrameFloor>, i64);
 type ToolRequest = (crate::hybrid::Call, tokio::sync::oneshot::Sender<ToolOutput>);
 pub(crate) type ToolSender = tokio::sync::mpsc::Sender<ToolRequest>;
 
@@ -475,7 +475,7 @@ impl ToolTurn {
 
     pub(crate) fn resume(
         &mut self,
-        output: Value,
+        output: (Value, Value),
         floor: Option<crate::realtime_socket::FrameFloor>,
         capture: i64,
         epoch: u64,
@@ -852,7 +852,7 @@ impl Drop for PrivateHome {
 struct Session {
     mode: ToolMode,
     _child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     line: Vec<u8>,
     _home: Option<PrivateHome>,
@@ -866,7 +866,7 @@ struct Session {
 
 impl Session {
     fn live(&mut self) -> bool {
-        matches!(self._child.try_wait(), Ok(None))
+        self.stdin.is_some() && matches!(self._child.try_wait(), Ok(None))
     }
 
     // Only reconnect before dispatch. Replaying a failed write could duplicate input.
@@ -904,7 +904,7 @@ impl Session {
             .map_err(|_| anyhow!("Cannot start native app server"))?;
         let mut session = Self {
             mode,
-            stdin: child.stdin.take().context("Missing native input pipe")?,
+            stdin: Some(child.stdin.take().context("Missing native input pipe")?),
             stdout: BufReader::new(child.stdout.take().context("Missing native output pipe")?),
             _child: child,
             line: Vec::new(),
@@ -967,10 +967,12 @@ impl Session {
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.stdin
-            .write_all(bytes)
-            .await
-            .map_err(|_| anyhow!("Native write failed"))
+        // A cancelled write may have sent a JSON prefix. Only return the pipe
+        // after the full frame so cleanup cannot append an RPC to that prefix.
+        let mut stdin = self.stdin.take().context("Native input closed")?;
+        stdin.write_all(bytes).await.map_err(|_| anyhow!("Native write failed"))?;
+        self.stdin = Some(stdin);
+        Ok(())
     }
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -1050,7 +1052,7 @@ impl Session {
         // Linearize completion against a Stop racing the last notification.
         stops.close();
         detached |= stops.try_recv().is_ok();
-        if result.is_err() && !detached {
+        if result.is_err() && !detached && self.stdin.is_some() {
             let params = json!({"threadId": self.thread, "turnId": turn});
             let interrupted = timeout(CONTROL, self.call("turn/interrupt", params)).await;
             #[cfg(test)]
@@ -1064,6 +1066,12 @@ impl Session {
         result
     }
 
+    async fn cancel_tool(&mut self, id: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&json!({"id":id,"error":{"code":-32800,"message":"Cancelled"}}))?;
+        bytes.push(b'\n');
+        timeout(CONTROL, self.write(&bytes)).await.context("Tool cancellation timed out")?
+    }
+
     async fn answer(
         &mut self,
         turn: &str,
@@ -1075,6 +1083,10 @@ impl Session {
         let mut answer = None;
         let mut requests = std::collections::HashSet::new();
         let mut pending: Option<StopAck> = None;
+        // A screen steer and a frontend Stop may both be in flight. Match each
+        // screen acknowledgement by RPC id before releasing the waiting tool.
+        let mut screens = std::collections::HashMap::<u64, (Value, Vec<u8>, _, _)>::new();
+        let mut queued_bytes = 0usize;
         loop {
             // Read notifications and the steer response on the same stream.
             // A nested call() here could swallow the final turn/completed.
@@ -1095,6 +1107,20 @@ impl Session {
                 }
                 msg = timeout(IDLE, self.read()) => msg.context("Native turn stalled")??,
             };
+            if msg.get("method").is_none() {
+                if let Some((id, bytes, floor, capture)) = msg["id"].as_u64().and_then(|id| screens.remove(&id)) {
+                    queued_bytes -= bytes.len();
+                    if *detached || cancel.is_cancelled() {
+                        self.cancel_tool(&id).await?;
+                    } else {
+                        Self::check_error(&msg)?;
+                        ensure!(msg["result"]["turnId"] == turn, INVALID);
+                        crate::cua_client::admit_http_frame(&floor, capture, true)?;
+                        timeout(CONTROL, self.write(&bytes)).await.context("Tool response timed out")??;
+                    }
+                    continue;
+                }
+            }
             // A rejected steer is not a failed turn. Withhold the ack and
             // keep draining instead of killing the provider's work.
             if pending.is_some() && msg.get("method").is_none() && msg["id"] == self.id
@@ -1125,6 +1151,8 @@ impl Session {
                     name: params["tool"].as_str().context(INVALID)?.to_owned(),
                     args: params["arguments"].clone(),
                 };
+                // Input must not inherit the timestamp of a screen still in flight.
+                ensure!(screens.is_empty() || call.name != "computer_actions", INVALID);
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 tools
                     .as_ref()
@@ -1136,23 +1164,23 @@ impl Session {
                     _ = cancel.cancelled() => None,
                     result = rx => Some(result.context(CANCELLED)?),
                 };
-                let mut bytes = if let Some((output, floor, capture)) = reply {
-                    let bytes = serde_json::to_vec(&json!({"id":id,"result":output}))?;
-                    if cancel.is_cancelled() {
-                        // Return to the Stop select without publishing a retired observation.
-                        serde_json::to_vec(&json!({"id":id,"error":{"code":-32800,"message":"Cancelled"}}))?
-                    } else {
+                if let Some(((result, input), floor, capture)) = reply {
+                    let mut bytes = serde_json::to_vec(&json!({"id":id,"result":result}))?;
+                    ensure!(bytes.len() < FRAME_LIMIT, INVALID);
+                    bytes.push(b'\n');
+                    queued_bytes += bytes.len();
+                    ensure!(queued_bytes <= FRAME_LIMIT, INVALID);
+                    let request = self.request("turn/steer", json!({
+                        "threadId": self.thread, "expectedTurnId": turn, "input": input
+                    }))?;
+                    if !cancel.is_cancelled() {
                         crate::cua_client::admit_http_frame(&floor, capture, true)?;
-                        bytes
+                        timeout(CONTROL, self.write(&request)).await.context("Screen write timed out")??;
+                        screens.insert(self.id, (id.clone(), bytes, floor, capture));
+                        continue;
                     }
-                } else {
-                    serde_json::to_vec(&json!({"id":id,"error":{"code":-32800,"message":"Cancelled"}}))?
-                };
-                ensure!(bytes.len() < FRAME_LIMIT, INVALID);
-                bytes.push(b'\n');
-                timeout(CONTROL, self.write(&bytes))
-                    .await
-                    .context("Tool response timed out")??;
+                }
+                self.cancel_tool(id).await?;
                 continue;
             }
             if self.decline_request(&msg).await? {
@@ -1181,7 +1209,8 @@ impl Session {
                         ensure!(
                             item["error"].is_null()
                                 && item["refusal"].is_null()
-                                && answer.is_none(),
+                                && answer.is_none()
+                                && screens.is_empty(),
                             INVALID
                         );
                         let text = item["text"].as_str().context(INVALID)?;
@@ -1202,6 +1231,7 @@ impl Session {
                     if *detached {
                         return Ok(String::new());
                     }
+                    ensure!(screens.is_empty(), INVALID);
                     return answer.context("Missing native final answer");
                 }
                 _ => {}
@@ -1221,6 +1251,56 @@ fn identifier(value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_write_retires_the_native_pipe() {
+        // A live child that never drains stdin forces the frame write to suspend.
+        let mut child = Command::new("/bin/sleep").arg("30").env_clear()
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut session = Session {
+            stdin: child.stdin.take(), stdout: BufReader::new(child.stdout.take().unwrap()),
+            _child: child, mode: ToolMode::ScreenOnly, _home: None, line: vec![], id: 0,
+            thread: "thread".into(), settings: TurnSettings::default(), history: vec![], tools_enabled: true,
+        };
+        let frame = vec![b'x'; 4 * 1024 * 1024];
+        assert!(timeout(Duration::from_millis(100), session.write(&frame)).await.is_err());
+        assert!(session._child.try_wait().unwrap().is_none());
+        assert!(!session.live(), "incomplete frame left the transport reusable");
+        assert!(timeout(CONTROL, session.write(b"{}\n")).await.unwrap().is_err());
+        session._child.kill().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handoff_blocks_input_before_screen_ack() {
+        let call = |id, tool: &str| json!({"id":id,"method":"item/tool/call","params":{
+            "threadId":"thread","turnId":"turn","callId":format!("call-{id}"),
+            "tool":tool,"arguments":{}}});
+        let mut child = Command::new("/bin/cat").env_clear().stdin(Stdio::piped())
+            .stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut session = Session {
+            stdin: child.stdin.take(), stdout: BufReader::new(child.stdout.take().unwrap()),
+            _child: child, mode: ToolMode::ScreenOnly, _home: None, line: vec![], id: 0,
+            thread: "thread".into(), settings: TurnSettings::default(), history: vec![], tools_enabled: true,
+        };
+        // Both calls precede the echo of the outgoing steer, so no acknowledgement exists.
+        session.write(format!("{}\n{}\n", call(10, "look"), call(11, "computer_actions")).as_bytes()).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (_, mut stops) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let mut detached = false;
+        let drive = session.answer("turn", &mut stops, &mut detached, &cancel, Some(tx));
+        let receive = async {
+            let (look, reply) = rx.recv().await.unwrap();
+            assert_eq!(look.name, "look");
+            assert!(reply.send(((json!({"success":true}), json!([])), None, 2)).is_ok());
+            assert!(rx.recv().await.is_none(), "premature action reached executor");
+        };
+        let (result, ()) = timeout(CONTROL, async { tokio::join!(drive, receive) }).await.unwrap();
+        assert_eq!(result.unwrap_err().to_string(), INVALID);
+        session._child.kill().await.unwrap();
+    }
 
     #[test]
     fn handoff_screen_contract_describes_registered_tools() {
@@ -1243,13 +1323,14 @@ mod tests {
         assert!(commands.is_empty() && !reply.is_batch() && !reply.needs_frame());
         let jpeg = "data:image/jpeg;base64,/9j/2Q==";
         let frame = json!({"content":[{}, {"image_url":{"url":jpeg}}]});
-        let result = reply.native(&[frame], Some("updated"), (640, 480)).unwrap();
+        let (result, input) = reply.native(&[frame], Some("updated"), (640, 480)).unwrap();
         assert_eq!(result["success"], false);
         let items = &result["contentItems"];
         assert!(items[0]["text"].as_str().unwrap().contains("640x480"));
         assert!(items[0]["text"].as_str().unwrap().contains("actions[0]"));
         assert_eq!(items[1]["text"], "updated");
-        assert_eq!(items[2]["imageUrl"], jpeg);
+        assert_eq!(items.as_array().unwrap().len(), 2);
+        assert_eq!(input[1], json!({"type":"image","url":jpeg}));
         call.args["actions"][0]["x"] = json!(50);
         assert!(tools.dispatch_native(&call, false, screen_context()).is_err());
         call.id = "corrected".into();
@@ -1360,7 +1441,7 @@ mod tests {
         let stdout = BufReader::new(child.stdout.take().unwrap());
         child.wait().await?;
         let mut slot = Some(Session {
-            mode: ToolMode::ScreenOnly, _child: child, stdin, stdout,
+            mode: ToolMode::ScreenOnly, _child: child, stdin: Some(stdin), stdout,
             line: Vec::new(), _home: None, id: 1, thread: "old".into(),
             settings: TurnSettings::default(), history: vec![json!({"role":"user"})],
             tools_enabled: true,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Deliver refreshed screens as current image input on native tool continuations.
+
 - Report native tool rejections when a task ends without sending any commands.
 
 - Reconnect before starting a turn if the cached native process has exited.
