@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept whole-number action values written with a decimal point without rounding fractional inputs.
+
 - Include late client errors in native tool replies when execution feedback is enabled.
 
 - Report a storage error if a saved profile key cannot be read back unchanged.

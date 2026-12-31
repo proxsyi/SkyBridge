@@ -80,6 +80,19 @@ pub(crate) struct ActionContext<'a> {
     pub hotkeys: Option<&'a [String]>,
 }
 
+// JSON Schema integers include whole numbers written with a decimal point.
+// Keep field types, signedness and range checks in the existing Action decoder.
+fn normalize_action_numbers(item: &mut Value) {
+    let Some(fields) = item.as_object_mut() else { return };
+    for value in fields.values_mut().filter(|v| v.is_f64()) {
+        if let Some(n) = value.as_f64() {
+            if n.fract() == 0.0 && (i32::MIN as f64..=u32::MAX as f64).contains(&n) {
+                *value = Value::from(n as i64);
+            }
+        }
+    }
+}
+
 // Diagnose only rejected calls. Never echo arguments or parser errors to the model.
 fn rejection_detail(call: &Call, context: ActionContext<'_>) -> String {
     if call.name != "computer_actions" {
@@ -87,7 +100,9 @@ fn rejection_detail(call: &Call, context: ActionContext<'_>) -> String {
     }
     if let Some(items) = call.args["actions"].as_array() {
         for (index, item) in items.iter().enumerate() {
-            let problem = match serde_json::from_value::<Action>(item.clone()) {
+            let mut normalized = item.clone();
+            normalize_action_numbers(&mut normalized);
+            let problem = match serde_json::from_value::<Action>(normalized) {
                 Err(_) => "invalid fields or types",
                 Ok(action) => {
                     let batch = Batch { actions: vec![action] };
@@ -294,7 +309,11 @@ impl Dispatcher {
         let mut text = None;
         match call.name.as_str() {
             "computer_actions" => {
-                let batch: Batch = serde_json::from_value(call.args.clone())
+                let mut args = call.args.clone();
+                if let Some(items) = args.get_mut("actions").and_then(Value::as_array_mut) {
+                    items.iter_mut().for_each(normalize_action_numbers);
+                }
+                let batch: Batch = serde_json::from_value(args)
                     .ok()
                     .context(INVALID)?;
                 commands = batch.commands(context)?;
