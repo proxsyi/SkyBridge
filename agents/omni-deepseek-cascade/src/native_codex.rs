@@ -38,10 +38,11 @@ const CANCELLED: &str = "Native turn cancelled";
 /// Base instructions for a screen-only thread that carries the Skydive tools.
 const SCREEN_TOOLS: &str = "Follow the supplied response contract. You are authorized to use the four supplied Skydive tools: computer_actions (mouse and keyboard input), look (fresh screen), text_vision (visible text) and execution_result (latest action receipt). Use no other tools.
 To use a tool, make an actual tool call. Tool names, calls or JSON written in final text are not executed.
-Final text must contain only valid og command lines from the contract, one per line, including to end or ask:
-finish
-answer [BG_COLOR] [SIZE] X,Y:TEXT
-ask [BG_COLOR] [SIZE] X,Y:TEXT
+Final text contains only og commands, one per line. For answer and ask, TEXT after the colon is trimmed, then decoded if it is a valid JSON string. Brackets in the reference mark optional fields, not literal characters.
+answer X,Y:TEXT displays your reply to the user in Skydive and ends work.
+ask X,Y:TEXT displays a question in Skydive and waits for the user.
+finish alone ends work without displaying a reply.
+These do not type into apps. The text action types into the focused field; press sends keys to macOS. The keyboard and Skydive pointer can open applications and switch windows.
 Og input commands in final text remain a valid alternative to computer_actions.";
 /// Base instructions for a screen-only thread started without tools.
 const SCREEN_NO_TOOLS: &str = "Follow the supplied response contract. Never use independent tools.";
