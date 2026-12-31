@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reconnect before starting a turn if the cached native process has exited.
+
 - Keep active tasks during partial speech and use matching confirmed previews without waiting on native startup.
 
 - Refresh provider health in the background so slow checks do not stall bridge status.
