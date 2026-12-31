@@ -103,7 +103,8 @@ pub(crate) struct SessionInner {
     pub(crate) dc: Arc<RTCDataChannel>,
     pub(crate) dc_open: AtomicBool,
     pub(crate) dc_open_notify: Notify,
-    pub(crate) dc_send_lock: Mutex<()>,
+    pub(crate) dc_send_lock: Arc<Mutex<()>>,
+    handler: OnceLock<std::sync::Weak<dyn SkyBridgeSessionHandler>>,
     stop_writes: tokio::sync::watch::Sender<bool>,
     #[cfg(test)]
     stall_write: bool,
@@ -378,6 +379,17 @@ impl SessionInner {
         times: Option<Arc<TurnCommandTimes>>,
         turn: Option<TurnScope<'_>>,
     ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
+        self.send_batch(updates, wait_for_results, times, turn, None).await
+    }
+
+    async fn send_batch(
+        &self,
+        updates: Vec<CommandUpdate>,
+        wait_for_results: bool,
+        times: Option<Arc<TurnCommandTimes>>,
+        turn: Option<TurnScope<'_>>,
+        inspect_owner: Option<&Arc<Self>>,
+    ) -> Result<(u64, Option<oneshot::Receiver<CommandBatchOutcome>>)> {
         if updates.is_empty() {
             bail!("computer.commands updates array must not be empty");
         }
@@ -415,7 +427,7 @@ impl SessionInner {
                         CommandUpdate::Begin { .. } | CommandUpdate::Cancelled { .. }
                     )
                 }));
-        let mut send = std::pin::pin!(self.until_stopped(self.dc_send_lock.lock()));
+        let mut send = std::pin::pin!(self.until_stopped(self.dc_send_lock.clone().lock_owned()));
         let first = if early {
             let mut begins = self.in_flight_begins.lock().await;
             if turn_epoch.is_some() && self.abort_epoch() != epoch {
@@ -546,6 +558,26 @@ impl SessionInner {
             scope.attempt.mark_started();
         }
         let sent_at = Instant::now();
+        if let Some(owner) = inspect_owner {
+            // Only the sampler can abandon a passive inspection. Transfer the FIFO
+            // guard before yielding so cancellation never splits an ordered write.
+            let owner = Arc::clone(owner);
+            tokio::spawn(async move {
+                let _fifo = _guard;
+                let result = tokio::time::timeout(ICE_DISCONNECT, owner.write_text(json)).await;
+                if !matches!(result, Ok(Ok(()))) && !*owner.stop_writes.borrow() {
+                    owner.stop_writes.send_replace(true);
+                    if let Some(handler) = owner.handler.get().and_then(std::sync::Weak::upgrade) {
+                        end_session(&owner, &handler, "inspect_write_failed".into());
+                    } else {
+                        owner.closed.store(true, Ordering::Release);
+                        owner.close_connection().await;
+                    }
+                }
+                result.context("screen inspection write timed out")?
+            }).await??;
+            return Ok((batch_seq, None));
+        }
         if let Err(e) = self.write_text(json).await {
             if has_terminal && wait_for_results {
                 self.pending_batches.lock().await.remove(&batch_seq);
@@ -600,7 +632,10 @@ impl SessionInner {
 
     /// Trigger screen capture (`_inspectorAccess`) + H.264 IDR keyframe on typed-only or static
     /// `Skydive.app` sessions via both RTCP `PLI`+`FIR` and DataChannel `computer.inspect`.
-    pub(crate) async fn request_screen_inspect(&self) -> Result<()> {
+    pub(crate) async fn request_screen_inspect(self: &Arc<Self>) -> Result<()> {
+        if *self.stop_writes.borrow() {
+            bail!("screen inspection on stopped transport");
+        }
         self.send_rtcp_pli().await;
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
@@ -613,7 +648,7 @@ impl SessionInner {
             input_video_capture_ntp_ms: ntp_ms,
             command: CommandPayload::Inspect {},
         };
-        let _ = self.send_command_updates(vec![update], false, None).await?;
+        self.send_batch(vec![update], false, None, None, Some(self)).await?;
         Ok(())
     }
 
@@ -1217,7 +1252,8 @@ pub(crate) async fn accept_webrtc_session_with_ice_scope(
         dc: Arc::clone(&dc),
         dc_open: AtomicBool::new(false),
         dc_open_notify: Notify::new(),
-        dc_send_lock: Mutex::new(()),
+        dc_send_lock: Arc::new(Mutex::new(())),
+        handler: OnceLock::new(),
         stop_writes: tokio::sync::watch::channel(false).0,
         #[cfg(test)]
         stall_write: false,
@@ -1249,6 +1285,7 @@ pub(crate) async fn accept_webrtc_session_with_ice_scope(
         .on_session_started(session_id.clone(), offer_meta, handle.clone())
         .await?;
 
+    let _ = inner.handler.set(Arc::downgrade(&handler));
     let mut setup = SessionSetup {
         inner: Arc::clone(&inner),
         handler: Arc::clone(&handler),
@@ -2147,7 +2184,9 @@ async fn close_with_notice(
             let notice = async {
                 let _guard = inner.dc_send_lock.lock().await;
                 // Stop later FIFO waiters before releasing the lock, even on write failure.
-                inner.stop_writes.send_replace(true);
+                if inner.stop_writes.send_replace(true) {
+                    return;
+                }
                 let event = ServerWireEvent::SessionClosed {
                     reason,
                     frame_token_totals: None,
@@ -2329,7 +2368,8 @@ mod session_end_tests {
             dc,
             dc_open: AtomicBool::new(true),
             dc_open_notify: Notify::new(),
-            dc_send_lock: Mutex::new(()),
+            dc_send_lock: Arc::new(Mutex::new(())),
+            handler: OnceLock::new(),
             stop_writes: tokio::sync::watch::channel(false).0,
             stall_write: false,
             capture_writes: None,
@@ -4125,6 +4165,33 @@ mod session_end_tests {
             tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap(),
             Some("finished")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inspect_cancellation_preserves_admitted_write_until_transport_timeout() {
+        let mut inner = open_test_session().await;
+        Arc::get_mut(&mut inner).unwrap().stall_write = true;
+        let fifo = inner.dc_send_lock.lock().await;
+        let mut queued = Box::pin(inner.request_screen_inspect());
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        tokio::task::yield_now().await;
+        drop(queued);
+        drop(fifo);
+        tokio::task::yield_now().await;
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 2);
+
+        let mut active = Box::pin(inner.request_screen_inspect());
+        assert!(futures_util::poll!(&mut active).is_pending());
+        tokio::task::yield_now().await;
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 3);
+        drop(active);
+        tokio::task::yield_now().await;
+        assert!(inner.dc_send_lock.try_lock().is_err());
+        tokio::time::advance(ICE_DISCONNECT + Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(*inner.stop_writes.borrow());
+        assert!(inner.request_screen_inspect().await.is_err());
+        assert_eq!(inner.next_batch_seq.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

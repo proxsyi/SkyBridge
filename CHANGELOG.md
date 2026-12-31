@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep screen waits cancellable during inspection and retire a stalled ordered inspection write before the channel can be reused.
+
 - Accept whole-number action values written with a decimal point without rounding fractional inputs.
 
 - Include late client errors in native tool replies when execution feedback is enabled.
