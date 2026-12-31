@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include late client errors in native tool replies when execution feedback is enabled.
+
 - Report a storage error if a saved profile key cannot be read back unchanged.
 
 - Guide on-screen replies toward clear space near the top center without fixing their coordinates.

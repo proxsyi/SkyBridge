@@ -1323,7 +1323,7 @@ mod tests {
         assert!(commands.is_empty() && !reply.is_batch() && !reply.needs_frame());
         let jpeg = "data:image/jpeg;base64,/9j/2Q==";
         let frame = json!({"content":[{}, {"image_url":{"url":jpeg}}]});
-        let (result, input) = reply.native(&[frame], Some("updated"), (640, 480)).unwrap();
+        let (result, input) = reply.native(&[frame], Some("updated"), (640, 480), None).unwrap();
         assert_eq!(result["success"], false);
         let items = &result["contentItems"];
         assert!(items[0]["text"].as_str().unwrap().contains("640x480"));

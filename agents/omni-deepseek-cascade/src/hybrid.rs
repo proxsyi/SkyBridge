@@ -372,6 +372,7 @@ impl Reply {
         messages: &[Value],
         visible: Option<&str>,
         size: (u32, u32),
+        pending_feedback: Option<&str>,
     ) -> Result<(Value, Value)> {
         // Even a correction must see the observation used to stamp its input.
         let parts = &messages.last().context(INVALID)?["content"];
@@ -382,6 +383,9 @@ impl Reply {
         ];
         if let Some(text) = visible {
             items.push(json!({"type":"inputText","text":text}));
+        }
+        if let Some(feedback) = pending_feedback {
+            items.push(json!({"type":"inputText","text":feedback}));
         }
         // Keep receipts and visible text in the tool result. Deliver pixels through
         // the same image input channel as the initial screen, not nested in a tool.

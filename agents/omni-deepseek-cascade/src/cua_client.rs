@@ -964,6 +964,10 @@ impl CuaConversationHistory {
         }
     }
 
+    pub(crate) fn pending_feedback(&self) -> Option<&str> {
+        (self.execution_feedback && !self.late_feedback.is_empty()).then_some(&self.late_feedback)
+    }
+
     pub(crate) fn user_context(&self) -> String {
         self.rolled.recent_requests.iter().chain(std::iter::once(&self.goal))
             .map(String::as_str).collect::<Vec<_>>().join("\n")
@@ -978,8 +982,8 @@ impl CuaConversationHistory {
                 prev.turn_index, prev.compact_commands, prev.execution_outcome
             ));
         }
-        if self.execution_feedback && !self.late_feedback.is_empty() {
-            sections.push(self.late_feedback.clone());
+        if let Some(feedback) = self.pending_feedback() {
+            sections.push(feedback.to_owned());
         }
         if let Some(notice) = self.pending_task_transition_notice.as_deref() {
             sections.push(notice.to_owned());
@@ -2277,6 +2281,28 @@ mod tests {
         assert!(!history.adopt_turn_prefix(&mut job, || true));
         assert!(history.prefix_cache.borrow().is_none());
         assert_eq!(history.cache_generation.get(), generation);
+    }
+
+    #[test]
+    fn native_resume_carries_late_peer_error_only_when_enabled() {
+        let mut history = CuaConversationHistory::new("private goal", 2);
+        let frame = CuaFrameInput {
+            width: 16, height: 16, capture_ntp_ms: 5, jpeg_bytes: vec![255, 216, 255, 217],
+        };
+        let call = crate::hybrid::Call {
+            id: "look-1".into(), name: "look".into(), args: serde_json::json!({}),
+        };
+        let context = crate::hybrid::ActionContext { extent: (16, 16), hotkeys: None };
+        let (_, reply) = history.tools.dispatch_native(&call, false, context).unwrap();
+        history.record_late_feedback(7, vec!["late-721".into()]);
+        for enabled in [true, false] {
+            history.execution_feedback = enabled;
+            let (_, _, messages) = history.build_messages(&frame);
+            let (result, steer) = reply.native(&messages, None, (16, 16), history.pending_feedback()).unwrap();
+            let wire = result.to_string();
+            assert_eq!(wire.matches("[Task 7 Client PeerError: late-721]").count(), usize::from(enabled));
+            assert!(!wire.contains("private goal") && !steer.to_string().contains("late-721"));
+        }
     }
 
     #[test]
