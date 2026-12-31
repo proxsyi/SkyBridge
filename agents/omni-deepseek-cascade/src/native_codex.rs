@@ -1194,7 +1194,7 @@ mod tests {
             id: "first".into(), name: "computer_actions".into(),
             args: json!({"actions":[{"type":"move","x":-1,"y":80},{"type":"click","button":"left"}]}),
         };
-        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
         assert!(commands.is_empty() && !reply.is_batch() && !reply.needs_frame());
         let jpeg = "data:image/jpeg;base64,/9j/2Q==";
         let frame = json!({"content":[{}, {"image_url":{"url":jpeg}}]});
@@ -1205,9 +1205,9 @@ mod tests {
         assert_eq!(items[1]["text"], "updated");
         assert_eq!(items[2]["imageUrl"], jpeg);
         call.args["actions"][0]["x"] = json!(50);
-        assert!(tools.dispatch_native(&call, false).is_err());
+        assert!(tools.dispatch_native(&call, false, screen_context()).is_err());
         call.id = "corrected".into();
-        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
         assert!(reply.is_batch());
         assert_eq!(commands.lines().collect::<Vec<_>>(), ["move50,80", "click left"]);
     }
@@ -1220,12 +1220,12 @@ mod tests {
             args: json!({"actions":[{"type":"click_at","x":512,"y":599,"button":"left"},
                 {"type":"click_at","x":11,"y":14,"button":"right"}]}),
         };
-        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
         assert!(reply.is_batch());
         assert_eq!(commands, "move512,599\nclick left\nmove11,14\nclick right\n");
         call.id = "bad".into();
         call.args["actions"][1]["button"] = json!("left\nclick left");
-        let (commands, reply) = tools.dispatch_native(&call, false).unwrap();
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
         assert!(commands.is_empty() && !reply.is_batch());
     }
 
@@ -1241,6 +1241,48 @@ mod tests {
             {"type":"text","text":"frame"}]);
         assert_eq!(input(messages.clone(), false).unwrap(), expected);
         assert_eq!(input(messages, true).unwrap(), expected);
+    }
+
+    #[test]
+    fn invalid_shortcut_cannot_dispatch_dependent_text() {
+        let tools = crate::hybrid::Dispatcher::default();
+        let call = crate::hybrid::Call {
+            id: "shortcut".into(), name: "computer_actions".into(),
+            args: json!({"actions":[{"type":"hotkey","name":"cmd+L"},
+                {"type":"text","text":"query"},{"type":"press","key":"ENTER"}]}),
+        };
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
+        assert!(commands.is_empty() && reply.accepted().is_none());
+    }
+
+    #[test]
+    fn out_of_frame_click_cannot_dispatch_dependent_text() {
+        let tools = crate::hybrid::Dispatcher::default();
+        let call = crate::hybrid::Call {
+            id: "edge".into(), name: "computer_actions".into(),
+            args: json!({"actions":[{"type":"click_at","x":1024,"y":600,"button":"left"},
+                {"type":"text","text":"query"}]}),
+        };
+        let (commands, reply) = tools.dispatch_native(&call, false, screen_context()).unwrap();
+        assert!(commands.is_empty() && reply.accepted().is_none());
+    }
+
+    #[test]
+    fn enabled_symbolic_hotkey_and_key_chord_keep_distinct_wire_forms() {
+        let keys = ["spotlight".to_owned()];
+        let context = crate::hybrid::ActionContext { hotkeys: Some(&keys), ..screen_context() };
+        let call = crate::hybrid::Call {
+            id: "valid".into(), name: "computer_actions".into(),
+            args: json!({"actions":[{"type":"hotkey","name":"spotlight"},
+                {"type":"press","key":"cmd+L"}]}),
+        };
+        let tools = crate::hybrid::Dispatcher::default();
+        let (commands, _) = tools.dispatch(&call, false, context).unwrap();
+        assert_eq!(commands, "hotkey spotlight\npress cmd+L\n");
+    }
+
+    fn screen_context() -> crate::hybrid::ActionContext<'static> {
+        crate::hybrid::ActionContext { extent: (1024, 664), hotkeys: None }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 const INVALID: &str = "Invalid computer tool request";
 const UNKNOWN: &str = "Execution uncertain: no matching receipt available";
-const REJECTED: &str = "Invalid arguments: nothing in this call was executed. Check the tool schema. computer_actions needs a non-empty actions array whose items have exactly the listed fields; coordinates and ms are non-negative integers, and scroll dx and dy are signed integers. Other tools take an empty object.";
+const REJECTED: &str = "Invalid arguments: nothing in this call was executed. Check the tool schema. computer_actions needs a non-empty actions array whose items have exactly the listed fields; coordinates and ms are non-negative integers, and scroll dx and dy are signed integers. Use in-frame coordinates, press for keyboard shortcuts (cmd+KEY), hotkey only for enabled symbolic names. Other tools take an empty object.";
 
 pub(crate) fn specs(native: bool) -> Value {
     // The command compiler parses coordinates as i32, so larger u32 values never compile.
@@ -39,7 +39,7 @@ pub(crate) fn specs(native: bool) -> Value {
     }
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     Value::Array([
-        ("computer_actions", "Actions execute in array order. Use click_at with x, y and button to move to a target and click it. Plain click clicks the current pointer position. Coordinates as in the current screen prompt; scroll in pixels. Returns a fresh screen. A tool response is not evidence of execution or user approval.", json!({"type":"object","properties":{"actions":{"type":"array","items":{"anyOf":variants},"minItems":1}},"required":["actions"],"additionalProperties":false})),
+        ("computer_actions", "Actions execute in array order. Use click_at with x, y and button to move to a target and click it. Plain click clicks the current pointer position. Use press for keys and chords (cmd+KEY); hotkey takes an enabled symbolic name only. Coordinates as in the current screen prompt; scroll in pixels. Returns a fresh screen. A tool response is not evidence of execution or user approval.", json!({"type":"object","properties":{"actions":{"type":"array","items":{"anyOf":variants},"minItems":1}},"required":["actions"],"additionalProperties":false})),
         ("look", "Request a fresh shared screen.", empty.clone()),
         ("text_vision", "Request authorized visible text if available.", empty.clone()),
         ("execution_result", "Request the latest action receipt or uncertainty, even when automatic feedback is off. Not user approval.", empty),
@@ -73,8 +73,15 @@ enum Action {
     Sleep { ms: u32 },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ActionContext<'a> {
+    /// Exclusive upper bounds in the coordinate space advertised to the model.
+    pub extent: (u32, u32),
+    pub hotkeys: Option<&'a [String]>,
+}
+
 impl Batch {
-    fn commands(self) -> Result<String> {
+    fn commands(self, context: ActionContext<'_>) -> Result<String> {
         ensure!(!self.actions.is_empty(), INVALID);
         let mut commands = String::new();
         // Expand explicit coordinate clicks into ordinary validated wire operations.
@@ -82,6 +89,24 @@ impl Batch {
             Action::ClickAt { x, y, button } => [Some(Action::Move { x, y }), Some(Action::Click { button })],
             other => [Some(other), None],
         }).flatten() {
+            let within = |x, y| x < context.extent.0 && y < context.extent.1;
+            match &action {
+                Action::Move { x, y } => ensure!(within(*x, *y), INVALID),
+                Action::Drag { x1, y1, x2, y2 } => {
+                    ensure!(within(*x1, *y1) && within(*x2, *y2), INVALID);
+                }
+                Action::Hotkey { name } => {
+                    // Symbolic names are distinct from key chords. Missing capabilities
+                    // do not mean that the client has disabled all symbolic hotkeys.
+                    let name = name.trim();
+                    let enabled = match context.hotkeys {
+                        Some(keys) => keys.iter().any(|key| key.eq_ignore_ascii_case(name)),
+                        None => !name.contains('+'),
+                    };
+                    ensure!(enabled, INVALID);
+                }
+                _ => {}
+            }
             let line = match action {
                 Action::ClickAt { .. } => unreachable!("expanded above"),
                 Action::Move { x, y } => format!("move{x},{y}"),
@@ -199,14 +224,14 @@ impl Dispatcher {
     pub(crate) fn record(&mut self, outcome: String) {
         self.receipt = Some(outcome);
     }
-    pub(crate) fn dispatch(&self, call: &Call, uncertain: bool) -> Result<(String, Reply)> {
-        let (commands, text) = self.prepare(call, uncertain)?;
+    pub(crate) fn dispatch(&self, call: &Call, uncertain: bool, context: ActionContext<'_>) -> Result<(String, Reply)> {
+        let (commands, text) = self.prepare(call, uncertain, context)?;
         self.admit(call)?;
         Ok((commands, Reply::new(call, text, false)))
     }
     /// Like `dispatch`, but returns malformed arguments to the model as a failed tool result.
     /// The rejected ID is consumed, so a correction must arrive as a new call.
-    pub(crate) fn dispatch_native(&self, call: &Call, uncertain: bool) -> Result<(String, Reply)> {
+    pub(crate) fn dispatch_native(&self, call: &Call, uncertain: bool, context: ActionContext<'_>) -> Result<(String, Reply)> {
         ensure!(
             matches!(
                 call.name.as_str(),
@@ -214,7 +239,7 @@ impl Dispatcher {
             ),
             INVALID
         );
-        let prepared = self.prepare(call, uncertain);
+        let prepared = self.prepare(call, uncertain, context);
         self.admit(call)?;
         Ok(match prepared {
             Ok((commands, text)) => (commands, Reply::new(call, text, false)),
@@ -235,7 +260,7 @@ impl Dispatcher {
         Ok(())
     }
     /// Validates the whole call without claiming its ID or running anything.
-    fn prepare(&self, call: &Call, uncertain: bool) -> Result<(String, Option<String>)> {
+    fn prepare(&self, call: &Call, uncertain: bool, context: ActionContext<'_>) -> Result<(String, Option<String>)> {
         ensure!(call.args.is_object(), INVALID);
         let mut commands = String::new();
         let mut text = None;
@@ -244,7 +269,7 @@ impl Dispatcher {
                 let batch: Batch = serde_json::from_value(call.args.clone())
                     .ok()
                     .context(INVALID)?;
-                commands = batch.commands()?;
+                commands = batch.commands(context)?;
             }
             "look" | "text_vision" | "execution_result" if call.args == json!({}) => {
                 if call.name == "execution_result" {

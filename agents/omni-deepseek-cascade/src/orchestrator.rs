@@ -1691,13 +1691,20 @@ impl SessionOrchestrator {
                             "Retired tool request"
                         );
                         let history = state.cua_history.as_ref().context("Missing conversation")?;
+                        let context = crate::hybrid::ActionContext {
+                            extent: match self.config.resolved_coord_space() {
+                                ResolvedCoordSpace::Pixels => (cua_frame.width, cua_frame.height),
+                                ResolvedCoordSpace::Norm1000 => (1001, 1001),
+                            },
+                            hotkeys: self.enabled_symbolic_hotkeys.as_deref(),
+                        };
                         if native_turn.is_some() {
                             history
                                 .tools
-                                .dispatch_native(&call, history.has_unrecorded_dispatch())
+                                .dispatch_native(&call, history.has_unrecorded_dispatch(), context)
                                 .inspect_err(|_| log_native_handoff_failure("native_tool_dispatch"))?
                         } else {
-                            history.tools.dispatch(&call, history.has_unrecorded_dispatch())?
+                            history.tools.dispatch(&call, history.has_unrecorded_dispatch(), context)?
                         }
                     };
                     tool_rejected = pending.accepted().is_none();
