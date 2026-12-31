@@ -80,6 +80,34 @@ pub(crate) struct ActionContext<'a> {
     pub hotkeys: Option<&'a [String]>,
 }
 
+// Diagnose only rejected calls. Never echo arguments or parser errors to the model.
+fn rejection_detail(call: &Call, context: ActionContext<'_>) -> String {
+    if call.name != "computer_actions" {
+        return "Invalid arguments: nothing executed. This tool takes an empty object.".into();
+    }
+    if let Some(items) = call.args["actions"].as_array() {
+        for (index, item) in items.iter().enumerate() {
+            let problem = match serde_json::from_value::<Action>(item.clone()) {
+                Err(_) => "invalid fields or types",
+                Ok(action) => {
+                    let batch = Batch { actions: vec![action] };
+                    if batch.commands(context).is_ok() {
+                        continue;
+                    }
+                    match item["type"].as_str() {
+                        Some("hotkey") => "invalid or unavailable symbolic hotkey",
+                        Some("move" | "drag") => "coordinates outside the current frame",
+                        Some("click_at") => "invalid button or coordinates outside the current frame",
+                        _ => "unsupported command arguments or size",
+                    }
+                }
+            };
+            return format!("actions[{index}]: {problem}. {REJECTED}");
+        }
+    }
+    REJECTED.to_owned()
+}
+
 impl Batch {
     fn commands(self, context: ActionContext<'_>) -> Result<String> {
         ensure!(!self.actions.is_empty(), INVALID);
@@ -245,7 +273,7 @@ impl Dispatcher {
             Ok((commands, text)) => (commands, Reply::new(call, text, false)),
             Err(_) => (
                 String::new(),
-                Reply::new(call, Some(REJECTED.to_owned()), true),
+                Reply::new(call, Some(rejection_detail(call, context)), true),
             ),
         })
     }

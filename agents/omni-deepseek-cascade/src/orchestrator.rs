@@ -251,6 +251,24 @@ impl TrackedTask {
 /// A fixed word for logs and the error behind it.
 type RunFailure = (&'static str, anyhow::Error);
 
+/// Local to one execution run, including tool continuations and observation turns.
+#[derive(Default)]
+struct RunDelivery {
+    rejected: bool,
+    dispatched: bool,
+}
+
+impl RunDelivery {
+    fn record(&mut self, rejected: bool, dispatched: bool) {
+        self.rejected |= rejected;
+        self.dispatched |= dispatched;
+    }
+
+    fn rejected_without_dispatch(&self) -> bool {
+        self.rejected && !self.dispatched
+    }
+}
+
 /// Fixed error code and message for the app. Never includes a transcript or an app name.
 type Refusal = (&'static str, &'static str);
 
@@ -1219,6 +1237,7 @@ impl SessionOrchestrator {
         let mut retry_after_ntp_ms: Option<i64> = None;
         let mut restarting = false;
         let mut previous_cleanup = None;
+        let mut run_delivery = RunDelivery::default();
         let mut native_turn: Option<crate::native_codex::ToolTurn> = None;
         // A ready proposal postponed the native preparation. It is still owed before the
         // first capture that a native turn will use.
@@ -1934,6 +1953,8 @@ impl SessionOrchestrator {
             }
             let delivery = delta_sink.delivery.take();
             let mut og_parse_errors = delta_sink.take_parse_errors();
+            // Streaming updates can reach the peer without a receipt-bearing command.
+            let dispatch_attempt = streamer.dispatch_attempt();
             let summary = match streamer.finish().await {
                 Ok(summary) => summary,
                 Err(err) => {
@@ -1955,6 +1976,7 @@ impl SessionOrchestrator {
                 turns.acted(Duration::from_millis(settle), text_only, clean);
             }
             let is_action = summary.emitted_commands != 0;
+            run_delivery.record(tool_rejected, is_action || dispatch_attempt.started());
             if is_action || reply.as_ref().is_some_and(crate::hybrid::Reply::is_batch) {
                 let receipt = if summary.uncertain_action
                     || summary.was_interrupted
@@ -2227,6 +2249,12 @@ impl SessionOrchestrator {
             if finished || (delivered && (answer || ask)) {
                 self.clean_up_failed_turn(cleanup).await;
                 let _start = self.run_start.lock().await;
+                if finished && !answer && !ask && run_delivery.rejected_without_dispatch() {
+                    self.fail_task_if_current(
+                        epoch, "no_command_ran", "Invalid tool request. No commands were sent in this run.",
+                    ).await;
+                    return Ok(());
+                }
                 if finished || answer {
                     return self.complete_task_if_current(epoch, if answer { "answered" } else { "model_finished" }).await;
                 }
@@ -3386,6 +3414,24 @@ fn compute_post_exec_causal_ntp_ms(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_regression_finish_after_rejections_reports_no_dispatch() {
+        let mut run = RunDelivery::default();
+        run.record(true, false);
+        run.record(true, false);
+        run.record(false, false); // bare finish
+        assert!(run.rejected_without_dispatch());
+    }
+
+    #[test]
+    fn rejection_regression_corrected_batch_can_finish() {
+        let mut run = RunDelivery::default();
+        run.record(true, false);
+        run.record(false, true);
+        run.record(false, false);
+        assert!(!run.rejected_without_dispatch());
+    }
 
     #[test]
     fn retired_frame_during_http_retry_preserves_backoff() {
