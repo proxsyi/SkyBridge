@@ -179,6 +179,33 @@ impl TrackedTaskLifecycle {
     }
 }
 
+// Unlike RetiredFrame, these results have already reached the provider.
+#[derive(Debug, Clone, Copy)]
+enum RetiredObservation {
+    ScreenOnlyProposal,
+    Continuation,
+    ExternalEffectsPossible,
+}
+
+impl std::fmt::Display for RetiredObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Screen changed during inference")
+    }
+}
+
+impl std::error::Error for RetiredObservation {}
+
+fn turn_failure_code(dispatched: bool, err: &anyhow::Error) -> &'static str {
+    if dispatched {
+        return "model_turn_uncertain";
+    }
+    match err.downcast_ref::<RetiredObservation>() {
+        Some(RetiredObservation::ExternalEffectsPossible) => "outcome_not_verified",
+        Some(_) => "screen_changed",
+        None => "model_turn_failed",
+    }
+}
+
 #[derive(Default)]
 struct TurnRetries {
     failed_requests: usize,
@@ -191,7 +218,9 @@ impl TurnRetries {
     }
 
     fn resample(&mut self, dispatched: bool, err: &anyhow::Error) -> bool {
-        if dispatched || self.resampled || !err.is::<crate::realtime_socket::RetiredFrame>() {
+        let replaceable = err.is::<crate::realtime_socket::RetiredFrame>()
+            || matches!(err.downcast_ref::<RetiredObservation>(), Some(RetiredObservation::ScreenOnlyProposal));
+        if dispatched || self.resampled || !replaceable {
             return false;
         }
         self.resampled = true;
@@ -1140,6 +1169,7 @@ impl SessionOrchestrator {
                 let message = match code {
                     "no_screen_frame" if err.to_string().contains("timed out") => "Screen frame timed out.",
                     "no_screen_frame" => "Screen frame unavailable.",
+                    "screen_changed" => "Screen changed during the request.",
                     "model_turn_failed" => match err.downcast_ref::<InferenceTimeout>() {
                         Some(timeout) => timeout.message(),
                         None => "Model request failed.",
@@ -1618,6 +1648,13 @@ impl SessionOrchestrator {
                     return Ok(prepared.outcome);
                 }
                 let visible = text_context.as_ref().map(|ctx| ctx.text());
+                let retirement = if !self.config.native_interaction {
+                    RetiredObservation::ExternalEffectsPossible
+                } else if native_turn.is_some() || reply.is_some() || !matches!(&client, CuaClient::Codex(..)) {
+                    RetiredObservation::Continuation
+                } else {
+                    RetiredObservation::ScreenOnlyProposal
+                };
                 let (mut outcome, call) = if let CuaClient::Codex(native, floor) = &client {
                     let start = Instant::now();
                     crate::cua_client::admit_http_frame(floor, capture, false)?;
@@ -1679,7 +1716,7 @@ impl SessionOrchestrator {
                         || capture < self.handle.min_fresh_ntp_ms()
                     {
                         log_native_handoff_failure("native_observation_retired");
-                        anyhow::bail!("Retired native observation");
+                        anyhow::bail!(retirement);
                     }
                     let (raw_content, call) = match event {
                         crate::native_codex::ToolEvent::Answer(answer, pending) => {
@@ -1733,7 +1770,7 @@ impl SessionOrchestrator {
                                 && !cancel.is_cancelled()
                                 && text_context::live_epoch(&self.handle) == Some(observation_epoch)
                                 && capture >= self.handle.min_fresh_ntp_ms(),
-                            "Retired tool request"
+                            retirement
                         );
                         let history = state.cua_history.as_ref().context("Missing conversation")?;
                         let context = crate::hybrid::ActionContext {
@@ -1771,11 +1808,19 @@ impl SessionOrchestrator {
                 Err(err) => {
                     // A failed write can still reach the peer. Do not retry it.
                     let dispatched = streamer.dispatch_attempt().started();
-                    // Only a definite pre-admission refusal may resample provider input.
-                    // Allow one replacement per turn, never retry an ambiguous send.
+                    // A discarded screen-only proposal cannot have acted. Never replay
+                    // a continuation, external work or an ambiguous command write.
                     if retry.resample(dispatched, &err) {
+                        if err.is::<RetiredObservation>() {
+                            native_turn = None;
+                            let state = self.state.lock().await;
+                            if state.generation_epoch != epoch || state.closed || cancel.is_cancelled()
+                                || text_context::live_epoch(&self.handle).is_none()
+                            {
+                                return Ok(());
+                            }
+                        }
                         retry_after_ntp_ms = Some(capture);
-                        // Input retired the screen during preparation or connection setup.
                         // Give this replacement the same fresh-frame window as a resume.
                         restarting = true;
                         turn_log.outcome = "retried";
@@ -1859,11 +1904,7 @@ impl SessionOrchestrator {
                         warn!(session_id = %self.session_id, task_id, turn = turn_index,
                             phase = ?timeout, "model inference timed out");
                     }
-                    let code = if dispatched {
-                        "model_turn_uncertain"
-                    } else {
-                        "model_turn_failed"
-                    };
+                    let code = turn_failure_code(dispatched, &err);
                     return Err((code, err));
                 }
             };
@@ -3434,6 +3475,22 @@ mod tests {
         run.record(false, true);
         run.record(false, false);
         assert!(!run.rejected_without_dispatch());
+    }
+
+    #[test]
+    fn retired_screen_only_proposal_gets_one_fresh_observation() {
+        let mut retry = TurnRetries::default();
+        let err = anyhow::Error::new(RetiredObservation::ScreenOnlyProposal);
+        assert!(retry.resample(false, &err));
+        assert!(!retry.resample(false, &err));
+        assert_eq!(turn_failure_code(false, &err), "screen_changed");
+    }
+
+    #[test]
+    fn retired_provider_result_cannot_replay_external_work() {
+        let err = anyhow::Error::new(RetiredObservation::ExternalEffectsPossible);
+        assert!(!TurnRetries::default().resample(false, &err));
+        assert_eq!(turn_failure_code(false, &err), "outcome_not_verified");
     }
 
     #[test]

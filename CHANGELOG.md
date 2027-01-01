@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Refresh a retired, undispatched screen-only proposal once and distinguish screen changes from model failures.
+
 - Keep screen waits cancellable during inspection and retire a stalled ordered inspection write before the channel can be reused.
 
 - Accept whole-number action values written with a decimal point without rounding fractional inputs.
