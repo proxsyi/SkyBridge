@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Guide replies and questions to fit below the floating control bar without covering text or controls.
+
 - Refresh a retired, undispatched screen-only proposal once and distinguish screen changes from model failures.
 
 - Keep screen waits cancellable during inspection and retire a stalled ordered inspection write before the channel can be reused.
