@@ -10,6 +10,22 @@ const INSPECT_RETRY_SLICE: Duration = Duration::from_millis(500);
 const SUBSEQUENT_NATURAL_FRAME_WAIT: Duration = Duration::from_millis(360);
 const SETTLE_INTER_FRAME_WAIT: Duration = Duration::from_millis(35);
 
+// A frame or cancellation can arrive while inspection waits for transport.
+// Keep the same frame deadline even if the request completes immediately.
+async fn inspect_while_waiting(
+    handle: &SessionHandle,
+    after: i64,
+    budget: Duration,
+) -> Option<Arc<DecodedVideoFrame>> {
+    let frame = handle.wait_fresh_frame(after, budget);
+    tokio::pin!(frame);
+    tokio::select! {
+        biased;
+        ready = &mut frame => ready,
+        _ = handle.request_screen_inspect() => frame.await,
+    }
+}
+
 /// Sampled H.264 video frame encoded as 1:1 JPEG with settle timing metrics.
 #[derive(Clone)]
 pub struct SampledTurnFrame {
@@ -180,13 +196,12 @@ impl AdaptiveFrameSampler {
                 let mut acquired = None;
                 let deadline = Instant::now() + INITIAL_FRAME_WAIT_TIMEOUT;
                 while Instant::now() < deadline {
-                    let _ = handle.request_screen_inspect().await;
                     let rem = deadline.saturating_duration_since(Instant::now());
                     let slice = rem.min(INSPECT_RETRY_SLICE);
                     let next = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Ok(None),
-                        f = handle.wait_fresh_frame(0, slice) => f,
+                        f = inspect_while_waiting(handle, 0, slice) => f,
                     };
                     if let Some(f) = next.or_else(|| handle.latest_frame()) {
                         acquired = Some(f);
@@ -230,7 +245,6 @@ impl AdaptiveFrameSampler {
         let mut current = match first_fresh {
             Some(fresh) => fresh,
             None => {
-                let _ = handle.request_screen_inspect().await;
                 let rem = self
                     .fresh_frame_timeout
                     .saturating_sub(wait_started.elapsed())
@@ -238,7 +252,7 @@ impl AdaptiveFrameSampler {
                 let after_inspect = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Ok(None),
-                    res = handle.wait_fresh_frame(last_ntp, rem) => res,
+                    res = inspect_while_waiting(handle, last_ntp, rem) => res,
                 };
                 match after_inspect {
                     Some(f) => f,
